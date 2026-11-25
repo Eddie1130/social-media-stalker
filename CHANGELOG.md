@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-11-25
+
+- TikTok LIVE 的 Telegram 開播通知及錄影說明統一為三行，依序顯示帳號、直播房間 ID 和錄影開始時間（JST）。
+
 ## 2026-11-21
 
 - 將共用 Telegram Bot 的 Compose 服務改名為 `stalker-telegram`，同步更新相依服務、維運指令及備援通知。

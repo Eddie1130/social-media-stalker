@@ -82,6 +82,11 @@ def emit(name, kind, text, recipients, files=None, at=None, identity=None, notic
     atomic(STATE / 'events' / (key + '.json'), event)
 
 
+def live_message(name, room, at):
+    timestamp = datetime.fromtimestamp(at / 1000, ZoneInfo('Asia/Tokyo'))
+    return f'@{name}\n[TikTok Live] {room or "—"}\n{timestamp:%Y-%m-%d %H:%M:%S JST}'
+
+
 def cookies():
     value = json.loads(Path(os.getenv('TIKTOK_COOKIE_FILE', '/app/cookies.json')).read_text())
     if isinstance(value, list):
@@ -128,7 +133,7 @@ def finalize(job, limit=1_900_000_000):
             if seconds <= 1:
                 raise ValueError('TIKTOK_SPLIT_LIMIT_FAILED')
             seconds = max(1, seconds // 2)
-    emit(job['username'], 'video', '', job['recipients'],
+    emit(job['username'], 'video', live_message(job['username'], job.get('room'), job['at']), job['recipients'],
          [str(p.relative_to(ROOT)) for p in parts], job['at'], 'video:' + str(dest))
     cleanup_recording_start(job)
     # Preserve source until successful MP4 conversion and durable delivery enqueue.
@@ -263,7 +268,7 @@ def record_account(name, cookie_map, wake=None):
         def _download_stream(self, url, protocol):
             for chunk in super()._download_stream(url, protocol):
                 if not self.announced and chunk:
-                    emit(name, 'start', f'🔴 TikTok @{name} 已開播，開始錄影。', self.recipients, at=self.started)
+                    emit(name, 'start', live_message(name, self.room_id, self.started), self.recipients, at=self.started)
                     self.announced = True
                     status(name, '錄影中')
                 if chunk and getattr(self, '_integration_interrupted', False):
@@ -286,7 +291,7 @@ def record_account(name, cookie_map, wake=None):
             emit(name, 'notice', f'TikTok @{name} 錄影異常／中斷（{kind}）；本機已保留取得的資料。', self.recipients, notice_key=f'recording:{name}', notice_kind='error')
 
         def finalize(self, source):
-            job = {'source': source, 'dest': str(Path(source).parent / (self.stem + '.mp4')), 'username': name, 'recipients': self.recipients, 'at': self.started}
+            job = {'source': source, 'dest': str(Path(source).parent / (self.stem + '.mp4')), 'username': name, 'recipients': self.recipients, 'at': self.started, 'room': str(self.room_id)}
             jobs = [j for j in live_requests(settings()).values() if j.get('name') == name
                     and (not j.get('room') or j['room'] == str(self.room_id))]
             job['recipients'] = merge_recipients(self.recipients, jobs)
