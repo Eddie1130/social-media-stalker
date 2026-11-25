@@ -4,6 +4,8 @@
 
 - TikTok LIVE 的 Telegram 開播通知及錄影說明統一為三行，依序顯示帳號、直播房間 ID 和錄影開始時間（JST）。
 
+- 11 月 23 日 17:10 的 `@mxxxxxxxxxxxxs` LIVE 錄影（`TK_mxxxxxxxxxxxxs_2026.11.23_18-02-56.mp4`）畫面實際旋轉約 90 度但無旋轉中繼資料，於 Telegram 顯示為側向。以人臉滾轉角確認同日 `18-17-05` 亦有相同問題，其餘日期及同日後段錄影正常。新增 `scripts/rotate_recording.py`，以 `--rotate 90`（逆時針）重新編碼影片並保留 `.orig` 原檔，將兩檔轉正。
+
 ## 2026-11-21
 
 - 將共用 Telegram Bot 的 Compose 服務改名為 `stalker-telegram`，同步更新相依服務、維運指令及備援通知。
