@@ -282,7 +282,7 @@ test('monitored X albums include the post text only in the first media caption',
 for (const [kind, expected] of [
   ['post', ['[X/twitter Post] 123', '2026-10-16 01:00:00 JST', 'hello']],
   ['repost', ['[X/twitter Repost]', '發佈時間未知', '原作者 @bob', 'hello', '原文時間：2026-10-16 01:00:00 JST']],
-  ['quote', ['[X/twitter Quote] 123', '2026-10-16 01:00:00 JST', 'hello', '', '引用 @bob', 'original']],
+  ['quote', ['[X/twitter Quote] 123', '2026-10-16 01:00:00 JST', 'hello', '', '────────────', 'Quote @bob', 'original']],
 ]) {
   test(`X ${kind} notification formats its header and content`, async t => {
     const f = fixture(t);
