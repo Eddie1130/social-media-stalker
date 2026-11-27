@@ -44,12 +44,12 @@ test('owner import happens once; independent users, revocation, and required sta
 
 test('private-chat identity and whitelist checks reject unauthorized/group/forged callbacks', t => {
   const { settings: s } = fixture(t);
-  for (const update of [message(1, 999, '/add evil'), message(2, 100, '/add evil', 'group'),
+  for (const update of [message(1, 999, '/igadd evil'), message(2, 100, '/igadd evil', 'group'),
     { ...callback(3, 100, 'daily:1'), callback_query: { ...callback(3, 100, 'daily:1').callback_query, message: { chat: { id: 200, type: 'private' } } } }]) {
     applyUpdate(s, update, 2000);
   }
   assert.equal(s.users['100'].daily, false); assert.equal(Object.keys(s.replies).length, 0);
-  applyUpdate(s, message(4, 200, '/add @Alice'), 2000);
+  applyUpdate(s, message(4, 200, '/igadd @Alice'), 2000);
   assert.ok(s.users['200'].targets.alice); assert.equal(s.users['100'].targets.alice.joinedAt, 1000);
 });
 
@@ -64,14 +64,31 @@ test('menu adds, enforces member notifications, confirms removal, and rejects st
   assert.ok(s.users['200'].targets.alice, 'removal requires confirmation');
   applyUpdate(s, callback(5, 200, `delete:alice:${gen}`), 2400);
   assert.equal(s.users['200'].targets.alice, undefined); assert.ok(s.users['100'].targets.alice);
-  applyUpdate(s, message(6, 200, '/add alice'), 2500);
+  applyUpdate(s, message(6, 200, '/igadd alice'), 2500);
   applyUpdate(s, callback(7, 200, `delete:alice:${gen}`), 2600);
   assert.ok(s.users['200'].targets.alice, 'old button cannot remove a new subscription');
   const before = structuredClone(s);
-  assert.equal(applyUpdate(s, message(6, 200, '/add bob')), false); assert.deepEqual(s, before);
+  assert.equal(applyUpdate(s, message(6, 200, '/igadd bob')), false); assert.deepEqual(s, before);
   for (const reply of Object.values(s.replies)) for (const row of reply.body.reply_markup?.inline_keyboard || [])
     for (const button of row) assert.ok(Buffer.byteLength(button.callback_data) <= 64);
   assert.ok(mainMenu(s.users['100']).reply_markup.inline_keyboard.length >= 3);
+});
+
+test('igadd replaces add and removed cancel commands do not exit account entry', t => {
+  const { settings: s } = fixture(t);
+  applyUpdate(s, message(1, 200, '/add charlie'), 2000);
+  assert.equal(s.users['200'].targets.charlie, undefined);
+  applyUpdate(s, message(2, 200, '/igadd @Charlie'), 2100);
+  assert.ok(s.users['200'].targets.charlie);
+  let n = 3;
+  for (const [action, waiting, back] of [['add', 'add', 'menu'], ['x:add', 'x:add', 'x:menu'], ['tt:add', 'tt:add', 'tt:menu']]) {
+    applyUpdate(s, callback(n++, 200, action), 2200);
+    assert.doesNotMatch(s.replies[`reply:${n - 1}`].body.text, /\/cancel/);
+    applyUpdate(s, message(n++, 200, '/cancel'), 2300);
+    assert.equal(s.users['200'].waiting, waiting);
+    applyUpdate(s, callback(n++, 200, back), 2400);
+    assert.equal(s.users['200'].waiting, undefined);
+  }
 });
 
 test('two users share events but acknowledge and retry media independently across restart', async t => {
@@ -193,7 +210,7 @@ test('prototype-named accounts remain own subscriptions through JSON/clone round
   const f = fixture(t);
   let s = f.settings, n = 1;
   for (const name of ['constructor', '__proto__', 'tostring']) {
-    applyUpdate(s, message(n++, 100, '/add ' + name), 2000);
+    applyUpdate(s, message(n++, 100, '/igadd ' + name), 2000);
     s = structuredClone(JSON.parse(JSON.stringify(s)));
     assert.equal(Object.hasOwn(s.users['100'].targets, name), true);
     applyUpdate(s, callback(n++, 100, 'account:' + name), 2100);
@@ -321,12 +338,13 @@ test('adding/removing targets takes effect in the running worker without restori
 
 test('complete controller persists update offsets and menus across restart using the real service loop', async t => {
   const { run } = await import('../src/telegram-control.mjs');
-  const f = fixture(t), sent = [], methods = [];
+  const f = fixture(t), sent = [], methods = [], commandMenus = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const method = String(url).split('/').at(-1), body = JSON.parse(options.body); methods.push(method);
     let result = true;
     if (method === 'getWebhookInfo') result = { url: '' };
-    if (method === 'getUpdates') result = [message(1, 200, '/add charlie'), callback(2, 200, 'daily:1'), message(3, 999, '/add evil')];
+    if (method === 'setMyCommands') commandMenus.push(body.commands);
+    if (method === 'getUpdates') result = [message(1, 200, '/igadd charlie'), callback(2, 200, 'daily:1'), message(3, 999, '/igadd evil')];
     if (method === 'sendMessage') sent.push(body);
     return { ok: true, json: async () => ({ ok: true, result }) };
   });
@@ -339,6 +357,11 @@ test('complete controller persists update offsets and menus across restart using
   await run({ env, args: ['--once'] });
   saved = readSettings(settingsFile(env)); assert.equal(saved.offset, 4); assert.equal(menuReplies(), before);
   assert.ok(sent.every(body => body.chat_id === '200')); assert.ok(methods.includes('answerCallbackQuery'));
+  assert.equal(commandMenus.length, 2);
+  for (const commands of commandMenus) {
+    assert.deepEqual(commands.map(command => command.command), ['menu', 'status', 'igadd', 'ttadd', 'xadd']);
+    assert.match(commands.find(command => command.command === 'igadd').description, /\/igadd alice/);
+  }
 });
 
 test('export replies are delivered while getUpdates is still waiting for new messages', async t => {

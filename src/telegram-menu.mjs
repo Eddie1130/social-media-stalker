@@ -106,7 +106,7 @@ export function applyUpdate(settings, update, now = Date.now(), statusText = () 
     }
     else if (action === 'list' && /^\d{1,5}$/.test(name)) result = listMenu(user, Number(name), overview('ig'));
     else if (action === 'account' && validUsername(name)) result = accountMenu(user, name);
-    else if (action === 'add') { user.waiting = 'add'; result = panel('請傳送要監看的 Instagram 使用者名稱，例如 alice 或 @alice。\n輸入 /cancel 可取消。', [back]); }
+    else if (action === 'add') { user.waiting = 'add'; result = panel('請傳送要監看的 Instagram 使用者名稱，例如 alice 或 @alice。\n按「主選單」可取消。', [back]); }
     else if (action === 'daily' && ['0', '1'].includes(name)) {
       user.daily = name === '1';
       result = notificationMenu(user);
@@ -146,9 +146,9 @@ export function applyUpdate(settings, update, now = Date.now(), statusText = () 
       }
       ttResult = panel(count < ttLinks.length ? '部分 TikTok 連結格式不支援。' : '', []);
     }
-    const xResult = totalLinks > 10 || /^\/(start|menu|cancel)(?:@[A-Za-z0-9_]+)?$/.test(text) ? undefined : xMessage(settings, user, id, text, linkedText, update.update_id, now, manualJobs);
+    const xResult = totalLinks > 10 || /^\/(start|menu)(?:@[A-Za-z0-9_]+)?$/.test(text) ? undefined : xMessage(settings, user, id, text, linkedText, update.update_id, now, manualJobs);
     if (totalLinks > 10) result = panel('每則訊息最多 10 個連結，請分批傳送。', [back]);
-    else if (/^\/(start|menu|cancel)(?:@[A-Za-z0-9_]+)?$/.test(text)) { delete user.waiting; result = mainMenu(user); }
+    else if (/^\/(start|menu)(?:@[A-Za-z0-9_]+)?$/.test(text)) { delete user.waiting; result = mainMenu(user); }
     else if (/^\/status$/.test(text)) result = panel(statusText(id), [[button('🔄 重新整理', 'status')], back]);
     else if (user.waiting === 'tt:add' || /^\/ttadd\s+/.test(text)) result = tikTokMessage(user, text, now);
     else if (ttResult && !xResult && !hasInstagramLinks(linkedText)) result = ttResult;
@@ -174,8 +174,8 @@ export function applyUpdate(settings, update, now = Date.now(), statusText = () 
         result = panel(error.message === 'MANUAL_TOO_MANY_LINKS' ? '每則訊息最多 10 個連結，請分批傳送。' : '目前只接受 Instagram 貼文、Reel、Story、精選或帳號首頁連結，請確認網址。', [back]);
       }
     }
-    else if (user.waiting === 'add' || /^\/add\s+/.test(text)) {
-      const name = text.replace(/^\/add\s+/, '').replace(/^@/, '').trim().toLowerCase();
+    else if (user.waiting === 'add' || /^\/igadd\s+/.test(text)) {
+      const name = text.replace(/^\/igadd\s+/, '').replace(/^@/, '').trim().toLowerCase();
       if (!validUsername(name)) result = panel('使用者名稱格式不正確，請只輸入帳號名稱。', [back]);
       else {
         const existing = !!userTarget(user, name);

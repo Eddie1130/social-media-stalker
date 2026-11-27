@@ -21,7 +21,7 @@ export function tikTokCallback(user, data, now, overview) {
     delete user.waiting;
     return platformMenu(user, 'tt', action === 'list' && /^\d{1,5}$/.test(name || '') ? Number(name) : 0, overview);
   }
-  if (action === 'add') { user.waiting = 'tt:add'; return panel('請輸入 TikTok 帳號，例如 @alice。輸入 /cancel 取消。'); }
+  if (action === 'add') { user.waiting = 'tt:add'; return panel('請輸入 TikTok 帳號，例如 @alice。按「主選單」可取消。'); }
   const sub = subFor(user, name);
   if (!tikTokName(name) || !sub) return panel('帳號已移除或選單已過期。');
   if (action === 'history' && sub.generation.slice(0, 8) === kind) {

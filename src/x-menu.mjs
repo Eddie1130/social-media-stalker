@@ -43,7 +43,7 @@ export function xCallback(settings, user, id, data, updateId, now, overview) {
   if (prefix !== 'x') return;
   if (action === 'menu') { delete user.waiting; return xMainMenu(user, overview); }
   if (action === 'list' && /^\d{1,5}$/.test(name)) return xListMenu(user, Number(name), overview);
-  if (action === 'add') { user.waiting = 'x:add'; return panel('請傳送 X 使用者名稱，例如 alice 或 @alice。\n輸入 /cancel 可取消。', [back]); }
+  if (action === 'add') { user.waiting = 'x:add'; return panel('請傳送 X 使用者名稱，例如 alice 或 @alice。\n按「X 選單」可取消。', [back]); }
   if (action === 'download') { delete user.waiting; return panel('貼上 x.com、twitter.com 或 fxtwitter.com 的單篇貼文連結，即可下載文字與媒體。\n貼上帳號首頁會先詢問是否訂閱。', [back]); }
   if (action === 'follow' && validXUsername(name)) return addTarget(user, name, now);
   if (action === 'account' && validXUsername(name)) return xAccountMenu(user, name);
@@ -65,11 +65,6 @@ export function xMessage(settings, user, id, text, linkedText, updateId, now, ma
     const raw = text.replace(/^\/xadd(?:@[A-Za-z0-9_]+)?\s*/i, '');
     if (!raw) { user.waiting = 'x:add'; return panel('請傳送要監看的 X 使用者名稱。', [back]); }
     return addTarget(user, raw, now);
-  }
-  if (/^\/xhistory(?:@[A-Za-z0-9_]+)?(?:\s|$)/i.test(text)) {
-    const args = text.replace(/^\/xhistory(?:@[A-Za-z0-9_]+)?\s*/i, '').split(/\s+/);
-    if (args.length !== 1) return panel('請使用 /xhistory 帳號，系統會自動封存完整歷史。', [back]);
-    return history(settings, user, id, updateId, args[0].replace(/^@/, '').toLowerCase(), now);
   }
   const candidates = linkedText.match(xLinkPattern) || [];
   if (candidates.length) {

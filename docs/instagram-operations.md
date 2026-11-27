@@ -146,7 +146,8 @@ without saved Telegram IDs cannot be removed automatically.
 
 Navigation, refresh, settings and account-entry replies edit the existing bot message.
 A deleted or uneditable menu gets a replacement. `/status` shows your subscriptions
-and relevant incidents; `/cancel` exits an account-entry prompt.
+and relevant incidents; use the back button or `/menu` to exit an account-entry prompt.
+Use `/igadd alice` to add an Instagram subscription.
 
 The owner is `TELEGRAM_OWNER_USER_ID`, or the positive private-user
 `TELEGRAM_CHAT_ID` when the owner variable is omitted. If the old destination is a

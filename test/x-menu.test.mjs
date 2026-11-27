@@ -46,33 +46,34 @@ test('X settings use subscription generations and confirmation before removal', 
     for (const button of row) assert.ok(Buffer.byteLength(button.callback_data) <= 64);
 });
 
-test('X backfill requests require a current personal subscription and reject date ranges', t => {
+test('X backfill buttons require a current personal subscription and generation', t => {
   const { settings: s } = fixture(t);
-  applyUpdate(s, message(1, 100, '/xhistory alice'), 2000);
+  applyUpdate(s, callback(1, 100, 'x:history:alice:invalid'), 2000);
   assert.deepEqual(s.xRequests || {}, {});
   applyUpdate(s, message(2, 100, '/xadd alice'), 2100);
-  applyUpdate(s, message(3, 100, '/xhistory alice'), 2200);
+  const gen = s.users['100'].xTargets.alice.generation.slice(0, 8);
+  applyUpdate(s, callback(3, 100, `x:history:alice:${gen}`), 2200);
   assert.deepEqual(s.xRequests['100-3-0'], { id: '100-3-0', userId: '100', type: 'history', username: 'alice', at: 2200 });
-  applyUpdate(s, message(4, 100, '/xhistory alice 2024-01-01 2025-01-01'), Date.parse('2026-11-13T00:00:00Z'));
+  applyUpdate(s, callback(4, 100, 'x:history:alice:stale'), 2300);
   assert.equal(s.xRequests['100-4-0'], undefined);
-  for (const [i, dates] of ['2024-02-30 2025-01-01', '2025-01-01 2024-01-01', '2024-01-01'].entries())
-    applyUpdate(s, message(5 + i, 100, '/xhistory alice ' + dates), 2400);
   assert.equal(Object.keys(s.xRequests).length, 1);
   assert.equal(validateSettings(s), s);
 });
-test('date ranges and stale date buttons cannot enqueue history', t => {
+test('removed xhistory commands and stale date buttons cannot enqueue history', t => {
   const f=fixture(t),s=f.settings,now=Date.parse('2026-11-13T09:00:00Z');
   applyUpdate(s,message(1,100,'/xadd alice'),now);
   applyUpdate(s,message(2,100,'/xhistory alice 2006-01-01 9999-12-31'),now);
   applyUpdate(s,message(3,100,'/xhistory alice 2026-11-14 2026-11-15'),now);
   assert.equal(Object.keys(s.xRequests||{}).length,0);
   applyUpdate(s,message(4,100,'/xhistory alice 2026-11-13 2026-11-14'),now);
+  applyUpdate(s,message(5,100,'/xhistory alice'),now);
+  applyUpdate(s,message(6,100,'/xhistory@stalker_bot alice'),now);
   assert.equal(Object.keys(s.xRequests||{}).length,0);
   const gen=s.users['100'].xTargets.alice.generation.slice(0,8);
-  applyUpdate(s,callback(5,100,'x:dates:alice:'+gen),now);
+  applyUpdate(s,callback(7,100,'x:dates:alice:'+gen),now);
   assert.equal(Object.keys(s.xRequests||{}).length,0);
-  applyUpdate(s,callback(6,100,'x:account:alice'),now);
-  assert.ok(!s.replies['reply:6'].body.reply_markup.inline_keyboard.flat().some(b=>b.callback_data.startsWith('x:dates:')));
+  applyUpdate(s,callback(8,100,'x:account:alice'),now);
+  assert.ok(!s.replies['reply:8'].body.reply_markup.inline_keyboard.flat().some(b=>b.callback_data.startsWith('x:dates:')));
 });
 
 test('private identity and whitelist protect X buttons, commands and manual downloads', t => {
@@ -171,8 +172,8 @@ test('X status scopes targets and jobs to each user and reports unavailable prog
   const f = fixture(t), s = f.settings, state = path.join(f.dir, 'state');
   applyUpdate(s, message(1, 100, '/xadd alice'), 2000);
   applyUpdate(s, message(2, 200, '/xadd bob'), 2000);
-  applyUpdate(s, message(3, 100, '/xhistory alice'), 2100);
-  applyUpdate(s, message(4, 200, '/xhistory bob'), 2100);
+  applyUpdate(s, callback(3, 100, `x:history:alice:${s.users['100'].xTargets.alice.generation.slice(0, 8)}`), 2100);
+  applyUpdate(s, callback(4, 200, `x:history:bob:${s.users['200'].xTargets.bob.generation.slice(0, 8)}`), 2100);
   atomic(path.join(state, 'x/health.json'), { at: Date.now(), targets: [{ username: 'alice', saved: 8, pending: 2 }, { username: 'bob', saved: 77 }], pool: { active: 2, locked: 1 } });
   atomic(path.join(state, 'x/jobs/100-3-0.json'), { status: 'working', reason: 'X_NO_ACCOUNT_AVAILABLE', posts: 5, phase: 'search', progress: { completedWindows: 4, partialWindows: 1, failedWindows: 0 } });
   atomic(path.join(state, 'x/jobs/200-4-0.json'), { status: 'failed', reason: 'BOB_PRIVATE_ERROR' });
@@ -205,6 +206,6 @@ test('X menu waiting, list paging and expired buttons remain isolated from IG ac
   applyUpdate(s, callback(15, 100, 'x:download'), 2600);
   assert.match(reply(s, 15).text, /fxtwitter/);
   applyUpdate(s, callback(16, 100, 'x:add'), 2700);
-  applyUpdate(s, message(17, 100, '/cancel'), 2800);
+  applyUpdate(s, callback(17, 100, 'x:menu'), 2800);
   assert.equal(s.users['100'].waiting, undefined);
 });
