@@ -199,12 +199,80 @@ class ExportTest(unittest.TestCase):
         self.save_settings()
         with self.service.download(first) as (found, _):
             self.assertIsNone(found)
+
         with self.service.download(token) as (found, _):
             self.assertIsNotNone(found)
         self.settings["users"]["2"]["xTargets"]["alice"] = {"generation": "new-generation"}
         self.save_settings()
         with self.service.download(first) as (found, _):
             self.assertIsNone(found)
+
+    def test_x_export_preserves_historical_photo_quote_repost_and_gif_alt(self):
+        photo = "https://pbs.twimg.com/media/shared.jpg"
+        gif = "https://video.twimg.com/animated.mp4?private=signed"
+        files = ["x/alice/media/101_01.jpg", "x/alice/media/202_01.jpg", "x/alice/media/202_1001.mp4"]
+        for file in files:
+            self.write(file, b"archived media")
+        self.write("x/alice/posts/101.json", json.dumps({
+            "result": {"contentId": "101", "caption": "caption", "url": "https://x.com/alice/status/101", "files": [{"relativePath": f} for f in files]},
+            "event": {"media": [
+                {"sourceId": "101", "index": 1, "url": photo + "?name=orig"},
+                {"sourceId": "202", "index": 1, "url": photo + "?name=orig"},
+                {"sourceId": "202", "index": 1001, "url": gif}],
+                "raw": {"raw_twscrape": {"id": 303, "retweetedTweet": {
+                    "id": 101, "media": {"photos": [{"url": photo, "altText": "原圖\n說明 🌸"}]},
+                    "quotedTweet": {"id": 202, "media": {
+                        "photos": [{"url": photo, "altText": "引用圖說"}],
+                        "animated": [{"videoUrl": gif, "altText": "動畫說明"}]}}}}}}}).encode())
+        job, _ = self.ready()
+        with zipfile.ZipFile(self.out / (job["id"] + ".zip")) as archive:
+            manifest = json.loads(archive.read("export-manifest.json"))
+            record = next(r for r in manifest["records"] if r["id"] == "101")
+            self.assertEqual(record["mediaAlt"], [
+                {"file": files[0], "altText": "原圖\n說明 🌸"},
+                {"file": files[1], "altText": "引用圖說"},
+                {"file": files[2], "altText": "動畫說明"}])
+            text = archive.read("X-ALT.txt").decode()
+            for value in files + ["原圖\n說明 🌸", "引用圖說", "動畫說明"]:
+                self.assertIn(value, text)
+            self.assertNotIn("private=signed", text)
+            self.assertNotIn("pbs.twimg.com", json.dumps(manifest))
+            self.assertNotIn("x/alice/posts/101.json", archive.namelist())
+
+    def test_x_export_preserves_fx_alt_without_duplicate_or_unrelated_media(self):
+        url = "https://pbs.twimg.com/media/photo.jpg?name=orig"
+        file = "x/alice/media/101_01.jpg"
+        self.write(file, b"image")
+        self.write("x/alice/posts/101.json", json.dumps({
+            "result": {"contentId": "101", "url": "https://x.com/alice/status/101", "files": [{"relativePath": file}]},
+            "event": {"media": [{"sourceId": "101", "index": 1, "url": url}], "raw": {
+                "id": "101", "media": {"all": [
+                    {"url": url, "type": "photo", "altText": "説明 <img>"},
+                    {"url": "https://pbs.twimg.com/media/other.jpg", "altText": "unselected"},
+                    {"url": url, "altText": {"secret": "malformed"}}],
+                    "photos": [{"url": url, "altText": "説明 <img>"}]}}}}).encode())
+        job, _ = self.ready()
+        with zipfile.ZipFile(self.out / (job["id"] + ".zip")) as archive:
+            manifest = json.loads(archive.read("export-manifest.json"))
+            record = next(r for r in manifest["records"] if r["id"] == "101")
+            self.assertEqual(record["mediaAlt"], [{"file": file, "altText": "説明 <img>"}])
+            text = archive.read("X-ALT.txt").decode()
+            self.assertEqual(text.count("説明 <img>"), 1)
+            self.assertNotIn("unselected", text)
+            self.assertNotIn("malformed", text)
+
+    def test_x_export_without_alt_has_readable_explanation(self):
+        job, _ = self.ready()
+        with zipfile.ZipFile(self.out / (job["id"] + ".zip")) as archive:
+            self.assertIn("沒有已保存的 ALT", archive.read("X-ALT.txt").decode())
+
+    def test_x_export_rebuilds_legacy_zip_and_preserves_existing_download(self):
+        old, token = self.ready("2")
+        old.pop("xAltVersion", None)
+        new, _ = self.ready("3")
+        self.assertNotEqual(old["id"], new["id"])
+        with self.service.download(token) as (found, _):
+            self.assertIsNotNone(found)
 
     def test_expiry_allows_active_transfer_and_defers_deletion(self):
         job, token = self.ready()
