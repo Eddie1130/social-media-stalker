@@ -17,6 +17,7 @@ so rotate 90 degrees counter-clockwise to restore them)::
 import argparse
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 VIDEO_EXTS = {'.mp4', '.mov', '.m4v', '.ts', '.flv', '.mkv'}
@@ -53,26 +54,32 @@ def rotate_file(path, degrees, keep_original=True, force=False, dry_run=False):
         raise FileNotFoundError(path)
     if path.suffix.lower() not in VIDEO_EXTS:
         raise ValueError(f'unsupported file type: {path.suffix}')
-    temporary = path.with_name(path.stem + '.rotate.tmp' + path.suffix)
-    backup = path.with_name(path.stem + '.orig' + path.suffix)
-    command = build_command(path, temporary, degrees)
+    backup = path.with_name('.' + path.stem + '.orig' + path.suffix)
     if dry_run:
-        print(' '.join(command))
+        print(' '.join(build_command(path, path.parent / '<temporary-directory>' / path.name, degrees)))
         return None
     if keep_original and backup.exists() and not force:
         raise FileExistsError(f'backup already exists: {backup}')
-    subprocess.run(command, check=True)
-    if not temporary.exists() or temporary.stat().st_size == 0:
-        temporary.unlink(missing_ok=True)
-        raise ValueError('rotated output is missing or empty')
-    if keep_original:
-        if backup.exists():
-            backup.unlink()
-        path.replace(backup)
-        temporary.replace(path)
-        return backup
-    temporary.replace(path)
-    return None
+    with TemporaryDirectory(prefix='.rotate-', dir=path.parent) as directory:
+        temporary = Path(directory) / path.name
+        subprocess.run(build_command(path, temporary, degrees), check=True)
+        if not temporary.exists() or temporary.stat().st_size == 0:
+            raise ValueError('rotated output is missing or empty')
+        previous_backup = Path(directory) / 'previous-backup'
+        if keep_original and force and backup.exists():
+            previous_backup.hardlink_to(backup)
+            staged_backup = Path(directory) / 'original'
+            staged_backup.hardlink_to(path)
+            staged_backup.replace(backup)
+        elif keep_original:
+            backup.hardlink_to(path)
+        try:
+            temporary.replace(path)
+        except OSError:
+            if previous_backup.exists():
+                previous_backup.replace(backup)
+            raise
+    return backup if keep_original else None
 
 
 def main(argv=None):
@@ -81,7 +88,7 @@ def main(argv=None):
     parser.add_argument('--rotate', type=int, choices=(90, 180, 270), required=True,
                         help='degrees to rotate the picture counter-clockwise')
     parser.add_argument('--no-keep-original', dest='keep_original', action='store_false',
-                        help='do not keep the original as <name>.orig<ext>')
+                        help='do not keep the original as .<name>.orig<ext>')
     parser.add_argument('--force', action='store_true', help='overwrite an existing .orig backup')
     parser.add_argument('--dry-run', action='store_true', help='print commands without running')
     args = parser.parse_args(argv)
