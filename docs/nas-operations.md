@@ -2,6 +2,21 @@
 
 正式服務位於 `ssh nas` 的 `/volume1/docker/social-media-stalker`。
 
+## NAS 開機時恢復 TikTok
+
+在 DSM **控制台 → 工作排程器 → 新增 → 觸發的任務 → 使用者定義的指令碼**，
+將事件設為 **開機**，執行帳號選 `Eddie`（具有 Docker 存取權），並啟用任務。
+在工作設定填入以下命令。
+
+```sh
+/bin/sh /volume1/docker/social-media-stalker/scripts/restore-tiktok-after-boot.sh
+```
+
+腳本使用既有容器，等各自的 VPN 健康及解析器 HTTP 正常才啟動依賴服務。
+正式分支也會等待共用 Telegram 容器健康；獨立錄影只啟動 `tiktok-recorder-record-only`。
+等待時間共用 20 分鐘上限，退出碼 1 表示至少一組未完成，DSM 任務輸出會列出等待的服務。
+建立後可在 DSM 手動執行一次，確認任務有權使用 Docker。若打算在開機後讓 TikTok 維持停機，先停用這個開機任務。
+
 ## TikTok catalog 的 NAS 設定
 
 NAS `.env` 使用 `TIKTOK_CATALOG_FREEZE_IDLE=0`，使帳號切換時保持腳本可執行；
