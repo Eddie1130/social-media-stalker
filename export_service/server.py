@@ -24,6 +24,7 @@ RESERVE = 1024**3
 ACTIVE = {"queued", "building"}
 HEARTBEAT_INTERVAL = 15
 PROGRESS_INTERVAL = 10
+X_ALT_VERSION = 1
 
 
 def atomic(file, value):
@@ -151,7 +152,7 @@ class ExportService:
         platform, name = preview["platform"], preview["name"]
         jobs = self.state["jobs"]
         # Repeated confirmation of the same target is harmless.
-        existing = next((job for job in jobs.values() if job["platform"] == platform and job["name"] == name and (job["status"] in ACTIVE or job["status"] == "ready" and job["expires"] > self.clock())), None)
+        existing = next((job for job in jobs.values() if job["platform"] == platform and job["name"] == name and (job["status"] in ACTIVE or job["status"] == "ready" and job["expires"] > self.clock() and (platform != "x" or job.get("xAltVersion") == X_ALT_VERSION))), None)
         if any(uid in job["waiters"] and job["status"] in ACTIVE and job is not existing for job in jobs.values()):
             raise ValueError("ONE_PENDING_REQUEST")
         if not existing:
@@ -364,6 +365,14 @@ class ExportService:
                         job.update(done=job["done"] + 1, processedBytes=processed)
                 manifest = {"platform": job["platform"], "account": job["name"], "snapshotAt": snapshot_at, "files": saved, "missing": sorted(set(missing)), "records": snapshot["records"]}
                 archive.writestr("export-manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+                if job["platform"] == "x":
+                    lines = ["X 媒體 ALT 替代文字", "只列出封存中已保存的 ALT；未列出不代表原文一定沒有 ALT。", ""]
+                    for record in manifest["records"]:
+                        for item in record.get("mediaAlt", []):
+                            lines.extend([record.get("url") or "", "檔案：" + item["file"], "ALT：", item["altText"], ""])
+                    if not any(record.get("mediaAlt") for record in manifest["records"]):
+                        lines.append("沒有已保存的 ALT。")
+                    archive.writestr("X-ALT.txt", "\n".join(lines))
                 archive.writestr("缺失清單.txt", "\n".join(manifest["missing"]) or "沒有已知缺失。")
             with open(temporary, "rb") as stream:
                 os.fsync(stream.fileno())
@@ -371,6 +380,8 @@ class ExportService:
             with self.guard:
                 os.replace(temporary, self.dir / (job["id"] + ".zip"))
                 job.update(status="ready", expires=self.clock() + TTL, bytes=(self.dir / (job["id"] + ".zip")).stat().st_size, missing=len(set(missing)))
+                if job["platform"] == "x":
+                    job["xAltVersion"] = X_ALT_VERSION
                 settings = self.settings()
                 for uid, waiter in list(job["waiters"].items()):
                     if generation(settings, uid, job["platform"], job["name"]) == waiter["generation"]:

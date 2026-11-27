@@ -88,6 +88,69 @@ def folder_name(value):
     return value
 
 
+def x_media_alt(event, files):
+    """Match public ALT to archived media by source tweet, URL and file identity."""
+    def url_key(value):
+        if isinstance(value, str):
+            try:
+                parsed = urlsplit(value)
+                return parsed.netloc, parsed.path
+            except ValueError:
+                pass
+        return None
+
+    descriptions = {}
+
+    def collect(post):
+        if not isinstance(post, dict):
+            return
+        source = str(post.get("id_str") or post.get("id") or "")
+        media = post.get("media")
+        if isinstance(media, dict):
+            for group in ("all", "photos", "videos", "animated"):
+                items = media.get(group)
+                if not isinstance(items, list):
+                    continue
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    text = item.get("altText")
+                    if not isinstance(text, str) or not text.strip():
+                        continue
+                    urls = [item.get("url"), item.get("videoUrl")]
+                    variants = item.get("variants")
+                    if isinstance(variants, list):
+                        urls.extend(v.get("url") for v in variants if isinstance(v, dict))
+                    for url in urls:
+                        key = url_key(url)
+                        if key:
+                            descriptions[(source, key)] = text
+        for key in ("quote", "quotedTweet", "retweetedTweet"):
+            collect(post.get(key))
+
+    raw = event.get("raw")
+    if isinstance(raw, dict):
+        collect(raw.get("raw_twscrape", raw))
+    identities = {}
+    for file in files:
+        match = re.fullmatch(r"(\d+)_(\d{2,4})\.(?:jpg|jpeg|png|webp|mp4|gif)", PurePosixPath(file).name)
+        if match:
+            identities[(match[1], int(match[2]))] = file
+    output, seen = [], set()
+    for item in event.get("media") or []:
+        if not isinstance(item, dict):
+            continue
+        source, index = str(item.get("sourceId", "")), item.get("index")
+        if not isinstance(index, int):
+            continue
+        file = identities.get((source, index))
+        text = descriptions.get((source, url_key(item.get("url"))))
+        if file and file not in seen and text:
+            output.append({"file": file, "altText": text})
+            seen.add(file)
+    return output
+
+
 class Snapshot:
     def __init__(self, root, state, platform, name):
         if not valid_name(platform, name):
@@ -199,7 +262,7 @@ class Snapshot:
                     self.add(relative, True)
                 for index, _ in enumerate(result.get("errors", []), 1):
                     self.missing.append(f"{base}/posts/{file.stem}:media-error-{index}")
-                self.records.append({"id": result.get("contentId"), "kind": result.get("kind"), "caption": result.get("caption", ""), "url": public_url(result.get("url"), "x"), "publishedAt": event.get("publishedAt"), "files": files})
+                self.records.append({"id": result.get("contentId"), "kind": result.get("kind"), "caption": result.get("caption", ""), "url": public_url(result.get("url"), "x"), "publishedAt": event.get("publishedAt"), "files": files, "mediaAlt": x_media_alt(event, files)})
             except (OSError, ValueError, KeyError):
                 self.missing.append(str(file.relative_to(self.root)))
 
@@ -262,6 +325,8 @@ class Snapshot:
                 if not chosen:
                     continue
                 record = {**record, "files": chosen}
+                if "mediaAlt" in record:
+                    record["mediaAlt"] = [item for item in record["mediaAlt"] if item["file"] in chosen]
             records.append(record)
         self.records = records
         return {"files": list(self.files.values()), "missing": sorted(set(self.missing)), "records": self.records, "bytes": sum(f["size"] for f in self.files.values())}
