@@ -7,6 +7,17 @@
 - 規範及需求兩項平行審查均無阻擋發現；以 Python 內建 trace 量測新增 ALT 擷取函式的行覆蓋率為 89.5%。NAS 隔離容器的既有測試集加本次案例共 27 項全部通過，並以四個帳號的真實封存確認 ALT 可對應至媒體檔案。
 - 部署：NAS 保留基底 `8d37f68` 及原有未提交修改，先備份後套用 `aad0976` 功能補丁，兩個執行程式的 NAS／容器雜湊與本機一致；僅透過 `igctl` 重啟 `archive-export`，已載入 ALT 匯出版本 1，容器為 `healthy`、重啟計數 0，近期日誌無錯誤。未更動平台監控、Bot 或正式資料。
 
+## 2026-11-27｜X 圖片 ALT 保存範圍核對
+
+- 啟用 ALT 匯出前核對程式碼：X 媒體正規化未獨立保留 ALT 欄位，貼文文字檔、Telegram 通知及 Markdown 未輸出作者的圖片替代文字。貼文 JSON 保留 `event.raw`，歷史 JSONL／SQLite 保留解析後的 `raw_twscrape`，其中包含上游解析模型的 ALT。
+- 調查當時 Telegram 封存匯出僅納入媒體與貼文文字檔，貼文 JSON 不納入，匯出紀錄亦無 ALT 欄位；後續已加入 ALT 匯出，見上節部署紀錄。
+- 改以 `192.168.0.14` 成功 SSH 至 NAS，正式目錄為基底 `8d37f68` 加既有未提交變更；核對相關程式，X worker 與匯出容器皆健康。最初唯讀抽查 200 份正式貼文 JSON，全部可解析，找到 65 個 `altText` 欄位，其中 2 個為非空文字，位於 `event.raw.raw_twscrape.media.photos[].altText`。這份抽查確認內部歷史封存具有 ALT，但不能用來推論擷取完整率；本次未變更執行程式或重啟服務。
+- 進一步核對 NAS 安裝的 twscrape 為 `0.21.0`，並參照 [twscrape v0.21.0 模型](https://github.com/vladkens/twscrape/blob/v0.21.0/twscrape/models.py) 與 [FxTwitter 圖片處理](https://github.com/FxEmbed/FxEmbed/blob/b6f3202e28c37e692f5ebfde4304fde91cb18944/packages/atmosphere/src/helpers/media.ts)：兩者逐張處理回傳圖片，直接將 `ext_alt_text` 映射至 `altText`，沒有 ALT 抽樣或筆數上限。更正先前「部分保存」用詞：抽查非空 ALT 數量不能代表擷取率；空值也不能單憑封存判定為漏抓。
+- 全量唯讀統計 NAS 四個歷史 SQLite，共 32,105 篇貼文；包含巢狀引用及轉發，按圖片 URL（移除 query）去重後為 16,810 張圖片，其中 2,141 張有非空 ALT，14,669 張為空值或 null，缺少 `altText` 欄位為 0。這是當時已保存資料的統計，並非相對 X 全站原文的完整率。
+- 全量掃描訂閱及手動封存共 31,958 份貼文 JSON，無解析錯誤；來源為 twscrape 的 31,775 份、FxTwitter 的 178 份，其餘 5 份無法按 `event.raw` 判定來源。圖片 URL 去重後，twscrape 為 16,747 張，其中 2,141 張有非空 ALT、14,606 張為空值或 null；FxTwitter 為 248 張，全部未含 ALT 欄位。兩來源聯集為 16,991 張，2,141 張有非空 ALT。非空照片 ALT 欄位出現 2,621 次（引用／轉發會重複），另有 3 次動畫 ALT；不可將出現次數與去重圖片數混用。
+- 從歷史資料庫挑選兩篇已知有圖片 ALT 的貼文，唯讀即時查詢公開 FxTwitter API；兩篇均回 HTTP／API 200，分別回傳 1 張及 4 張圖片，每篇各 1 個非空 ALT，且文字均與歷史封存一致。既有 FxTwitter 封存中的 0 筆 ALT 不能解讀成該 API 不支援 ALT，也不能據此判定既有 248 張圖片曾有 ALT 而漏抓。
+- 歷史 SQLite 補算所有媒體類型：16,810 張圖片中 2,141 張有 ALT，22 個動畫 GIF 中 3 個有 ALT，1,559 個影片中 0 個有 ALT；去重後共有 2,144 個媒體保存非空 ALT。
+
 ## 重點摘要（2026-11-16 至 2026-11-27）
 
 - **11/27｜NAS 開機復原：** NAS 重開後，TikTok 服務因共用 VPN 尚未就緒而停機。正式 Catalog、LIVE、兩組解析器及獨立錄影已恢復。復原腳本已在 NAS 實跑成功，DSM 開機排程仍待管理員註冊。
