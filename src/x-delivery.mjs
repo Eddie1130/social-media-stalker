@@ -21,28 +21,29 @@ function notificationText(event) {
   const { result, kind, username, statusId, publishedAt, quote } = event;
   const repost = kind === 'repost';
   const type = `[X/twitter ${kindLabels[kind]}]`;
-  const typeOriginal = '[X/twitter Post]';
   const time = Number.isFinite(publishedAt) ? formatJST(publishedAt) : '';
   const author = result.url.split('/')[3];
-  const originalPostId = statusId;
-  const originalPostTime = time;
-  const originalPostContent = result.caption;
   if (kind === 'quote') {
-    const quoteAuthor = /^[a-z0-9_]{1,15}$/i.test(quote?.author ?? '') ? `Quote @${quote.author}` : 'Quoted post';
+    const quoteAuthor = typeof quote?.author === 'string' && /^[a-z0-9_]{1,15}$/i.test(quote.author) ? quote.author : '';
+    const quoteId = typeof quote?.statusId === 'string' && /^[1-9]\d{0,24}$/.test(quote.statusId) ? quote.statusId : '';
+    const quoteTime = Number.isFinite(quote?.publishedAt) ? formatJST(quote.publishedAt) : '';
+    const quoteText = typeof quote?.text === 'string' ? quote.text : '';
+    const quoteUrl = quoteAuthor && quoteId ? `https://x.com/${quoteAuthor}/status/${quoteId}` : '';
     return [
       `@${username}`,
       type,
       statusId,
       time,
       result.caption,
+      result.url,
       quoteSeparator,
       'Quote',
-      quoteAuthor,
-      typeOriginal,
-      originalPostId,
-      originalPostTime,
-      originalPostContent,
-      result.url,
+      quoteAuthor && `@${quoteAuthor}`,
+      '[X/twitter Post]',
+      quoteId,
+      quoteTime,
+      quoteText,
+      quoteUrl,
     ].filter(Boolean).join('\n');
   }
   return [
@@ -50,7 +51,6 @@ function notificationText(event) {
     (!repost && time) || '發佈時間未知',
     repost ? `原作者 @${author}` : '',
     result.caption,
-    kind === 'quote' && typeof quote?.text === 'string' && quote.text ? `\n${quoteSeparator}\n${quoteAuthor}\n${quote.text}` : '',
     repost && time ? `原文時間：${time}` : '',
     result.url,
   ].filter(Boolean).join('\n');

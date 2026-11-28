@@ -282,7 +282,6 @@ test('monitored X albums include the post text only in the first media caption',
 for (const [kind, expected] of [
   ['post', ['[X/twitter Post] 123', '2026-10-16 01:00:00 JST', 'hello']],
   ['repost', ['[X/twitter Repost]', '發佈時間未知', '原作者 @bob', 'hello', '原文時間：2026-10-16 01:00:00 JST']],
-  ['quote', ['[X/twitter Quote]', '123', '2026-10-16 01:00:00 JST', 'hello', '────────────', 'Quote', 'Quote @bob', '[X/twitter Post]', '123', '2026-10-16 01:00:00 JST', 'hello']],
 ]) {
   test(`X ${kind} notification formats its header and content`, async t => {
     const f = fixture(t);
@@ -293,3 +292,27 @@ for (const [kind, expected] of [
     assert.deepEqual(f.calls[0].body.text.split('\n'), ['@alice', ...expected, f.event.result.url]);
   });
 }
+
+test('X quote notification distinguishes the quote from the original post', async t => {
+  const f = fixture(t);
+  Object.assign(f.event, {
+    kind: 'quote', publishedAt: 1792080000000,
+    quote: { author: 'bob', statusId: '456', publishedAt: 1792076400000, text: 'original' },
+  });
+  f.event.result.url = 'https://x.com/alice/status/123';
+  f.publish();
+  assert.equal(await f.delivery().drain(f.client), true);
+  assert.deepEqual(f.calls[0].body.text.split('\n'), [
+    '@alice', '[X/twitter Quote]', '123', '2026-10-16 01:00:00 JST', 'hello', f.event.result.url,
+    '────────────', 'Quote', '@bob', '[X/twitter Post]', '456', '2026-10-16 00:00:00 JST',
+    'original', 'https://x.com/bob/status/456',
+  ]);
+});
+
+test('X quote notifications preserve original text in older queued events', async t => {
+  const f = fixture(t);
+  Object.assign(f.event, { kind: 'quote', quote: { author: 'bob', text: 'original' } });
+  f.publish();
+  assert.equal(await f.delivery().drain(f.client), true);
+  assert.match(f.calls[0].body.text, /Quote\n@bob\n\[X\/twitter Post\]\noriginal$/);
+});

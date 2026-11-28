@@ -11,7 +11,7 @@ import { atomic, load, log } from './error-monitor.mjs';
 import { readSettings, settingsFile } from './telegram-settings.mjs';
 import { XArchive } from './x-archive.mjs';
 import { XPendingStore, syncDirectory } from './x-pending-store.mjs';
-import { normalizeFxTimeline, normalizeFxPost, normalizeHistory, parseXLink, validXUsername } from './x-model.mjs';
+import { normalizeFxTimeline, normalizeFxPost, normalizeHistory, parseXLink, quotedPost, validXUsername } from './x-model.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const eventKey = event => `${event.kind}:${event.statusId}`;
@@ -280,8 +280,7 @@ export class XWatcher {
           const result=await this.archive.save(event);
           if(result.errors?.length) throw Error('X_MEDIA_DOWNLOAD_INCOMPLETE');
           if(p.recipients.length) {
-            const quoted = event.kind === 'quote' ? event.raw?.quote : undefined;
-            const quote = quoted ? { author: quoted.author?.screen_name, text: quoted.text ?? quoted.raw_text?.text } : undefined;
+            const quote = event.kind === 'quote' ? quotedPost(event.raw) : undefined;
             this.emit({type:'post',username:name,kind:event.kind,statusId:event.statusId,publishedAt:event.publishedAt,at:p.at,recipients:p.recipients,result,quote},`${name}:${key}:${p.at}`);
           }
           delete a.pending[key];
