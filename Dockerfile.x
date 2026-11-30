@@ -8,5 +8,5 @@ WORKDIR /app
 COPY requirements-x.txt ./
 RUN pip install --no-cache-dir -r requirements-x.txt
 COPY src ./src
-COPY x_archive.py extract_x_archive.py x_history_worker.py ./
+COPY x_archive.py extract_x_archive.py x_history_worker.py x_relationships.py relationship_archive.py ./
 CMD ["node", "/app/src/x-watch.mjs"]

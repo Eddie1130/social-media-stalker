@@ -36,6 +36,7 @@ downloads/tiktok/<帳號>/live/<錄影開始時間>_JST_<直播ID>.mp4
 
 `.env.tiktok` 保存 Surfshark OpenVPN service 憑證及 Local Bot API 的 `TELEGRAM_API_ID`／`TELEGRAM_API_HASH`，範本為 `.env.tiktok.example`。
 TikTok Cookie 保存在 `data/tiktok/cookies.json`，支援名稱到值的 object；匯入時也支援 Chrome array。
+若需要為 `tiktok-watch` 使用獨立的登入 Cookie，在專案的 Compose `.env` 設定 `TIKTOK_LIVE_WATCH_COOKIE_PATH`，例如 `./data/tiktok/live-watch-cookies.json`。先建立該檔案並限制讀取權限。此設定只套用於直播錄影 worker。
 這些檔案不會加入 Git 或 Docker build context。VPN 及 Local API 私密設定檔使用 0600，Cookie 目錄使用 0700。
 既有 `.env.telegram` 的 bot token 保持作為三平台共用 bot，不另外建立 TikTok poller。
 TikTok worker／resolver 共用 Gluetun 網路，VPN 斷線時由 Gluetun 防止流量直接外洩。

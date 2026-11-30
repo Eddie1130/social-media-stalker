@@ -2,6 +2,7 @@
 
 以 `AGENTS.md` 為準；正式環境在 NAS `/volume1/docker/social-media-stalker`。
 
+- 禁止在任何專案檔案中寫入真實社群帳號名稱，包括文件、程式碼、註解、測試、範例、網址及路徑。請改用虛構名稱或遮蔽名稱（例如 `txxxxxp`）。正式帳號只透過受控的執行環境設定或資料庫提供。
 - 修改後須保留兩端未提交修改、更新 `CHANGELOG.md`，並同步 NAS／驗證實際查詢。
 - 部署與回復程序見 `docs/tiktok-catalog-reliability.md`、`docs/nas-operations.md`。
 - NAS Docker 不支援 CFS quota；部署前執行 `./igctl preflight`。自訂 Compose 全域選項放在 `preflight` 後，並與部署使用相同設定。

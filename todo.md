@@ -3,7 +3,7 @@
 ## 功能
 
 - [ ] 建立媒體 viewer。
-- [ ] 監控 follower／following 變化。
+- [~] 監控 follower／following 變化。
 
 ## 穩定性調查（2026-11-17）
 

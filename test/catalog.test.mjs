@@ -268,3 +268,29 @@ test('managed catalog skips pre-subscription posts until requested', async t => 
   assert.equal(Object.keys(watch.state.assets).length, 2);
   assert.ok(Object.values(watch.state.assets).every(asset => asset.telegramDone));
 });
+
+test('catalog guard only admits bounded continuations on the same relationship list', async () => {
+  let handler;
+  const first = { method: 'GET', path: '/api/v1/friendships/123/followers/', search: '?count=50' };
+  const guard = await installCatalogGuard({route: async (_, h) => { handler = h; }}, first, { relationshipBatch: true });
+  const request = async spec => {
+    let allowed = false;
+    await handler({ request: () => ({ url: () => 'https://www.instagram.com'+spec.path+spec.search,
+      method: () => spec.method, postData: () => '', resourceType: () => 'fetch', isNavigationRequest: () => false }),
+    abort: async () => {}, continue: async () => { allowed = true; } });
+    return allowed;
+  };
+  const second = { ...first, search: '?count=50&max_id=second' };
+  assert.throws(() => guard.allowRelationshipPage(second), /GUARD_REJECTED/);
+  assert.equal(await request(first), true);
+  assert.throws(() => guard.allowRelationshipPage({ ...second, method: 'POST' }), /GUARD_REJECTED/);
+  assert.throws(() => guard.allowRelationshipPage({ ...second, path: '/api/v1/friendships/456/followers/' }), /GUARD_REJECTED/);
+  assert.throws(() => guard.allowRelationshipPage({ ...second, search: '?count=50&max_id=x&max_id=y' }), /GUARD_REJECTED/);
+  guard.allowRelationshipPage(second);
+  assert.equal(await request(second), true);
+  assert.equal(await request(second), false);
+  const third = { ...first, search: '?count=50&max_id=third' };
+  guard.allowRelationshipPage(third);
+  assert.equal(await request(third), true);
+  assert.throws(() => guard.allowRelationshipPage({ ...first, search: '?count=50&max_id=fourth' }), /GUARD_REJECTED/);
+});

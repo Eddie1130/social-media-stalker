@@ -7,7 +7,7 @@ def synchronized(fn):
         with self.lock:return fn(self,*args,**kwargs)
     return wrapped
 NAMES=set('settings_commit event_loop api_slot api_http reply_queue reply_total browser_query browser_navigation browser_restart media_download media_bytes media_fsync queue_added queue_completed queue_failed'.split())
-DIMENSIONS={'platform':('ig','x','tt'),'lane':('interactive','media','notice','story','video','content'),'kind':('post','repost','story','profile','like'),'outcome':('ok','error','retry','cancelled')}
+DIMENSIONS={'platform':('ig','x','tt'),'lane':('interactive','media','notice','story','video','content'),'kind':('post','repost','story','profile','like','followers','following'),'outcome':('ok','error','retry','cancelled')}
 BOUNDS=(1,5,10,25,50,100,250,500,1000,2000,5000,10000,30000,60000,180000,float('inf'))
 class PerformanceMetrics:
     def __init__(self,max_series=128):

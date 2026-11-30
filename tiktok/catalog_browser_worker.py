@@ -12,7 +12,7 @@ def serve(reader,writer,session,idle_seconds=1):
             if not line:break
             if len(line)>65536:raise ValueError('TIKTOK_QUERY_TOO_LARGE')
             job=json.loads(line)
-            if not re.fullmatch(r'[a-z0-9_][a-z0-9_.]{0,23}',str(job.get('name',''))) or job.get('kind') not in ('story','post','repost','profile','like'):raise ValueError('TIKTOK_QUERY_INVALID')
+            if not re.fullmatch(r'[a-z0-9_][a-z0-9_.]{0,23}',str(job.get('name',''))) or job.get('kind') not in ('story','post','repost','profile','like','followers','following'):raise ValueError('TIKTOK_QUERY_INVALID')
             row={'requestId':job['requestId'],'epoch':job['epoch']}
             try:row['result']=session(job['name'],job['kind'],job.get('cursor','0'),job.get('itemId'))
             except Exception as error:

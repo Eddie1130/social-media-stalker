@@ -36,6 +36,12 @@
 
 Instagram 首次貼文／精選掃描會安靜下載可存取歷史，之後的新發現才發媒體通知；加入時仍可讀取的 Story 可立即通知。獨立 Reels 分頁不在自動掃描範圍，但可貼連結下載。已過期或刪除且未保存的內容無法保證恢復。
 
+### 追蹤者與追蹤中名單封存
+
+既有訂閱的 Instagram、X 和 TikTok 帳號會各自掃描追蹤者與追蹤中名單，完成一輪後約一天再掃描。Instagram 沿用已登入的瀏覽器，X 使用現有 twscrape 帳號池，TikTok 使用已登入的 Catalog 瀏覽器。可在 Compose 的 `.env` 設定 `IG_RELATIONSHIPS_ENABLED=0`、`X_RELATIONSHIPS_ENABLED=0` 或 `TIKTOK_RELATIONSHIPS_ENABLED=0` 暫停個別平台。
+
+封存位於下載目錄的 `relationships/`，每個平台各有一個 SQLite 檔。 `snapshots` 保存擷取時間（Unix 秒）、平台回報總數、完整狀態和帳號 ID／使用者名稱。第一次完整掃描建立基準，後續 `changes` 記錄新增、移除和改名。名單受權限或平台截斷、抓取失敗或總數不一致時，已取得的資料可保存為部分快照，完整基準維持原樣。TikTok 網頁端可能只提供前 5,000 筆。[traktok 實作](https://github.com/JBGruber/traktok/blob/main/R/api_hidden.r)
+
 ## 系統架構與資料流
 
 ```mermaid

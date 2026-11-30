@@ -1,6 +1,7 @@
 import { chromium } from 'playwright-core';
 import fs from 'node:fs';
 import { makeRequest, decodeResponse, normalizeResponse, installCatalogGuard } from './catalog-api.mjs';
+import { relationshipRequest, relationshipPage, relationshipProfileRequest, exactRelationshipCount, fetchRelationshipBatch } from './ig-relationships.mjs';
 const log=(event,data={})=>{
   const line=JSON.stringify({ts:new Date().toISOString(),event,...data});
   console.log(line);
@@ -10,23 +11,31 @@ const log=(event,data={})=>{
   }
 };
 let context, stage='CONFIG';
+const startedAt=Date.now();
 try {
   log('CATALOG_REQUEST_VERSION',{version:'HIGHLIGHTS_GRAPHQL_V1'});
   const plan=JSON.parse(process.env.IG_CATALOG_PLAN || '{}');
   const config={target:process.env.IG_TARGET_USER_ID,username:process.env.IG_TARGET_USERNAME,postDoc:process.env.IG_POSTS_DOC_ID,pageDoc:process.env.IG_POSTS_PAGE_DOC_ID};
-  const spec=makeRequest(plan,config);
+  const relationship=plan.kind==='relationships';
+  const spec=relationship ? relationshipRequest(plan,config.target) : makeRequest(plan,config);
+  if(relationship && !/^[A-Za-z0-9_.]{1,30}$/.test(config.username)) throw Error('CATALOG_RELATIONSHIP_INVALID_USERNAME');
+  const profileQuery=relationship ? relationshipProfileRequest(config.target) : null;
+  const bootstrapPath=relationship ? '/'+config.username+'/' : '/accounts/edit/';
   if(!/^\d+$/.test(spec.doc || '0')) throw Error('CATALOG_INVALID_DOC_ID');
   stage='BROWSER_START';
   context=await chromium.launchPersistentContext('/data/profile',{executablePath:'/usr/bin/chromium',headless:true,serviceWorkers:'block',args:['--no-sandbox','--disable-dev-shm-usage']});
-  const guard=await installCatalogGuard(context,spec);
+  const guard=await installCatalogGuard(context,spec,{bootstrapPath,additionalQuery:profileQuery,relationshipBatch:relationship && plan.batchPages===true});
   const page=context.pages()[0] ?? await context.newPage();
   stage='BOOTSTRAP';
-  const response=await page.goto('https://www.instagram.com/accounts/edit/',{waitUntil:'domcontentloaded',timeout:45000});
+  const response=await page.goto('https://www.instagram.com'+bootstrapPath,{waitUntil:'domcontentloaded',timeout:45000});
   const status=response?.status();
   const pathname=new URL(page.url()).pathname;
   if(/^\/(?:accounts\/login|challenge|checkpoint)(?:\/|$)/i.test(pathname)) throw Error('CATALOG_SESSION_INVALID');
   if(status!==200) throw Error(Number.isInteger(status)?`CATALOG_BOOTSTRAP_HTTP_${status}`:'CATALOG_BOOTSTRAP_HTTP_ERROR');
-  if(pathname!=='/accounts/edit/') throw Error('CATALOG_BOOTSTRAP_UNEXPECTED_REDIRECT');
+  if(pathname.toLowerCase()!==bootstrapPath.toLowerCase()) throw Error('CATALOG_BOOTSTRAP_UNEXPECTED_REDIRECT');
+  if(relationship && !(await context.cookies('https://www.instagram.com')).some(cookie=>cookie.name==='sessionid' && cookie.value)) {
+    throw Error('CATALOG_SESSION_INVALID');
+  }
   stage='TOKENS';
   const tokens = await page.evaluate(() => {
     const csrfCookie = document.cookie
@@ -79,7 +88,7 @@ try {
   });
   if(!tokens.csrf || (spec.friendly && (!tokens.lsd||!tokens.fbDtsg))) throw Error('CATALOG_BOOTSTRAP_TOKEN_ERROR');
   stage='GRAPHQL';
-  const result=await page.evaluate(async({spec,tokens})=>{
+  const request=(query,timeout=45000)=>page.evaluate(async({spec,tokens,timeout})=>{
     const headers={'X-CSRFToken':tokens.csrf,'X-IG-App-ID':spec.app,'X-Requested-With':'XMLHttpRequest','Accept':'*/*'};
     if(spec.rootField) headers['X-Root-Field-Name']=spec.rootField;
     let body;
@@ -88,13 +97,34 @@ try {
       const form={__a:'1',__d:'www',__user:'0',__comet_req:'7',fb_api_caller_class:'RelayModern',server_timestamps:'true',lsd:tokens.lsd,fb_dtsg:tokens.fbDtsg,jazoest:'2'+[...tokens.fbDtsg].reduce((n,c)=>n+c.charCodeAt(0),0),fb_api_req_friendly_name:spec.friendly,doc_id:spec.doc,variables:JSON.stringify(spec.variables)};
       body=new URLSearchParams(form).toString();
     }else if(spec.form){headers['Content-Type']='application/x-www-form-urlencoded';body=new URLSearchParams(spec.form).toString();}
-    const response=await fetch(spec.path,{method:spec.method,headers,body,credentials:'include',redirect:'error',signal:AbortSignal.timeout(45000)});
+    const response=await fetch(spec.path+(spec.search || ''),{method:spec.method,headers,body,credentials:'include',redirect:'error',signal:AbortSignal.timeout(timeout)});
     return {status:response.status,text:await response.text()};
-  },{spec,tokens});
-  stage='RESPONSE';
-  const decoded = decodeResponse(result, { allowPostLocationImageError: plan.kind === 'posts' });
-  let normalized;
-  try { normalized = normalizeResponse(decoded,plan,config.target); }
+  },{spec:query,tokens,timeout});
+  let normalized, decoded;
+  try {
+    if(relationship) {
+      normalized=await fetchRelationshipBatch({
+        plan,target:config.target,first:spec,allowNext:guard.allowRelationshipPage,
+        continueBatch:()=>Date.now()-startedAt<55000,
+        waitBetween:()=>new Promise(resolve=>setTimeout(resolve,1800)),
+        requestList:async query=>{
+          stage='RELATIONSHIP_LIST';
+          return relationshipPage(decodeResponse(await request(query,12000)));
+        },
+        requestCount:async()=>{
+          stage='RELATIONSHIP_PROFILE_QUERY';
+          if(!tokens.lsd || !tokens.fbDtsg) throw Error('CATALOG_RELATIONSHIP_PROFILE_TOKEN_MISSING');
+          const profile=decodeResponse(await request(profileQuery,20000));
+          return exactRelationshipCount(profile.data?.user,config.target,config.username,plan.direction);
+        },
+      });
+    } else {
+      const result=await request(spec);
+      stage='RESPONSE';
+      decoded=decodeResponse(result,{allowPostLocationImageError:plan.kind==='posts'});
+      normalized=normalizeResponse(decoded,plan,config.target);
+    }
+  }
   catch (error) {
     if (error.message === 'CATALOG_OWNER_MISMATCH' && plan.kind === 'posts') {
       const numeric = value => /^\d+$/.test(String(value || '')) ? String(value) : null;
@@ -108,7 +138,7 @@ try {
     }
     throw error;
   }
-  if(guard.blockedReadReceipt || guard.allowedQuery!==1) throw Error('CATALOG_GUARD_INVARIANT_FAILED');
+  if(guard.blockedReadReceipt || !Number.isInteger(guard.allowedQuery) || guard.allowedQuery<(relationship ? normalized.pages.length : 1) || guard.allowedQuery>(relationship ? 3 : 1)) throw Error('CATALOG_GUARD_INVARIANT_FAILED');
   fs.writeFileSync(process.env.IG_CATALOG_RESULT_FILE,JSON.stringify({version:1,target:config.target,guard,...normalized}),{mode:0o600,flag:'wx'});
   log('CATALOG_FETCH_SUCCESS',{kind:plan.kind,itemCount:(normalized.highlights||normalized.media||normalized.posts||[]).length,guard});
 }catch(e){log('CATALOG_FETCH_ERROR',{reason:/^CATALOG_[A-Z0-9_]+$/.test(e.message)?e.message:`CATALOG_${stage}_BROWSER_OR_NETWORK_ERROR`});process.exitCode=1;}

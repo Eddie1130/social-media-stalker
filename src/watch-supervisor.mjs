@@ -31,6 +31,7 @@ for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
 async function main() {
   const target = process.env.IG_TARGET_USERNAMES?.split(',').map(s => s.trim()).filter(Boolean).join(', @') || process.env.IG_TARGET_USERNAME || process.env.IG_TARGET_USER_ID || 'unknown';
   const issues = new Issues(path.join(dir, 'issues.json'), path.join(dir, 'outbox'), '@' + target);
+  issues.clearRelationshipAlerts();
   // Inspect pre-start history before new target queues are created. This ties old
   // unscoped incidents to the previous account rather than whichever succeeds first.
   const stateDir = path.dirname(dir);

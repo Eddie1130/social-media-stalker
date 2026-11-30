@@ -46,9 +46,10 @@ function notificationText(event) {
       quoteUrl,
     ].filter(Boolean).join('\n');
   }
+  const displayTime = kind === 'repost' ? `爬取時間：${time}` : (!repost && time) || '發佈時間未知';
   return [
     `@${username}`, repost ? type : `${type} ${statusId}`,
-    (!repost && time) || '發佈時間未知',
+    displayTime,
     repost ? `原作者 @${author}` : '',
     result.caption,
     repost && time ? `原文時間：${time}` : '',
