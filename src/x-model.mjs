@@ -38,6 +38,18 @@ function timestamp(value) {
   const ms = typeof value === 'string' ? Date.parse(value) : NaN;
   return Number.isFinite(ms) ? ms : null;
 }
+export function quotedPost(raw) {
+  const quote = raw?.quote ?? raw?.quoted_tweet;
+  if (!object(quote)) return undefined;
+  const author = handle(quote.author?.screen_name ?? quote.username);
+  return {
+    author: validXUsername(author) ? author : undefined,
+    statusId: typeof quote.id === 'string' && /^[1-9]\d{0,24}$/.test(quote.id) ? quote.id : undefined,
+    publishedAt: timestamp(quote.created_timestamp ?? quote.created_at ?? quote.date),
+    text: quote.text ?? quote.raw_text?.text,
+  };
+}
+
 function originalPhoto(value) {
   try { const url = new URL(value); if (url.hostname === 'pbs.twimg.com') url.searchParams.set('name', 'orig'); return url.href; }
   catch { return String(value || ''); }
