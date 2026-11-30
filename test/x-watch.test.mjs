@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
 import { XWatcher } from '../src/x-watch.mjs';
 
 const sub = generation => ({generation, joinedAt: 1, notifications: Object.fromEntries(['post','repost','reply','quote'].map(k => [k,{enabled:true,since:1}]))});
@@ -20,6 +21,30 @@ function fixture(t) {
   return {stateDir,root,settings,watcher,archive,env,fetchImpl,saves,set:v=>payload={code:200,results:v},fail:v=>fail=v};
 }
 const events = f => fs.existsSync(path.join(f.stateDir,'x/events')) ? fs.readdirSync(path.join(f.stateDir,'x/events')).map(n=>JSON.parse(fs.readFileSync(path.join(f.stateDir,'x/events',n)))) : [];
+
+test('X relationship scans give the next pool window to the account waiting longest', t => {
+  const { watcher, env, settings } = fixture(t);
+  env.X_RELATIONSHIPS_ENABLED = '1';
+  settings.users['100'].xTargets.bob = sub('two');
+  const starts = [];
+  watcher.spawnRelationship = name => {
+    starts.push(name);
+    return new EventEmitter();
+  };
+
+  watcher.pollRelationships(Date.now());
+  assert.deepEqual(starts, ['alice']);
+  watcher.relationshipProcess.emit('close', 4);
+  const unlock = watcher.relationshipPoolRetryAt;
+  watcher.pollRelationships(unlock - 1);
+  assert.deepEqual(starts, ['alice']);
+  watcher.pollRelationships(unlock);
+  assert.deepEqual(starts, ['alice', 'bob']);
+  watcher.relationshipProcess.emit('close', 3);
+  assert.equal(watcher.relationshipPoolRetryAt, unlock);
+  watcher.pollRelationships(unlock + 1);
+  assert.deepEqual(starts, ['alice', 'bob', 'alice']);
+});
 test('idle request synchronization never rewrites durable worker state',t=>{
   const f=fixture(t);let writes=0;
   f.watcher.persist=()=>{writes++;};
@@ -279,6 +304,27 @@ test('legacy manual requests without trustworthy events remain unchanged with a 
   await f.watcher.manualRequests(1000);
   assert.equal(f.watcher.state.requests[id].status,'complete');
   assert.equal(f.watcher.state.requests[id].manualArchiveReason,'X_MANUAL_MIGRATION_EVENT_MISSING');
+});
+
+test('timeline falls back to 20 on a 404 without masking a missing old anchor',async t=>{
+  const f=fixture(t);
+  const start=1700000000000;
+  await f.watcher.pollAccount('alice',start);
+  const counts=[];
+  f.watcher.fetchImpl=async url=>{
+    const count=new URL(url).searchParams.get('count');
+    counts.push(count);
+    return count==='100' ? new Response('{}',{status:404}) :
+      new Response(JSON.stringify({code:200,results:[post('2')]}));
+  };
+  await f.watcher.pollAccount('alice',start+60000);
+  assert.deepEqual(counts,['100','20']);
+  const account=f.watcher.account('alice');
+  assert.equal(account.failures,0);
+  assert.ok(account.pending['post:2']);
+  const gaps=Object.values(f.watcher.state.history).filter(job=>job.gap);
+  assert.equal(gaps.length,1);
+  assert.equal(gaps[0].gapAnchor,'post:1');
 });
 
 test('404 stays healthy until three consecutive polls, persists and resets on success',async t=>{

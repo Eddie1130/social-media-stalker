@@ -9,6 +9,11 @@ class MetricsTests(unittest.TestCase):
   with self.assertRaises(ValueError):m.record('api_http',1,{'url':'private'})
   m.record('api_http',10);m.record('browser_query',20)
   self.assertEqual(len(m.snapshot()['series']),2);self.assertEqual(m.snapshot()['dropped'],1)
+ def test_relationship_browser_kinds_are_recordable(self):
+  m=PerformanceMetrics()
+  for kind in ('followers','following'):
+   m.record('browser_query',30,{'platform':'tt','kind':kind})
+  self.assertEqual({row['dimensions']['kind'] for row in m.snapshot()['series']},{'followers','following'})
  def test_quantile(self):
   m=PerformanceMetrics()
   for i in range(100):m.record('api_http',i+1)

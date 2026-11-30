@@ -6,7 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 
 def cookie_version(cookies):
@@ -107,7 +107,10 @@ class BrowserTransport:
         request = route.request
         if getattr(request, "resource_type", None) in ("image", "media", "font"):
             return route.abort()
-        path = urlparse(request.url).path
+        parsed = urlparse(request.url)
+        path = parsed.path
+        if path == "/api/user/list/" and (parsed.scheme != "https" or parsed.netloc != "www.tiktok.com"):
+            return route.abort()
         api = path.startswith("/api/")
         allowed = (
             "/api/post/item_list/",
@@ -115,6 +118,7 @@ class BrowserTransport:
             "/api/story/item_list/",
             "/api/favorite/item_list/",
             "/api/user/detail/",
+            "/api/user/list/",
         )
         if request.method != "GET" or api and path not in allowed:
             return route.abort()
@@ -148,7 +152,15 @@ class BrowserTransport:
         response = self.page.evaluate(
             """async url => {
           const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), 25000);
-          try { const r = await fetch(url, {credentials:'include', signal:controller.signal}); return {status:r.status, text:await r.text(),retryAfter:r.headers.get('Retry-After')}; }
+          try {
+            const target = new URL(url);
+            if (target.origin === location.origin && target.pathname === '/api/user/list/') {
+              const token = document.cookie.match(/(?:^|; )msToken=([^;]+)/)?.[1];
+              if (token) target.searchParams.set('msToken', token);
+            }
+            const r = await fetch(target.toString(), {credentials:'include', redirect:'error', signal:controller.signal});
+            return {status:r.status, text:await r.text(),retryAfter:r.headers.get('Retry-After')};
+          }
           finally {clearTimeout(timer);}
         }""",
             url,
@@ -156,6 +168,44 @@ class BrowserTransport:
         return SimpleNamespace(
             status_code=response["status"], text=response["text"], url=url, history=[],headers={"Retry-After":response.get("retryAfter")}
         )
+
+    def relationship_dialog_response(self, url):
+        """Ask the normal profile dialog for its initial read-only list page."""
+        params = parse_qs(urlparse(url).query)
+        if params.get("minCursor") != ["0"] or params.get("scene") not in (["67"], ["21"]):
+            return None
+        kind = "followers" if params["scene"] == ["67"] else "following"
+
+        def matches(response):
+            parsed = urlparse(response.url)
+            if (parsed.scheme, parsed.netloc, parsed.path) != ("https", "www.tiktok.com", "/api/user/list/"):
+                return False
+            query = parse_qs(parsed.query)
+            return (response.request.method == "GET"
+                    and query.get("secUid") == params.get("secUid")
+                    and query.get("scene") == params["scene"]
+                    and query.get("minCursor", ["0"]) == ["0"])
+
+        from playwright.sync_api import TimeoutError as BrowserTimeout
+        dialog = self.page.locator('[role="dialog"]')
+        if dialog.count():
+            return None
+        try:
+            selector = self.page.locator(f'[data-e2e="{kind}-count"]').first
+            with self.page.expect_response(matches, timeout=8000) as pending:
+                selector.click(timeout=3000)
+            response = pending.value
+            return SimpleNamespace(status_code=response.status, text=response.text(), url=url,
+                                   history=[], headers={"Retry-After": response.headers.get("retry-after")})
+        except BrowserTimeout:
+            return None
+        finally:
+            # Close only a profile list dialog. It contains no media playback.
+            try:
+                if dialog.count() == 1:
+                    dialog.press("Escape", timeout=1000)
+            except BrowserTimeout:
+                pass
 
     def post_response(self, url, *, headers=None):
         trace = {"id": uuid.uuid4().hex, "stage": "fetch"}

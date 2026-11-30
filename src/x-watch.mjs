@@ -39,6 +39,8 @@ export class XWatcher {
     const tick=Number(env.X_WORK_INTERVAL_SECONDS||5);
     if(!Number.isInteger(tick)||tick<1||tick>60)throw Error('X_INVALID_WORK_INTERVAL');
     this.workInterval=tick*1000;
+    this.relationshipDue = new Map();
+    this.relationshipPoolRetryAt = 0;
     if (fs.existsSync(this.file+'.required') && !fs.existsSync(this.file)) throw Error('X_WORKER_HISTORY_MISSING');
     this.state = load(this.file,{version:1,accounts:{},history:{},requests:{},pool:{active:0,locked:0}});
     if (![1,2].includes(this.state?.version) || !this.state.accounts || !this.state.history || !this.state.requests ||
@@ -180,13 +182,24 @@ export class XWatcher {
     if(a.baseline&&a.lastSuccess&&(!(a.consecutiveTransient||a.consecutive404)||now>a.nextAt+this.interval*2)&&now-a.lastSuccess>this.interval*2)a.gapStart ||= a.lastSuccess;
     const subscribers=this.subscriptions(name);
     try {
-      const payload=await this.json(`https://api.fxtwitter.com/2/profile/${name}/statuses?count=100&with_replies=1`);
+      const timeline = count => this.json(`https://api.fxtwitter.com/2/profile/${name}/statuses?count=${count}&with_replies=1`);
+      let payload, fallback=false;
+      try { payload=await timeline(100); }
+      catch (error) {
+        if(error.message!=='X_HTTP_404') throw error;
+        payload=await timeline(20);
+        fallback=true;
+      }
       const rows=normalizeFxTimeline(payload,name);
       const oldGenerations={...a.generations};
       // Use the unfiltered response size: normalization may remove unrelated rows.
       const rawRows=payload.results.flatMap(row=>row?.type==='thread'?row.statuses:[row]);
-      const shortTimeline=rows.length>0&&rawRows.length<100;
+      const shortTimeline=!fallback&&rows.length>0&&rawRows.length<100;
       const covers=anchor=>shortTimeline||!!(anchor&&rows.some(e=>eventKey(e)===anchor));
+      if(fallback) {
+        log('X_TIMELINE_FALLBACK',{username:name,count:rows.length});
+        if(a.baseline&&a.lastSuccess&&!covers(a.timelineAnchor))a.gapStart ||= a.lastSuccess;
+      }
       // Recheck old automatic jobs on every successful poll, including after upgrades.
       // A new checkpoint must never dismiss an older unresolved gap.
       for(const job of Object.values(this.state.history)) {
@@ -559,6 +572,32 @@ export class XWatcher {
     // Only meaningful pool changes and retry decisions checkpoint full history.
     if(this.poolDirty||rescheduled||poolCheckpoint(this.state)!==this.persistedPoolCheckpoint){this.poolDirty=true;this.persist();}
   }
+  pollRelationships(now) {
+    if (this.env.X_RELATIONSHIPS_ENABLED !== '1' || this.relationshipProcess || this.stopping ||
+        now < this.relationshipPoolRetryAt) return;
+    const due = name => this.relationshipDue.get(name) ?? 0;
+    const name = this.names().filter(name => now >= due(name)).sort((a, b) => due(a) - due(b))[0];
+    if (!name) return;
+    this.relationshipDue.set(name, now + 86400000);
+    const child = this.spawnRelationship(name);
+    this.relationshipProcess = child;
+    child.on('error', () => log('X_RELATIONSHIP_PROCESS_FAILED', { username: name }));
+    child.on('close', code => {
+      this.relationshipProcess = null;
+      if (code === 3 || code === 4) {
+        const retryAt = Date.now() + 900000;
+        this.relationshipDue.set(name, retryAt);
+        if (code === 4) this.relationshipPoolRetryAt = retryAt;
+      }
+      if (!this.stopping) log('X_RELATIONSHIP_SCAN', { username: name,
+        status: code === 0 ? 'complete' : code === 2 ? 'partial' : code === 3 || code === 4 ? 'deferred' : 'failed',
+        ...(code === 4 ? { reason: 'account_pool_unavailable' } : {}) });
+    });
+  }
+  spawnRelationship(name) {
+    return spawn('python3', [pythonScript('x_relationships.py'), name, this.root,
+      this.env.X_ACCOUNTS_DB || '/app/x-accounts/accounts.db', this.dir], { stdio: 'ignore' });
+  }
   async cycle(now=Date.now()) {
     this.cancelRevokedHistories();
     this.syncRequests(now);
@@ -569,10 +608,12 @@ export class XWatcher {
     await this.finishHistories();
     await this.refreshPool(now);
     this.startNextHistory(now);
+    this.pollRelationships(now);
     this.health();
   }
   async stop() {
     this.stopping=true;this.childProcess?.kill('SIGTERM');this.poolProcess?.kill('SIGTERM');
+    this.relationshipProcess?.kill('SIGTERM');
     if(this.historyTask)await this.historyTask;
     this.health();
   }

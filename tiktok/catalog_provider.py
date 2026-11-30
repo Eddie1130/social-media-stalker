@@ -186,7 +186,7 @@ def fetch_page(request, transport=None):
     if (
         not re.fullmatch(r"[a-z0-9_][a-z0-9_.]{0,23}", name)
         or name.endswith(".")
-        or kind not in ("post", "repost", "story", "profile", "like")
+        or kind not in ("post", "repost", "story", "profile", "like", "followers", "following")
     ):
         raise ProviderError("TIKTOK_REQUEST_INVALID")
     config.clear()
@@ -233,6 +233,7 @@ def fetch_page(request, transport=None):
                 "/api/repost/item_list/",
                 "/api/story/item_list/",
                 "/api/favorite/item_list/",
+                "/api/user/list/",
             )
         ):
             raise ProviderError("TIKTOK_READ_GUARD_REJECTED")
@@ -245,6 +246,11 @@ def fetch_page(request, transport=None):
         response = (
             transport.request(url) if transport else original(url, *args, **kwargs)
         )
+        if (transport and parsed.path == "/api/user/list/" and response.status_code == 200
+                and not response.text.strip()):
+            dialog = transport.relationship_dialog_response(url)
+            if dialog is not None:
+                response = dialog
         if response.status_code == 429:
             error=ProviderError("TIKTOK_RATE_LIMITED")
             try:error.retry_after=max(1,min(604800,int(float(getattr(response,"headers",{}).get("Retry-After") or 60))))
@@ -287,6 +293,14 @@ def fetch_page(request, transport=None):
         "cursor": "0",
         "hasMore": False,
     }
+    if kind in ("followers", "following"):
+        from catalog_relationships import fetch_relationship_page
+        if not transport:
+            raise ProviderError("TIKTOK_RELATIONSHIP_BROWSER_REQUIRED")
+        if str(profile.get("uniqueId", "")).lower() != name:
+            raise ProviderError("TIKTOK_RELATIONSHIP_TARGET_CHANGED")
+        stats = detail["userInfo"].get("stats") or detail["userInfo"].get("statsV2") or {}
+        return fetch_relationship_page(readonly, profile, stats, kind, request.get("cursor", "0"))
     if kind == "profile":
         avatar = media_url(
             profile.get("avatarLarger")

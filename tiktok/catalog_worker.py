@@ -18,6 +18,7 @@ import threading
 import time
 import traceback
 
+from catalog_relationships import TikTokRelationships
 from catalog_errors import classify_failure, safe_diagnostic, sqlite_busy
 from catalog_metrics import record, snapshot as metrics_snapshot
 from catalog_provider import POST_REQUEST_GAP_MS, identifier, media_url
@@ -1192,6 +1193,16 @@ class Catalog:
             self.db.commit()
             break
 
+    @staticmethod
+    def log_relationship(event, name, kind, **counts):
+        print(json.dumps({"event": event, "username": name, "kind": kind, **counts}), flush=True)
+
+    def tick_relationships(self):
+        if os.getenv("TIKTOK_RELATIONSHIPS_ENABLED") != "1" or STOP.is_set() or self.fetcher.manual_required:
+            return
+        self.relationships.tick(self.active_names, self.fetcher, self.root,
+                                time.monotonic(), self.log_relationship)
+
     def tick(self):
         settings = self.read_settings()
         self.active_names = set(subscriptions(settings))
@@ -1202,6 +1213,7 @@ class Catalog:
                 self.manual_requests(settings)
                 selected=select_stream(self,settings,self.clock())
                 if selected:self.poll(*selected,settings)
+                self.tick_relationships()
                 self.coordinator.refresh_one(settings)
                 self.repair(settings)
                 self.coordinator.pump(settings)
@@ -1279,6 +1291,7 @@ def main():
         fetcher=session,
     )
 
+    catalog.relationships = TikTokRelationships()
     catalog.coordinator = ArchiveCoordinator(catalog, STOP)
     session.pump = lambda: catalog.coordinator.pump(catalog.read_settings())
 
