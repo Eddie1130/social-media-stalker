@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-11-30｜文件帳號遮蔽
+
+- 遮蔽文件與變更紀錄中的監控帳號名稱。
+- 在 `CLAUDE.md` 與 `AGENTS.md` 明訂所有專案檔案須使用遮蔽或虛構的社群帳號名稱。
+
 ## 2026-11-29｜NAS 整合版 TikTok LIVE 錄影 Cookie
 
 - 在同一 VPN 出口比對 `mxxxxxxx3` 的直播請求，整合版原 Cookie 的直播串流 API 回傳 `4003110`，已驗證可用的 Cookie 回傳狀態 0 及串流資料。新增 `TIKTOK_LIVE_WATCH_COOKIE_PATH` 設定，NAS 只為 `tiktok-watch` 選用獨立 Cookie 檔。
