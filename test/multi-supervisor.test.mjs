@@ -20,6 +20,8 @@ test('real supervisor clears persistent session/runtime/legacy issues after work
   issues.fail('target:alice:target-runtime', 'INVALID_MEDIA_STATE');
   issues.fail('target:bob:target-runtime', 'INVALID_MEDIA_STATE');
   issues.fail('fetch', 'FETCH_TIMEOUT');
+  issues.fail('target:alice:event:IG_RELATIONSHIP_FETCH_FAILED', 'UNCLASSIFIED_ERROR_EVENT');
+  assert.equal(eventIssue({ event: 'IG_RELATIONSHIP_FETCH_FAILED', reason: 'CATALOG_HTTP_404' }), null);
   fs.writeFileSync(path.join(dir, 'watch-media-101.json'), '{}');
   const processMock = new EventEmitter();
   processMock.env = { IG_MONITOR_DIR: monitor, IG_TARGET_USERNAMES: 'alice,bob' };
@@ -45,6 +47,7 @@ test('real supervisor clears persistent session/runtime/legacy issues after work
   await vm.runInContext(source, sandbox);
   const state = load(file);
   assert.equal(state['shared-session'].active, false);
+  assert.equal(state['target:alice:event:IG_RELATIONSHIP_FETCH_FAILED'].active, false);
   assert.equal(state['target:alice:target-runtime'].active, false);
   assert.equal(state['target:bob:target-runtime'].active, true, 'Alice recovery cannot clear Bob runtime issue');
   assert.equal(state['target:alice:fetch'].active, false);

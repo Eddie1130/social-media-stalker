@@ -57,10 +57,10 @@ export class Issues {
     this.state[key] = { active, pending: !active, label, target: scope.target, usernames: scope.usernames, reason: safe(reason), firstAt: continuing ? old.firstAt : Date.now(), lastAt: Date.now(), count };
     atomic(this.file, this.state);
   }
-  resolve(key) {
+  resolve(key, { notify = true } = {}) {
     const old = this.state[key];
     if (!old?.active && !old?.pending) return;
-    if (old.active) queue(this.outbox, 'recovery', `IG 監控異常已解除：${old.label || this.target}\n${safe(key)}\n先前：${old.reason}\n時間：${formatJST()}`, { issueKey: key, reason: old.reason, username: /^target:([^:]+):/.exec(key)?.[1], target: old.target, usernames: old.usernames });
+    if (old.active && notify) queue(this.outbox, 'recovery', `IG 監控異常已解除：${old.label || this.target}\n${safe(key)}\n先前：${old.reason}\n時間：${formatJST()}`, { issueKey: key, reason: old.reason, username: /^target:([^:]+):/.exec(key)?.[1], target: old.target, usernames: old.usernames });
     this.state[key] = { ...old, active: false, pending: false, count: 0, resolvedAt: Date.now() };
     atomic(this.file, this.state);
   }
@@ -96,6 +96,13 @@ export class Issues {
     }
     if (changed) atomic(this.file, this.state);
   }
+  clearRelationshipAlerts() {
+    for (const key of Object.keys(this.state)) {
+      if (/^(?:target:[^:]+:)?event:IG_RELATIONSHIP_(?:FETCH|ARCHIVE)_FAILED$/.test(key)) {
+        this.resolve(key, { notify: false });
+      }
+    }
+  }
   activeCount() { return Object.values(this.state).filter(x => x.active).length; }
 }
 export function staleReason(health, now = Date.now()) {
@@ -109,6 +116,7 @@ export function staleReason(health, now = Date.now()) {
 }
 export function eventIssue(row) {
   const event = row?.event;
+  if (event === 'IG_RELATIONSHIP_FETCH_FAILED' || event === 'IG_RELATIONSHIP_ARCHIVE_FAILED') return null;
   if (event === 'WATCH_TARGET_FAILED') return ['target-runtime', row.reason || 'TARGET_RUNTIME_ERROR'];
   if (event === 'SHARED_SESSION_INVALID') return ['shared-session', row.checkpoint === true ? checkpointAlertReason : 'SESSION_INVALID_RELOGIN_REQUIRED'];
   if (event === 'CATALOG_CHECK_FAILED') return [`catalog-fetch:${safe(row.scope || row.group)}`, row.reason || 'CATALOG_FETCH_FAILED'];

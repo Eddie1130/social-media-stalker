@@ -9,6 +9,7 @@ import { checkpointRequired, configuredTargets, resolveTarget, sessionInvalid, a
 import { accountArchiveRoot } from './archive-layout.mjs';
 import { pathToFileURL } from 'node:url';
 import { CatalogWatcher, fetchCatalog } from './catalog-watch.mjs';
+import { InstagramRelationships } from './ig-relationships.mjs';
 import { StoryArchive } from './story-archive.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -309,6 +310,8 @@ export function createTargetWatcher({ target, username, dir, root, interval, con
     fetcher: (plan, options) => fetchCatalog(plan, { ...options, env: { ...env, IG_TARGET_USERNAMES: '', IG_TARGET_USERNAME: username, IG_TARGET_USER_ID: target } }),
     highlightsInterval: Number(env.IG_HIGHLIGHTS_INTERVAL_SECONDS || 900),
   }) : null;
+  const relationships = root && env.IG_RELATIONSHIPS_ENABLED === '1'
+    ? new InstagramRelationships({ target, username, env, root: env.IG_ARCHIVE_DIR, stateDir: dir, control, log }) : null;
   let nextFetchAt = 0, telegramOk = true, archiveOk = true, catalogOk = true;
   return {
     status: () => ({ target, username, failures: state.failures, telegramOk, archiveOk, catalogOk, nextFetchAt }),
@@ -412,6 +415,8 @@ export function createTargetWatcher({ target, username, dir, root, interval, con
         ...Object.values(catalog?.state.assets||{}).filter(a=>!a.archiveDone).map(a=>a.archiveRetryAt||now),
         ...Object.values(catalog?.state.captions||{}).filter(c=>c.savedHash!==c.hash).map(c=>c.retryAt||now),
       ];
+      if (!yieldToManual()) await relationships?.tick();
+      if (relationships && !control.signal.aborted) attempts.push(relationships.next);
       return { yielded: yieldToManual(), nextArchiveAt:attempts.length?Math.max(now+5000,Math.min(...attempts)):null };
     },
   };

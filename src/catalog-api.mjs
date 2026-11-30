@@ -136,28 +136,50 @@ function completeConnection(conn) {
     throw Error('CATALOG_HIGHLIGHTS_PAGINATION_REQUIRED');
 
 }
-// Permit only the one constructed read request, and only once. Do not broaden the
-// Story guard or permit arbitrary GraphQL operations/REST POST requests.
-export async function installCatalogGuard(context,spec) {
+// Permit each constructed read request once. Relationship continuations stay on the same list path.
+export async function installCatalogGuard(context,spec,{bootstrapPath='/accounts/edit/',additionalQuery=null,relationshipBatch=false}={}) {
   const stats={allowedQuery:0,blockedReadReceipt:0,blockedWrite:0};
+  const permitted = [spec, ...(additionalQuery ? [additionalQuery] : [])];
+  const used = new Set();
+  let listQuery = spec;
+  if (relationshipBatch && spec.method === 'GET' && /^\/api\/v1\/friendships\/\d+\/(followers|following)\/$/.test(spec.path)) {
+    Object.defineProperty(stats, 'allowRelationshipPage', { value(query) {
+      const base = new URLSearchParams(spec.search);
+      const next = new URLSearchParams(query.search);
+      const cursor = next.get('max_id');
+      base.delete('max_id');
+      next.delete('max_id');
+      if (!used.has(listQuery) || stats.allowedQuery >= 3 || query.method !== 'GET' ||
+          query.path !== spec.path || !cursor || new URLSearchParams(query.search).getAll('max_id').length !== 1 || cursor.length > 8192 ||
+          base.toString() !== next.toString() || permitted.some(item => item.search === query.search)) {
+        throw Error('CATALOG_RELATIONSHIP_GUARD_REJECTED');
+      }
+      listQuery = query;
+      permitted.push(query);
+    } });
+  }
+
   await context.route('**/*',async route=>{
     const r=route.request(),url=new URL(r.url()),method=r.method().toUpperCase(),body=r.postData()||'';
     let decoded=body;try{decoded=decodeURIComponent(body);}catch{}
     if(/SeenMutation|MarkThreadAsRead|\/seen\/?|\/mark_seen\/?/i.test(url.pathname+' '+decoded)) {stats.blockedReadReceipt++;return route.abort('blockedbyclient');}
     if(['script','image','media','font','stylesheet'].includes(r.resourceType())) return route.abort('blockedbyclient');
     if(url.origin!=='https://www.instagram.com') return route.abort('blockedbyclient');
-    let match=method===spec.method && url.pathname===spec.path && !url.search;
-    if(match && spec.friendly) {
-      const form=new URLSearchParams(body);
-      let v;try{v=JSON.parse(form.get('variables'));}catch{}
-      match=form.get('doc_id')===String(spec.doc) && form.get('fb_api_req_friendly_name')===spec.friendly && JSON.stringify(v)===JSON.stringify(spec.variables);
-      const allowed=new Set(['__a','__d','__user','__comet_req','fb_api_caller_class','server_timestamps','lsd','fb_dtsg','jazoest','fb_api_req_friendly_name','doc_id','variables']);
-      match=match && [...form.keys()].every(k=>allowed.has(k)) && [...form.keys()].length===new Set(form.keys()).size;
-    } else if(match && spec.form) {
-      match=body===new URLSearchParams(spec.form).toString();
+    for (const query of permitted) {
+      if (used.has(query)) continue;
+      let match=method===query.method && url.pathname===query.path && url.search===(query.search || '');
+      if(match && query.friendly) {
+        const form=new URLSearchParams(body);
+        let v;try{v=JSON.parse(form.get('variables'));}catch{}
+        match=form.get('doc_id')===String(query.doc) && form.get('fb_api_req_friendly_name')===query.friendly && JSON.stringify(v)===JSON.stringify(query.variables);
+        const allowed=new Set(['__a','__d','__user','__comet_req','fb_api_caller_class','server_timestamps','lsd','fb_dtsg','jazoest','fb_api_req_friendly_name','doc_id','variables']);
+        match=match && [...form.keys()].every(k=>allowed.has(k)) && [...form.keys()].length===new Set(form.keys()).size;
+      } else if(match && query.form) {
+        match=body===new URLSearchParams(query.form).toString();
+      }
+      if(match){used.add(query);if(query!==additionalQuery) stats.allowedQuery++;return route.continue();}
     }
-    if(match && stats.allowedQuery===0){stats.allowedQuery++;return route.continue();}
-    if(method==='GET' && r.isNavigationRequest() && url.pathname==='/accounts/edit/' && !url.search) return route.continue();
+    if(method==='GET' && r.isNavigationRequest() && url.pathname===bootstrapPath && !url.search) return route.continue();
     if(!['GET','HEAD'].includes(method)) stats.blockedWrite++;
     return route.abort('blockedbyclient');
   });
