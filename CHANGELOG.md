@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-11-30｜帳號名稱遮蔽
+
+- 遮蔽文件與操作範例中的真實社群帳號名稱，並在專案指引加入遮蔽規則。
+
 ## 2026-11-27
 
 - 追查 NAS TikTok 停機。NAS 於 11 月 26 日 09:38:22 HKT 開機，Docker 對正式 Catalog、LIVE 和瀏覽器解析器均留下 `cannot join network of a non running container`，指向其共用的 VPN 容器。VPN 隨後恢復，但依賴容器仍停在 `exited`；獨立錄影與解析器也停止。11 月 27 日約 13:27 HKT，核對兩組 VPN 及原容器的網路綁定後，依序啟動原有解析器、Catalog 與兩套錄影服務。

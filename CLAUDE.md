@@ -12,3 +12,5 @@
 正式 SQLite 完整性檢查使用 online backup 快照，先關閉來源連線再執行 quick_check。
 
 公開貼文預設使用獨立匿名 context（TIKTOK_CATALOG_ANONYMOUS_POSTS=1）；其他類型保留登入 context。兩者共用 Chromium、隔離 Cookie，禁止將登入 Cookie 複製到匿名 context。設 0 可回復舊查詢模式，無需回滾資料庫。
+
+- 禁止在任何專案檔案中寫入真實社群帳號名稱，包括文件、程式碼、註解、測試、範例、網址及路徑。請改用虛構名稱或遮蔽名稱（例如 `txxxxxp`）。正式帳號只透過受控的執行環境設定或資料庫提供。
