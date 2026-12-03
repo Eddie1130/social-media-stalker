@@ -2,7 +2,7 @@
 
 ## 功能
 
-- [ ] 建立媒體 viewer。
+- [~] 建立媒體 viewer。
 - [~] 監控 follower／following 變化。
 
 ## 穩定性調查（2026-11-17）
@@ -25,12 +25,12 @@
 
 ## 已確認事項
 
-- [x] 完成 NAS 41 個容器的唯讀錯誤調查，詳見 [報告](docs/nas-container-errors-research-20261117.md)。
+- [x] 完成 NAS 41 個容器的唯讀錯誤調查（歷史調查紀錄見 `CHANGELOG.md` 2026-11-17 條目）。
 - [x] 停止舊 x-archive-bridge，設為 restart=no；保留容器及資料。日後重建舊 Compose 時仍須留意原有重啟設定。
 - [x] 使用者以 Chrome 確認 mxxxxxxxxxxxxs 的 1 筆 repost 影片在 TikTok 端也無法存取；列為來源端問題，系統待補查標記尚未調整。
 - [x] 14:56–14:57 HKT 核查：TikTok 最近一小時 10 筆查詢失敗涉及多個帳號，並非上述 repost；當下皆恢復、pending=0。X 待辦 256→248，IG 有近期成功查詢，Telegram pending=0；未見持續停滯或反覆崩潰證據。這是當次快照，不能取代持續觀測。
 
-詳見 [TikTok 穩定性報告](docs/tiktok-stability-research-20261117.md)及[異常時間表](docs/tiktok-stability-incidents-20261117.csv)。
+現行 TikTok catalog 維護與排障見 [TikTok Catalog 可靠性與排障指南](docs/operations/tiktok-catalog.md)（2026-11-17 單次事件報告已於文件整理時清理，摘要保留於 `CHANGELOG.md`）。
 
 ## 監控 NAS 上的專案容器
 

@@ -65,7 +65,7 @@ flowchart TD
 
 以一則新的 Instagram Story 為例，`ig-watch` 依訂閱清單掃描帳號，先封存媒體，再記錄配送事件。`stalker-telegram` 依各訂閱者的通知設定傳送檔案，並保存個人配送收據。關閉通知後，平台 worker 仍會繼續封存已訂閱帳號的內容。
 
-`ig-watchdog` 另行檢查 Instagram 監控狀態，異常時將告警交給 Bot。啟用選用的 ZIP 匯出後，`archive-export` 從既有封存建立 ZIP，Bot 回傳有效期 24 小時的 HTTPS 連結，使用者透過 `archive-tunnel` 下載。詳見 [封存匯出說明](docs/archive-export.md)。
+`ig-watchdog` 另行檢查 Instagram 監控狀態，異常時將告警交給 Bot。啟用選用的 ZIP 匯出後，`archive-export` 從既有封存建立 ZIP，Bot 回傳有效期 24 小時的 HTTPS 連結，使用者透過 `archive-tunnel` 下載。詳見 [封存匯出說明](docs/operations/archive-export.md)。
 
 ## 部署前準備
 
@@ -142,7 +142,7 @@ docker compose run --rm ig-check node /app/src/guard-selftest.mjs
 
 ### 3. 啟動共用 Telegram 服務
 
-**從雲端 API 切換既有 Bot 前**，先停止其他使用同一 token 的服務，完成 [Local Bot API 遷移](docs/tiktok-integration.md#首次切換既有-telegram-bot)及雲端 `logOut`。同一 Bot 只能有一個收訊 poller。
+**從雲端 API 切換既有 Bot 前**，先停止其他使用同一 token 的服務，完成 [Local Bot API 遷移](docs/operations/tiktok.md#首次切換既有-telegram-bot)及雲端 `logOut`。同一 Bot 只能有一個收訊 poller。
 
 完成必要的遷移後：
 
@@ -169,9 +169,9 @@ docker compose run --rm ig-check node /app/src/guard-selftest.mjs
 ./igctl up -d --build x-watch
 ```
 
-在 Telegram 傳送 `/xadd alice`。歷史回補另需有效的 twscrape 帳號池，請依 [X 整合說明](docs/x-integration.md)設定。沒有啟動 `x-watch` 時，回補申請會一直停在「等待排入佇列」。
+在 Telegram 傳送 `/xadd alice`。歷史回補另需有效的 twscrape 帳號池，請依 [X 整合說明](docs/operations/x.md)設定。沒有啟動 `x-watch` 時，回補申請會一直停在「等待排入佇列」。
 
-**TikTok：**先完成 [VPN、cookies 與登入設定](docs/tiktok-integration.md)，再執行：
+**TikTok：**先完成 [VPN、cookies 與登入設定](docs/operations/tiktok.md)，再執行：
 
 ```sh
 ./igctl up -d --build tiktok-vpn tiktok-browser-resolver tiktok-watch tiktok-catalog
@@ -224,7 +224,7 @@ TikTok 支援 `/@帳號/video/ID`、`/@帳號/photo/ID` 與 `vm.tiktok.com`、`v
 
 檔案先下載到本機，再交由 Telegram 傳送。Instagram 會選取可用的高解析度／位元率；需要合併音軌時使用 FFmpeg stream copy。無法以照片／影片顯示的內容可改以文件傳送；超過傳送上限的檔案留在本機並回報。上傳結果不確定時，系統會請你先確認聊天內容；重新貼連結代表明確申請再次傳送。
 
-完整佇列、快取、重試與傳送規則見 [Instagram 操作細節](docs/instagram-operations.md#download-an-instagram-link)。
+完整佇列、快取、重試與傳送規則見 [Instagram 操作細節](docs/operations/instagram.md#download-an-instagram-link)。
 
 ## 設定參考
 
@@ -285,7 +285,7 @@ Instagram 媒體檔名使用發佈時間的 JST；Story 無發佈時間時使用
 
 **備份應包含下載、完整狀態、登入資料及必要的 Docker volumes。** Local Bot API 與 TikTok 瀏覽器 profile 使用 named volumes；只複製 `data/` 不包含這些資料。`.env*`、cookies、資料庫、收據、匯出連結與狀態都屬私人資料，不要提交 Git 或附於 issue。
 
-ZIP 匯出只處理當時的本機封存，不代表來源平台歷史已完整抓取。下載網址持有者即可存取，請謹慎分享。權限、24 小時生命週期、磁碟需求及 Mac／NAS 的 Cloudflare Tunnel 設定見 [封存匯出說明](docs/archive-export.md)。
+ZIP 匯出只處理當時的本機封存，不代表來源平台歷史已完整抓取。下載網址持有者即可存取，請謹慎分享。權限、24 小時生命週期、磁碟需求及 Mac／NAS 的 Cloudflare Tunnel 設定見 [封存匯出說明](docs/operations/archive-export.md)。
 
 ## 日常維護與升級
 
@@ -303,7 +303,7 @@ ZIP 匯出只處理當時的本機封存，不代表來源平台歷史已完整�
 
 升級前先停止舊 watcher 與其他寫入相同資料的程序，私下備份 `data/`、`downloads/`、設定與 named volumes。不要使用 `down -v` 清理部署，也不要刪除 `.required`、封存索引或傳送收據來重試下載。
 
-舊版 Instagram 封存會在初始化時遷移至 `downloads/instagram/`，以 journal 記錄搬移進度；帳號目錄按數字 ID 維持穩定。遇到來源歸屬不明、symlink 或目的地衝突時會停止遷移，不覆寫檔案。升級期間保留舊帳號設定，不要自行搬移帳號目錄或刪除 `archive-layout.json` 及 marker。詳見 [既有下載遷移](docs/instagram-operations.md#upgrading-existing-downloads)。
+舊版 Instagram 封存會在初始化時遷移至 `downloads/instagram/`，以 journal 記錄搬移進度；帳號目錄按數字 ID 維持穩定。遇到來源歸屬不明、symlink 或目的地衝突時會停止遷移，不覆寫檔案。升級期間保留舊帳號設定，不要自行搬移帳號目錄或刪除 `archive-layout.json` 及 marker。詳見 [既有下載遷移](docs/operations/instagram.md#upgrading-existing-downloads)。
 
 ### 診斷命令
 
@@ -360,12 +360,20 @@ npm run test:export
 
 ## 詳細文件與參考
 
-| 文件 | 內容 |
+完整分類索引見 [文件總覽](docs/README.md)。
+
+| 分類／文件 | 內容 |
 | --- | --- |
-| [Instagram 操作與封存細節](docs/instagram-operations.md) | 完整封存規則、遷移、私人選單、手動下載與傳送狀態；保留原英文技術說明 |
-| [X／Twitter 整合](docs/x-integration.md) | 啟用、twscrape 帳號池、歷史回補與故障恢復 |
-| [TikTok 整合](docs/tiktok-integration.md) | LIVE、VPN、cookies、Local Bot API 遷移、catalog 與登入 |
-| [封存匯出](docs/archive-export.md) | ZIP、HTTPS 下載、Cloudflare Tunnel、Mac／NAS 部署與移轉 |
+| [專案架構與細節圖表](docs/architecture/overview.md) | Compose 疊加、容器網路與儲存拓撲、Telegram IPC 與三平台內部模組管線 |
+| [Telegram 內容通知格式總覽](docs/architecture/telegram-message-formats.md) | 三平台自動與手動下載訊息格式、長文補發與媒體比例規範 |
+| [封存與追蹤關係檢視器](docs/architecture/archive-viewer.md) | 內容封存、追蹤關係快照、網頁檢視器、即時補查流程與改善審查 |
+| [NAS 執行環境與維運](docs/operations/nas.md) | 開機恢復、Compose 專案名、CPU CFS 設定、搬遷排障與 Telegram 延遲 |
+| [Instagram 操作與封存細節](docs/operations/instagram.md) | 完整封存規則、遷移、私人選單、手動下載與傳送狀態；保留原英文技術說明 |
+| [X／Twitter 整合](docs/operations/x.md) | 啟用、twscrape 帳號池、歷史回補與故障恢復 |
+| [TikTok 整合](docs/operations/tiktok.md) | LIVE、VPN、cookies、Local Bot API 遷移、catalog 與登入 |
+| [TikTok Catalog 可靠性與排障](docs/operations/tiktok-catalog.md) | Profile 鎖、SQLite 保護、NAS 無中斷套用、空本文排查與備援來源對照 |
+| [封存匯出](docs/operations/archive-export.md) | ZIP、HTTPS 下載、Cloudflare Tunnel、Mac／NAS 部署與移轉 |
+| [NAS 效能與 I/O 調校](docs/performance/nas-tuning.md) | 非同步寫入、背壓並行、Chromium tmpfs 快取、VPN healthcheck 與量測指令 |
 
 參考專案：[tiktok-live-recorder](https://github.com/Michele0303/tiktok-live-recorder)、[twscrape](https://github.com/vladkens/twscrape)、[TelegramSocialDownloader](https://github.com/Senachi124/TelegramSocialDownloader)。另整合本機 TikTok-Recorder、ig-story-browser 與 x_download_tool 的相關實作。
 

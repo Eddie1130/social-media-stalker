@@ -1,6 +1,6 @@
 # Instagram 操作與封存細節
 
-[返回 README](../README.md)
+[返回 README](../../README.md) · [文件索引](../README.md)
 
 本頁保留 Instagram 封存、升級、私人選單及手動下載的完整操作細節。首次部署請先閱讀 README；X、TikTok 與 ZIP 匯出另有各自指南。
 

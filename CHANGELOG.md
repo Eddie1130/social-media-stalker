@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-03｜整理與分類 `docs/` 文件並移除過時檔案
+
+- 依用途重整 `docs/` 目錄為 `docs/architecture/`、`docs/operations/`、`docs/performance/`，並新增 [文件總覽](docs/README.md)。
+- 合併精簡重疊文件：
+  - 將原 NAS 效能基準、I/O 調校與媒體下載前後比較整併為 [NAS 效能與 I/O 調校指南](docs/performance/nas-tuning.md)。
+  - 將原 TikTok catalog 可靠性紀錄、匿名查詢與公開貼文監控研究整併為 [TikTok Catalog 可靠性與排障指南](docs/operations/tiktok-catalog.md)。
+  - 將封存檢視器說明與 2026-12-02 審查建議整併為 [封存、追蹤關係與網頁檢視器](docs/architecture/archive-viewer.md)。
+- 搬移並更新連結：`docs/architecture/overview.md`、`docs/operations/{nas,instagram,x,tiktok,archive-export}.md`；同步更新 `README.md` 與 `todo.md`。
+- 刪除已過時或已完成的一次性計畫與歷史快照：`docs/superpowers/`（2026-11-15 NAS 效能開發計畫與規格）、`docs/tiktok-content-research.md`、`docs/nas-container-errors-research-20261117.md`、`docs/tiktok-stability-research-20261117.md`、`docs/tiktok-stability-incidents-20261117.csv` 及 `docs/tiktok-anonymous-observation-20261120.md`。
+
 ## 2026-12-03｜清理未使用程式碼與遺留模組精簡
 
 - 移除已確認零引用的安全死碼與未使用 import：`src/manual-delivery.mjs`（`CLOUD_FILE_LIMIT`）、`src/telegram-delivery.mjs`（未使用的 `kinds` import）、`src/watch-supervisor.mjs`（未使用的 `atomic` import）及 `tiktok/catalog_query.py`（未使用的 `BrowserWorker.poll_results`）。
@@ -18,6 +28,49 @@
 - 補齊 Instagram 自動監控 Story 連結（`https://www.instagram.com/stories/{user}/{pk}/`），將三平台內容通知欄位標籤全面英文化（`Captured:`、`Original:`、`Author:`、`Highlight:`、`Username:`、`Bio:`、`Published: Unknown`、`Captured: Unknown`），並區分 TikTok LIVE 開播通知 `[TikTok Live Recording]` 與錄影完成 `[TikTok Live]` 且附上直播連結。
 - 新增 [全平台 Telegram 內容通知格式總覽](docs/architecture/telegram-message-formats.md)（中英雙語），彙整三平台自動與手動下載訊息格式、長文補發與媒體比例規範。
 
+## 2026-12-02｜專案架構與細節圖表文件
+
+- 新增 [專案架構與完整細節圖表](docs/architecture/overview.md)（原 `docs/architecture-diagrams.md`），以五張 Mermaid 架構圖彙整 Compose 疊加、容器網路與儲存拓撲、Telegram IPC 隔離配送與看門狗、Instagram／X／TikTok 內部模組管線，以及匯出服務、唯讀檢視器、維運腳本與測試／CI 結構。
+
+## 2026-12-02｜封存、追蹤關係與檢視器審查
+
+- 補充貼文動態牆設計、三平台官方嵌入的適用條件，以及原文失效時切回封存的互動方式。
+- 記錄空白文案中止索引、帶錯名單被標為完整、帳號補查讀取範圍過大等改善與驗收方式（已整併至 [封存、追蹤關係與網頁檢視器](docs/architecture/archive-viewer.md)）。
+
+## 2026-12-02｜X 貼文檢視篩選
+
+- 檢視器排除 Synology 自動產生的縮圖與索引目錄，避免出現重複卡片與縮圖產生時間。
+- X 封存支援 JST 起訖日期、原創貼文、轉發、回覆及引用篩選，可與帳號及搜尋一起使用。
+
+## 2026-12-01｜NAS TikTok Catalog 部署
+
+- 以既有映像重建並部署 `tiktok-catalog`（`ed1771567aa0`）。容器內 `worker.py` 與 `relationship_archive.py` 的 SHA-256 均與 NAS 工作目錄一致，健康檢查通過。Compose 同時重建了相依的 `stalker-telegram` 容器，健康檢查通過並確認仍包含 X 轉發截取時間修正。
+
+## 2026-12-01｜NAS 容器版本盤點
+
+- 比對執行中容器與 NAS 工作目錄的程式雜湊。`tiktok-catalog` 仍內含舊版 `worker.py` 和 `relationship_archive.py`。`ig-watch`、`ig-watchdog`、`x-watch` 裡的共用 `x-delivery.mjs` 與本機不同，送出 X 通知的 `stalker-telegram` 已載入修正。
+- NAS 另有獨立 `tiktok-vpn` 專案的舊錄影服務持續運作。盤點期間也觀察到一個檢視器臨時容器標記為 unhealthy，正式檢視器為 healthy。盤點未重啟服務。
+
+## 2026-12-01｜檢視器實際封存
+
+- 追蹤關係封存保留名單回應已提供的帳號卡片欄位，每個成員只保存一份。檢視器整批讀取封存欄位與既有 X CSV，把即時查詢留給缺少的資料。
+- 檢視器透過本機 Unix socket 使用既有 Instagram 與 X 登入工作階段查詢個人資料，查詢結果只留在記憶體。
+- 追蹤關係卡片按需載入既有 X 匯出資料及可選的官方個人資料 API，並提供依數量與日期排序。新查詢結果只保留在記憶體。
+- 追蹤關係頁改用 NAS 封存目錄中的 Instagram 與 X 資料庫，並標示未完成的快照。
+- 首頁為純影片封存顯示影片預覽，Instagram 封面保留原始比例。
+- 移除正式前端的示範資料備援並更新腳本網址，避免載入舊版時顯示虛構資料。
+- 透過唯讀來源顯示 NAS 的 Instagram、X、TikTok 封存媒體，並匯入既有 X 追蹤關係 CSV。正式網址使用 Cloudflare Access。
+
+## 2026-12-01｜X 轉發通知時間
+
+- NAS 的轉發通知仍使用「發佈時間未知」。改用監控首次偵測該轉發的事件時間，顯示「截取時間」及 JST。原文時間可用時另行顯示。
+
+## 2026-12-01｜封存檢視器示範
+
+- 新增 NAS 專用 Compose 設定，透過 Nginx 提供唯讀示範頁及媒體。
+- 新增 X 追蹤關係示範，可依帳號檢視追蹤者、追蹤中與互相追蹤，並搜尋及排序。
+- 示範頁支援即時搜尋標題、文案與帳號，可搭配平台和帳號篩選。
+- 新增本機唯讀網頁示範，使用虛構帳號呈現跨平台動態、平台與帳號篩選、貼文相簿及直播影片播放。
 
 ## 2026-11-30｜文件帳號遮蔽
 
