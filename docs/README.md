@@ -1,32 +1,52 @@
-# Documentation Index / 文件總覽
+# 文件總覽（Documentation Index）
 
 [返回 README](../README.md)
 
-## Architecture / 系統架構與介面 (`docs/architecture/`)
+## 依使用情境導覽
+
+```mermaid
+flowchart LR
+    Start["你想做什麼？"] --> Deploy["首次安裝與啟動"]
+    Start --> Daily["了解選單、通知與下載"]
+    Start --> Platform["設定單一平台或排障"]
+    Start --> NAS["NAS 部署、備份與效能調校"]
+    Start --> Dev["研究系統架構與開發測試"]
+
+    Deploy --> R1["README.md → operations/telegram.md"]
+    Daily --> R2["operations/telegram.md<br/>architecture/telegram-message-formats.md"]
+    Platform --> R3["operations/instagram.md<br/>operations/x.md<br/>operations/tiktok.md + tiktok-catalog.md"]
+    NAS --> R4["operations/nas.md<br/>operations/archive-export.md<br/>performance/nas-tuning.md"]
+    Dev --> R5["architecture/overview.md<br/>architecture/archive-viewer.md"]
+```
+
+---
+
+## 系統架構與介面（`docs/architecture/`）
 
 | 文件 | 說明 |
 | --- | --- |
-| [專案架構與完整細節圖表](architecture/overview.md) | Compose 疊加、容器網路與儲存拓撲、Telegram IPC 隔離配送、各平台模組管線與 CI 結構 |
-| [全平台 Telegram 內容通知格式總覽](architecture/telegram-message-formats.md) | Instagram、X、TikTok 自動與手動下載 Telegram 通知格式、長文補發與媒體比例規範 |
-| [封存、追蹤關係與網頁檢視器](architecture/archive-viewer.md) | 唯讀封存檢視器與追蹤關係 SQLite 架構、API、即時補查流程及待改善審查項目 |
+| [專案架構與完整細節圖表](architecture/overview.md) | 全專案運作原理全景圖、Compose 疊加、容器網路與儲存拓撲、Telegram IPC 隔離配送、各平台模組管線與 CI 結構 |
+| [全平台 Telegram 內容通知格式總覽](architecture/telegram-message-formats.md) | Instagram、X、TikTok 自動與手動下載 Telegram 通知格式、長文補發與媒體顯示比例規範 |
+| [封存、追蹤關係與網頁檢視器](architecture/archive-viewer.md) | 三平台追蹤關係 SQLite 架構、唯讀網頁檢視器原型（`wip/archive-viewer-v1`）API、按需補查與審查項目 |
 
-## Operations / 平台整合與日常維運 (`docs/operations/`)
-
-| 文件 | 說明 |
-| --- | --- |
-| [NAS 執行環境與維運](operations/nas.md) | NAS 開機恢復、Compose 專案名、CPU CFS 相容設定、搬遷排障與 Telegram 按鈕延遲說明 |
-| [Instagram 操作與封存細節](operations/instagram.md) | 完整封存規則、舊版遷移、私人選單、手動下載與傳送狀態 |
-| [X／Twitter 整合](operations/x.md) | 啟用設定、twscrape 帳號池、歷史回補與故障恢復 |
-| [TikTok 整合](operations/tiktok.md) | TikTok LIVE、VPN、cookies、Local Bot API 遷移與基本 catalog 行為 |
-| [TikTok Catalog 可靠性與排障](operations/tiktok-catalog.md) | Profile 排他鎖、SQLite 保護、NAS 無中斷套用、空本文排障與替代來源對照 |
-| [封存匯出](operations/archive-export.md) | ZIP64 打包、24 小時 HTTPS 下載連結、Cloudflare Tunnel 與 Mac／NAS 部署 |
-
-## Performance / 效能與 I/O 調校 (`docs/performance/`)
+## 平台整合與日常維運（`docs/operations/`）
 
 | 文件 | 說明 |
 | --- | --- |
-| [NAS 效能架構、I/O 調校與量測](performance/nas-tuning.md) | 非同步狀態寫入、背壓並行、Chromium tmpfs 快取掛載、VPN healthcheck 調校與量測指令 |
+| [Telegram 控制面與 Local Bot API](operations/telegram.md) | 私人選單、擁有者與白名單授權、多使用者收據、不確定傳送保護、Local Bot API 遷移與看門狗備援 |
+| [Instagram 操作與封存細節](operations/instagram.md) | 封存目錄與舊版遷移、網路唯讀防護、手動下載與 DASH 合併、`checkpoint_required` 處理與追蹤關係 |
+| [X／Twitter 整合](operations/x.md) | FxTwitter／twscrape 雙引擎、缺口補抓決策、帳號池建立、圖片 ALT 擷取、歷史回補與故障排除 |
+| [TikTok 整合](operations/tiktok.md) | 共用 VPN、LIVE 錄影、Catalog 內容與追蹤關係、人工登入、`archive_links.py` 與 `rotate_recording.py` |
+| [TikTok Catalog 可靠性與排障](operations/tiktok-catalog.md) | 匿名／登入雙 Context 隔離、Profile 排他鎖、SQLite 保護、NAS 無中斷套用、空本文決策樹與備援來源 |
+| [封存匯出](operations/archive-export.md) | ZIP64 打包、24 小時 HTTPS 下載生命週期、Cloudflare Tunnel 安全隔離部署與常見排障 |
+| [NAS 執行環境與維運](operations/nas.md) | 開機自動恢復、快速疊層部署 SOP、Docker named volumes 與 SQLite 備份還原、CPU CFS 與搬遷排障 |
 
-## Changelog Archive / 歷史變更歸檔
+## 效能與 I/O 調校（`docs/performance/`）
+
+| 文件 | 說明 |
+| --- | --- |
+| [NAS 效能架構、I/O 調校與量測](performance/nas-tuning.md) | 非同步寫入、I/O 背壓狀態機與門檻、Chromium tmpfs 快取分層、VPN healthcheck 與量測指令 |
+
+## 歷史變更歸檔
 
 - [歷史變更紀錄（2026-11 及以前）](changelog-archive-2026-11.md)（最新紀錄見 [CHANGELOG.md](../CHANGELOG.md)）

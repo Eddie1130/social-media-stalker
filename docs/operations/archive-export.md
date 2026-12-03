@@ -1,72 +1,123 @@
-# 封存匯出
+# 封存匯出與 Cloudflare Tunnel 部署指南
 
-在 Telegram 的 Instagram／X／TikTok **帳號選單**按「📦 匯出全部封存」，先查看檔案數、估算大小及已知缺失，再按「確認匯出」。每次只選一個平台的一個帳號，包含所有既有歷史，不提供日期篩選。
+[返回 README](../../README.md) · [文件索引](../README.md) · [Telegram 控制與操作](telegram.md)
 
-一般白名單使用者只能匯出目前訂閱的帳號，包含訂閱前的封存；管理員可從主選單的「管理員封存匯出」選擇其他已有封存的帳號。通知開關不影響匯出權限。取消訂閱、重新訂閱的新 generation、移除白名單或取消匯出，都會使該申請者舊連結失效；其他申請者不受影響。
+封存匯出服務（`archive-export`＋`archive-tunnel`）為選用元件，預設透過 Docker Compose profile 關閉。啟用後，白名單使用者可在 Telegram 帳號選單點擊「📦 匯出全部封存」，查看檔案數、估算容量與已知缺失後確認打包，取得有效期 **24 小時**的 HTTPS 下載連結。
 
-管理員選擇平台後直接顯示帳號清單，不排入背景匯出佇列或先發送等待訊息。背景匯出結果的配送也獨立於 Telegram 收訊輪詢，不需等下一則訊息或長輪詢結束。
+---
 
-## 匯出內容與生命週期
+## 一、安全隔離架構與 24 小時生命週期
 
-- 一個可獨立解壓的 ZIP，使用 ZIP64 支援超過 4 GiB 的檔案／封存。媒體原樣保存、不轉碼，使用 ZIP_STORED 避免重複壓縮。
-- 自動監控保存的圖片／影片、caption／貼文文字，以及安全挑選的來源與時間資料 `export-manifest.json`。TikTok 包含已完成的 LIVE MP4；排除正在錄製／轉檔的檔案及重複傳送用分段（完整原檔仍在時）。
-- X 匯出另含 `X-ALT.txt`，列出已有圖片／GIF 等媒體的 ALT 與對應檔案路徑；`export-manifest.json` 的每筆貼文亦以 `mediaAlt` 保存 `{file, altText}`，涵蓋引用與轉發。保留原文及換行，不會為缺少 ALT 的圖片自動產生說明，也不會重新查詢 X。沒有已保存 ALT 時，文字檔會清楚註明。這些 ALT 取自內部原始封存，但原始 metadata 不會放入 ZIP。
-- 排除手動下載快取、`.part`、登入憑證、cookies、SQLite、內部狀態與含 CDN 網址的原始 metadata。
-- 開始打包時建立檔案清單；監控不中斷。新下載／改動的檔案不併入既有快照。這是檔案清單快照，不是檔案系統的原子快照；打包期間改動、遺失或無法讀取的檔案會列入缺失，無法安全完成時回報失敗。
-- 缺失時仍匯出可讀檔案，在 Bot 標示「封存不完整」，並附 `缺失清單.txt`。這不代表來源平台所有歷史都已抓完；只處理當時本機封存。
-- 同一帳號已有未到期 ZIP 時重用，顯示原快照時間，不延長到期時間。每位申請者的 token 獨立，取消其中一人不撤銷其他人的連結。
-- X 舊版未包含 ALT 的 ZIP 不供新申請重用；重新按「匯出全部封存」即可建立含 ALT 的新版，舊連結在原有效期內仍可下載原 ZIP。
-- 完成後有效 **24 小時**。網址持有者即可下載，允許轉傳，沒有瀏覽器 Telegram 登入驗證。支援 GET／HEAD、單段 HTTP Range 及 ETag 續傳。
-- 到期後禁止新下載及重新連線續傳；已開始的傳輸繼續到完成或連線中斷。活動連線歸零後清除暫存 ZIP；不刪原始封存。
-- 全系統一次打包一份，每人最多一個未完成申請。同帳號共用工作。按「匯出狀態」可查看排隊／處理檔案數，完成後重新取得同期限的連結。
-- 可取消自己的申請；沒有其他等待者時停止工作。重啟後，排隊申請保留，中斷的 ZIP 從頭建立，已完成 ZIP／token 保留原期限。
-- 開始前需有約「來源總大小＋ZIP／manifest 開銷＋1 GiB 保留空間」，打包期間也檢查保留空間。不足時拒絕／停止工作，不刪其他有效 ZIP 或原始封存。
+`archive-export` 對所有原始封存、watch 狀態與 controller 設定皆採**唯讀掛載**，僅對 `/exports` 擁有寫入權限，且不持有 Bot Token 或平台 Cookies；容器不映射任何主機埠，僅由同 Docker 網路內的 `cloudflared`（`read_only: true`、`cap_drop: [ALL]`）轉發 `/files/<43字元隨機token>`。
 
-## Docker 部署：Mac 與 NAS
+```mermaid
+flowchart LR
+    User["Telegram 使用者"] -->|"1. 帳號選單申請匯出"| Bot["stalker-telegram<br/>（寫入 settings.json、唯讀 /exports）"]
+    Bot <-->|"請求與 reports.json 交付"| Exporter["archive-export :8090<br/>（無主機開埠、無 Bot Token）"]
+    Sources["downloads/、data/watch/、data/control/<br/>（全部唯讀掛載）"] -->|"唯讀掃描與打包"| Exporter
+    Exporter <-->|"寫入 ZIP64 與 state.json"| ExpDir["data/exports/"]
+    Exporter <-->|"內部 HTTP :8090"| Tunnel["archive-tunnel<br/>cloudflared（read_only + cap_drop ALL）"]
+    Tunnel <-->|"HTTPS /files/{token}<br/>（Bypass Cache）"| User
+```
 
-`igctl` 已包含 `docker/compose.export.yml`；新增服務預設透過 profile 關閉。Docker Desktop 的 Mac 與支援 Docker Compose v2 的 Linux NAS 使用同一套設定，不依賴主機 Python 或 Node。
+### 申請、打包與過期清理時序
 
-在 `.env` 設定：
+```mermaid
+sequenceDiagram
+    participant U as Telegram 使用者
+    participant B as stalker-telegram
+    participant E as archive-export
+    participant T as archive-tunnel
+
+    U->>B: 點擊「📦 匯出全部封存」
+    B->>E: 預覽檔案數、估算容量與缺失清單
+    U->>B: 按「確認匯出」
+    B->>E: 寫入排隊申請（每人最多 1 筆未完成；全系統循序打包）
+    alt 已有同帳號未到期有效 ZIP（X 須為含 ALT 新版）
+        E->>E: 直接重用既有 ZIP，簽發申請者獨立 24h Token（不延長原期限）
+    else 需建立新快照
+        E->>E: 檢查可用空間 >= 來源總大小 + 開銷 + 1 GiB
+        E->>E: 以 ZIP64 + ZIP_STORED 建立快照、export-manifest.json 與 X-ALT.txt
+    end
+    E-->>B: 寫入 reports.json，獨立於輪詢立即配送連結
+    B-->>U: 回傳 HTTPS 下載連結（有效 24 小時）
+    U->>T: GET / HEAD / Byte-Range 續傳下載
+    T->>E: 驗證 Token 與期限（不超過 8 併發連線）
+    Note over E: 24 小時到期後拒絕新下載；活動連線歸零後自動清除暫存 ZIP（不刪原始封存）
+```
+
+---
+
+## 二、匯出權限與內容規則
+
+- **權限邊界**：
+  - 一般白名單使用者僅能匯出目前訂閱的帳號（包含訂閱前的既有封存）；管理員可由主選單進入「管理員封存匯出」直接列出既有封存帳號（不進背景佇列或先發等待訊息）。
+  - 通知開關不影響匯出權限。取消訂閱、重新訂閱的新 generation、移除白名單或取消匯出，均會立即撤銷該申請者舊連結，不影響其他申請者。
+- **ZIP 格式與內容**：
+  - 使用 **ZIP64＋`ZIP_STORED`**（支援超過 4 GiB、原樣保存不重複壓縮不轉碼）。
+  - 包含自動監控保存的媒體、caption／貼文文字與安全篩選後的 `export-manifest.json`。TikTok 納入已完成的 LIVE MP4，排除錄製／轉檔中檔案與重複分段（完整原檔仍在時）。
+  - **X 圖片／GIF ALT**：自動產生 `X-ALT.txt` 並在 `export-manifest.json` 的每筆貼文以 `mediaAlt` 記錄 `{file, altText}`（含引用與轉發）；不為無 ALT 圖片自動補字，舊版未含 ALT 的 X ZIP 不供新申請重用。
+  - **嚴格排除**：手動下載快取、`.part`、登入憑證、Cookies、SQLite、內部狀態與含 CDN 網址的原始 metadata。
+- **快照與缺失處理**：
+  - 開始打包時固定檔案清單，監控照常運作（非檔案系統原子快照）；打包期間若發生異動或無法讀取，將可讀檔案照常匯出並標示「封存不完整」與附上 `缺失清單.txt`。
+  - 檔案以 directory descriptors 及 `O_NOFOLLOW` 開啟，拒絕路徑穿越、symlink 與跨帳號路徑。
+
+---
+
+## 三、Docker 與 Cloudflare Tunnel 部署（Mac 與 NAS 通用）
+
+`igctl` 已納入 `docker/compose.export.yml`，Mac（Docker Desktop）與 Linux NAS 共用同一套設定。
+
+### 1. 設定 `.env`
+
+| 變數 | 預設值 | 說明 |
+| --- | --- | --- |
+| `ARCHIVE_EXPORT_ENABLED` | `0` | 完成 HTTPS Tunnel 部署後改為 `1` 以於 Telegram 顯示匯出按鈕 |
+| `ARCHIVE_EXPORT_BASE_URL` | `https://download.example.com` | 對外公開的 HTTPS 下載網址前綴（勿帶尾端斜線） |
+| `IG_EXPORT_DIR` | `./data/exports` | 暫存 ZIP、token 狀態與健康檔目錄（須有足夠空間） |
+| `CLOUDFLARE_TUNNEL_TOKEN_FILE` | `./data/cloudflare/tunnel-token` | 單行 Cloudflare Tunnel Token 檔案路徑（權限 `0600`） |
 
 ```dotenv
 ARCHIVE_EXPORT_ENABLED=1
-ARCHIVE_EXPORT_BASE_URL=https://download.eddieli1130.dpdns.org
-# 可改為 NAS 的絕對路徑；下載與匯出空間都必須足夠。
+ARCHIVE_EXPORT_BASE_URL=https://download.example.com
 IG_EXPORT_DIR=./data/exports
 CLOUDFLARE_TUNNEL_TOKEN_FILE=./data/cloudflare/tunnel-token
 ```
 
-下載原檔、watch 狀態、controller 設定對 `archive-export` 都是唯讀；只有 `/exports` 可寫。Telegram controller 對 `/exports` 唯讀，仍是 `settings.json` 唯一寫入者。匯出服務不持有 Bot token 或登入 cookies。
+### 2. 建立並啟動 `archive-export`
 
 ```sh
 ./igctl --profile archive-export build archive-export
 ./igctl --profile archive-export up -d --no-deps archive-export
 ```
 
-### Cloudflare Tunnel
+### 3. 設定 Cloudflare Tunnel
 
-採官方 remotely-managed Tunnel。操作方式依據 [Cloudflare Docker 部署](https://developers.cloudflare.com/tunnel/get-started/) 與 [token-file 設定](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/cloudflared-parameters/run-parameters/)。
+採官方 remotely-managed Tunnel（參考 [Cloudflare Tunnel 文件](https://developers.cloudflare.com/tunnel/get-started/)）：
 
-1. 在 Cloudflare 帳戶的 Networking → Tunnels 建立專用 tunnel；目前 Mac 部署使用 `social-media-stalker`。
-2. 將 tunnel token 以單行文字保存到 `data/cloudflare/tunnel-token`，目錄權限 `0700`、檔案 `0600`。不要貼入聊天、命令參數、Git 或文件。容器以 token-file 讀取；不要分享此 token。
-3. 新增公開 hostname `download.eddieli1130.dpdns.org`，origin service 設為 **`http://archive-export:8090`**，讓 dashboard 建立對應的 proxied CNAME。其餘路由維持 404。
-4. 此 hostname 的 `/files/*` 設定 **Bypass cache**；不要套用 Cache Everything、Edge TTL 或會覆寫 `no-store` 的規則。不要額外記錄完整下載 URL／token，也不要把 `/downloads` 或 `/exports` 設成靜態公開目錄。
-5. 啟動 tunnel 並重新建立 Telegram controller，以掛載匯出狀態與啟用選單：
+1. 於 Cloudflare Dashboard 的 **Networking → Tunnels** 建立專用 Tunnel（例如 `social-media-stalker`）。
+2. 將 Tunnel Token 以單行文字寫入 `data/cloudflare/tunnel-token`（目錄 `0700`、檔案 `0600`），**切勿貼入聊天室、命令參數、Git 或文件**。
+3. 新增公開 hostname（例如 `download.example.com`），Origin Service 設為 **`http://archive-export:8090`**，其餘路由維持 404。
+4. 為該 hostname 的 `/files/*` 設定 **Bypass cache**（不可套用 Cache Everything 或覆寫 `no-store`），亦不可記錄完整 token URL 或將 `/downloads`／`/exports` 公開為靜態目錄。
+5. 啟動 Tunnel 並重建 `stalker-telegram` 以掛載匯出狀態與啟用選單：
 
 ```sh
 ./igctl --profile archive-export --profile archive-tunnel up -d --no-deps archive-tunnel stalker-telegram
 ./igctl --profile archive-export --profile archive-tunnel ps archive-export archive-tunnel stalker-telegram
 ```
 
-匯出容器不映射任何主機埠，只有同 Docker network 的 `cloudflared` 存取 HTTP 8090；外部使用 Cloudflare 提供的 HTTPS。沒有路由器入站開埠。HTTP 服務只接受 `/files/<43字元隨機token>`，不提供瀏覽／管理介面。
+- Tunnel 容器固定使用 `--loglevel fatal`，避免將帶 token 的 URL 寫入容器日誌；切勿於正式下載期間開啟 debug。
+- Docker 內部另有 `http://archive-tunnel:2000/ready` 健康端點，未對外暴露。
 
-Tunnel 容器使用 `fatal` 日誌級別，避免一般請求錯誤把 token URL 帶入日誌；不要在正式下載期間開啟 debug。連線狀態可從 Cloudflare Dashboard 的 connector health 查看。
+### 4. Mac 與 NAS 切換原則
 
-Docker 內部另有 `http://archive-tunnel:2000/ready` 健康端點，未映射至主機，也不在公開 hostname 的路由內。
+同一下載 hostname 不可同時連接兩套不同儲存的匯出服務，否則下載請求可能落到沒有該 ZIP 的主機。移轉前先停止舊端，私下複製封存、`data/watch/`、`data/control/`、`data/exports/` 後再啟動新端。
 
-**Mac 與 NAS 切換：**可以在任一端部署，但同一下載 hostname 不要同時連到兩套不同儲存的服務，否則請求可能落到沒有該 ZIP 的主機。移轉時先停止舊服務，私下複製完整封存、watch／control 狀態、匯出狀態及仍有效 ZIP，再啟動另一端；同一 Bot／匯出資料目錄各自只允許一個 writer。若要兩端獨立同時使用，配置不同 hostname／tunnel，並使用各自的 Bot／狀態。
+---
 
-### 驗證
+## 四、驗證、故障排除與停用
+
+### 離線驗證
 
 ```sh
 npm test
@@ -74,14 +125,18 @@ npm run test:export
 ./igctl --profile archive-export --profile archive-tunnel config --quiet
 ```
 
-正式對外驗收需在 Telegram 申請一個實際帳號：確認 ZIP 可解壓且沒有憑證、HTTP HEAD 大小正確、Range 續傳有效，並實測超過 4 GiB／LIVE 封存的速度與長時間連線。Cloudflare Tunnel 並不保證家用上傳速度，實際下載仍受主機、ISP 與路徑影響。不要把 Cloudflare 的上傳／快取大小限制誤當下載單檔大小限制。
+正式上線後請在 Telegram 實測申請一個實際帳號：確認 ZIP 可解壓且不含憑證、HTTP HEAD 大小正確、Range 續傳正常，並實測超過 4 GiB 封存之長連線穩定性。
 
-### 運行狀態與停用
+### 常見故障排除
 
-空閒時不重寫內容未變的 `state.json`／`reports.json`；實際變更仍立即同步保存，失敗的寫入會在下輪重試。心跳每 15 秒更新一次，仍低於健康檢查的 120 秒門檻。
+| 現象 | 檢查與處理 |
+| --- | --- |
+| Telegram 帳號選單未出現「📦 匯出全部封存」 | 確認 `.env` 已設 `ARCHIVE_EXPORT_ENABLED=1`、`archive-export` 健康（`data/exports/health.json` 120 秒內更新），並已重建 `stalker-telegram` |
+| 打包被拒或中途停止 | 檢查 `IG_EXPORT_DIR` 剩餘空間是否大於「來源總大小＋開銷＋1 GiB 保留空間」 |
+| 下載連結回傳 404 或失效 | 確認連結未超過 24 小時、申請者未退訂／取消匯出，且 Cloudflare Tunnel 僅指向擁有該 ZIP 的單一主機 |
+| 外部無法連線或 502 | 檢查 Cloudflare Dashboard connector health、`archive-export` 容器健康狀態，以及 Tunnel Origin 是否設為 `http://archive-export:8090` |
+| 服務拒絕啟動（missing state） | `data/exports/` 存在 `.required` 卻找不到 `state.json`；從備份還原，**勿直接刪除 `.required`** |
 
-`data/exports/health.json` 是 worker 心跳，`state.json` 保存申請、token hashes、待交付回覆與工作；待交付回覆可能含完整 token 連結，因此整個目錄都屬私人資料。`reports.json` 供 controller 讀取並以 `exportReceipts` 在同一設定交易確認交付。ZIP 檔名為內部隨機工作 ID。
+### 安全停用
 
-損壞／缺失的設定不授予下載權限；有 `.required` 而遺失匯出狀態時拒絕啟動。匯出回覆讀取失敗不會停止其他平台的 Telegram 工作。檔案路徑以 directory descriptors 及 `O_NOFOLLOW` 開啟，拒絕路徑穿越、symlink 與跨帳號路徑。最多同時處理八個 HTTP 連線，每個連線的 socket timeout 為 60 秒；持續有資料傳輸可以更久。
-
-停用時先設 `ARCHIVE_EXPORT_ENABLED=0`、重新建立 `stalker-telegram`，再停止 `archive-tunnel archive-export`。不要刪除原始封存來清理匯出；移除暫存狀態前需停止匯出服務並確認沒有使用中的連結。
+先於 `.env` 設 `ARCHIVE_EXPORT_ENABLED=0` 並重建 `stalker-telegram`，再停止 `archive-tunnel` 與 `archive-export`。清理暫存狀態前須先停止匯出服務並確認無使用中的下載連結；切勿刪除原始 `downloads/` 封存。

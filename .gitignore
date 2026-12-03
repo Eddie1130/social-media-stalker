@@ -33,6 +33,3 @@ __pycache__/
 *.tmp
 # Original n8n export contains private deployment credentials.
 X Twitter Multi Account Monitor + NAS Archive.json
-
-# Host-specific agent guidelines
-AGENTS.md

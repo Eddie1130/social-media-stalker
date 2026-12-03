@@ -1,296 +1,168 @@
 # Instagram 操作與封存細節
 
-[返回 README](../../README.md) · [文件索引](../README.md)
+[返回 README](../../README.md) · [文件索引](../README.md) · [Telegram 控制與操作](telegram.md)
 
-本頁保留 Instagram 封存、升級、私人選單及手動下載的完整操作細節。首次部署請先閱讀 README；X、TikTok 與 ZIP 匯出另有各自指南。
+本文件說明 Instagram 監控與封存（`ig-watch`、`ig-check`、`ig-login`）的運作管線、目錄佈局與舊版遷移、手動連結下載、`checkpoint_required` 暫停與解除，以及每日追蹤關係快照。
 
-## Instagram media downloads
+> 跨平台的 Telegram 私人選單、白名單授權、每日摘要與 Local Bot API 遷移細節，請參閱 [Telegram 控制與操作指南](telegram.md)；通知文案排版與圖片／影片比例規範見 [全平台 Telegram 內容通知格式總覽](../architecture/telegram-message-formats.md)。
 
-The watcher archives Stories and scans profile posts and Highlights by default.
-Docker mounts `IG_DOWNLOAD_DIR` (default: `./downloads`) at `/downloads` inside
-`ig-watch`. No Synology-specific paths or additional Compose overlays are needed.
-An existing `.env` also uses these defaults without adding new variables.
+---
+
+## 一、運作管線與網路唯讀防護
+
+`ig-watch` 由監督程序（`src/instagram/watch-supervisor.mjs`）啟動並監管主工作程序（`src/instagram/watch-media.mjs`）。所有背景監控、手動連結下載與追蹤關係查詢**共用同一個持久 Chromium Profile（`data/profile/`）並循序執行**，避免同時開啟多個瀏覽器鎖死 Profile。每筆請求皆經 `src/instagram/network-guard.mjs` 唯讀允許清單把關，明確阻擋已知的 Story seen／read mutation。
+
+```mermaid
+flowchart TB
+    Sup["watch-supervisor.mjs<br/>監控心跳、逾時與退避重啟"] -->|"spawn"| Main["watch-media.mjs<br/>多帳號排程＋I/O 背壓控流"]
+    Main -->|"高優先權：於安全邊界插隊"| Manual["手動連結下載（manual-jobs.mjs）<br/>Post／Reel／Story／Highlight＋FFmpeg DASH 合併"]
+    Main -->|"依 IG_CHECK_INTERVAL_SECONDS"| Story["Story 輪詢（fetch-story.mjs）"]
+    Main -->|"依 IG_POSTS / HIGHLIGHTS 間隔"| Catalog["貼文與精選 GraphQL 掃描（catalog-watch.mjs）"]
+    Main -->|"每輪完成後約 24 小時"| Rel["追蹤關係分頁掃描（ig-relationships.mjs）"]
+
+    Manual & Story & Catalog & Rel -->|"循序共用單一 Profile"| Guard["network-guard.mjs<br/>唯讀白名單＋阻擋 Story seen／read"]
+    Guard -->|"寫入媒體與 manifest"| Archive["downloads/instagram/<br/>與 downloads/relationships/instagram.sqlite3"]
+    Main -->|"寫入待配送事件與健康檔"| State["data/watch/"]
+```
+
+---
+
+## 二、封存目錄結構與命名規則
+
+Docker 預設將主機 `IG_DOWNLOAD_DIR`（預設 `./downloads`）掛載至容器 `/downloads`。
 
 ```text
-downloads/instagram/
-  alice/
-    stories/20261016_013000_JST_123456.mp4
-    posts/00001_20261016_013000_JST/
-      01.jpg
-      02.mp4
-      caption.txt
-    highlight/01_旅行/
-      001_20261016_013000_JST.jpg
-  bob/
-    stories/
-    posts/
-    highlight/
+downloads/
+  instagram/
+    alice/
+      stories/20261016_013000_JST_123456.mp4
+      posts/00001_20261016_013000_JST/
+        01.jpg
+        02.mp4
+        caption.txt
+      highlight/01_旅行/
+        001_20261016_013000_JST.jpg
+    manual/<username>/<post|story|highlight>/<content-id>/
+      001_<media-id>.jpg
+      002_<media-id>.mp4
+      manifest.json
+  relationships/
+    instagram.sqlite3
 ```
 
-When upgrading an existing installation, stop all old watcher processes before
-starting the new version. The watcher moves registered Instagram account folders
-and the old `downloads/manual/` folder into `downloads/instagram/`. It keeps a
-migration journal and refuses to overwrite conflicting folders. Keep a private
-backup of the download and state directories before upgrading.
+- **檔名時間與格式**：檔名採用發佈時間的 JST（Story 無發佈時間時退回偵測時間）。圖片保留實際副檔名（`.jpg`、`.png`、`.webp`）。
+- **編號與文案更新**：貼文與精選編號在首次發現時建立並持久保存；既有精選資料夾維持原本名稱。文案編輯會更新 `caption.txt`，不重送媒體。
+- **首次靜默基準**：新訂閱帳號首次貼文與精選掃描會安靜下載可存取的歷史內容，不逐篇發送通知；之後的新發現才送出通知。加入訂閱當下仍存活的 Story 則可立即通知。**獨立 Reels 分頁不在自動掃描範圍內**，但可透過手動貼連結下載。
+- **永久保留**：內容在 Instagram 上遭刪除或過期後，本機已保存的檔案不會自動刪除；反之，若手動刪除已標記成功的檔案，系統也不會自動補回。
+- **輪播相簿傳送**：新貼文輪播會依原始順序打包為 Telegram 相簿（每組最多 10 件），僅第 1 組附帶文案；Story 與 Highlight 維持逐則通知。
 
-Filenames use publication time in JST, with detection time as the Story fallback.
-Images retain their actual `.jpg`, `.png`, or `.webp` format. Post carousels retain
-all available photos and videos. Numbering is assigned on first discovery and
-persists across restarts; existing folders retain their original Highlight title.
-Caption edits update `caption.txt` without resending media. Deleted Instagram
-content stays on disk, and downloaded files have no automatic expiry.
+### 排程、隔離與背壓
 
-The first post/Highlight scan downloads accessible history without Telegram media
-notifications. Later discoveries are downloaded and sent individually to Telegram.
-Story archiving is independent of Telegram delivery, so currently available Stories
-can be archived even if already sent. Expired or deleted Stories cannot be recovered
-unless their media remains accessible. The dedicated Reels tab is not scanned.
+- **循序與帳號隔離**：帳號輪巡為循序執行，帳號間預設間隔 2 秒。每個帳號有獨立的重試退避、下載佇列、編號與基準狀態；單一帳號查詢失敗或歷史檔受損不會影響其他帳號，且受損歷史絕不會以空狀態覆寫（每 5 分鐘重試並反映於健康檔）。
+- **歷史續抓與最新頁優先**：基準完成後，每次貼文間隔都會優先檢查最新一頁貼文，同時保留歷史分頁 checkpoint 繼續補齊。
+- **並行與背壓**：各帳號下載佇列使用有界並行（預設 3，受 `ARCHIVE_PRESSURE_ENABLED=1` 背壓調控，NAS I/O 忙碌時自動降至 1 並節制歷史探索，詳見 [NAS 效能與 I/O 調校](../performance/nas-tuning.md)），單次配送預算為 90 秒。
+- **下載驗證**：每個檔案下載均驗證 CDN 主機、重導向、檔案大小與檔頭簽章，完成後才從 `.part` 原子改名。失敗的 Story 會在 7 天後退休並保留未解告警；貼文與精選則持續保留待重試。
+- **tmpfs 快取保護**：`docker/compose.watch.yml` 將 `ig-watch` 的 Chromium `Default/Cache`（64 MiB）、`Default/Code Cache`（32 MiB）、GPU／Shader 快取及 `/tmp`（128 MiB）掛載至 tmpfs，登入憑證與 Cookies 維持保存在持久的 `data/profile/`。
 
-All accounts share the saved Instagram login and polling settings. Each approved
-Telegram user has their own private subscriptions and notification switches. A target
-followed by several users is fetched and archived once, while each user's delivery
-acknowledgements and retries remain independent. Disabling notifications never disables
-local archiving. Removing the last subscription stops future work for that target;
-an in-flight check/download may finish. Files and history remain on disk.
+---
 
-Checks run sequentially, with a two-second pause between accounts; a slow account can
-delay later accounts. Each account has independent fetch backoff, archive queues,
-post numbering and baseline scans. A failed lookup, fetch, or damaged account history
-leaves other accounts running. Damaged histories are never replaced with empty state;
-account initialization/storage failures retry every five minutes and remain visible
-in health. A shared login/challenge failure pauses all accounts, emits an alert, and
-probes the login every five minutes before resuming.
+## 三、登入、Session 自檢與 `checkpoint_required` 處理
 
-Stories use `IG_CHECK_INTERVAL_SECONDS` (default 300). Post scans and Highlight
-scans use `IG_POSTS_INTERVAL_SECONDS` and `IG_HIGHLIGHTS_INTERVAL_SECONDS` (default
-900, range 300–86400). Pagination and Highlight reads run sequentially using the
-same Chromium profile; a large scan can take several watcher cycles. After the
-initial baseline completes, the latest post page is checked first at the posts
-interval even while historical pagination continues. This refresh preserves the
-history checkpoint and has independent retry backoff. Existing state files are
-upgraded automatically; the first pending refresh is due immediately. Each archive
-queue uses bounded concurrent downloads and a 90-second delivery budget. Slow Telegram requests can extend the total cycle.
-
-New post carousels are delivered as Telegram albums, preserving photo/video order
-and showing the caption once per post. Telegram limits albums to ten items, so
-larger posts use multiple groups; later groups wait for earlier groups to succeed
-for each recipient. Single-media posts remain single messages. Story and Highlight
-items remain separate notifications. Acknowledged media are not resent when
-upgrading from older per-item notifications. Manual Instagram downloads and TikTok
-content also attach the caption only to their first group; X already does so.
-
-Set `IG_CATALOG_ENABLED=0` to disable posts and Highlights while retaining Story
-archiving. Set `IG_DOWNLOAD_DIR` to another host directory if desired. After changing
-settings, recreate the watcher with `./igctl up -d --force-recreate ig-watch`.
-
-Archive and Telegram state are tracked independently under `data/watch/` (or
-`IG_DATA_DIR/watch/`): `archive-<target>.json`, `catalog-<target>.json`, and their
-`.required` markers protect download history and stable numbering. Do not delete
-these to retry a download. Downloaded files and credentials are excluded from Git
-and Docker build contexts; keep state and download backups private.
-
-Downloads validate the CDN host, redirects, size and file signature, then rename
-`.part` files atomically. Failures remain queued and trigger supervisor/watchdog
-alerts with recovery notifications. Story downloads retire after seven days with
-an unresolved alert; catalog downloads remain pending. Saved files are not periodically
-revalidated, and manually deleted successful files are not automatically restored.
-Telegram retries can produce duplicate messages if an acknowledgement is lost.
-
-Check `WATCH_MEDIA_STARTED` for `archiveEnabled:true` and `catalogEnabled:true`,
-`STORY_ARCHIVE_SAVED` / `CATALOG_MEDIA_SAVED` for saved files, and `CATALOG_STATUS`
-for baseline completion and pending work. `STORY_MEDIA_SENT` alone does not mean
-a file was archived. Verify downloaded files on the host as well.
-
-Posts and Highlights use private read-only GraphQL queries with an exact request
-allowlist; the Story guard remains unchanged. `IG_POSTS_DOC_ID` and
-`IG_POSTS_PAGE_DOC_ID` can override post query IDs. Instagram API changes, session
-expiry, rate limits, and unsupported response pagination are reported as errors
-rather than an empty or complete scan. The test suite uses controlled fixtures;
-it does not verify live Instagram compatibility.
-
-### Upgrading existing downloads
-
-Stop the old watcher before upgrading, and keep a private backup of `data/` and
-`downloads/`. On the first successful initialization, the worker moves the old root
-`stories/`, `posts/` and `highlight/` directories under their original account folder.
-It identifies ownership from the numeric-ID histories, preserves those histories and
-Telegram sent IDs, and records the layout in `data/watch/archive-layout.json` plus
-its `.required` marker. A journal resumes interrupted directory moves after restart.
-Do not delete these layout files or move account folders manually.
-
-The old account can appear anywhere in the new list. If it is removed or cannot be
-resolved during migration, its retained archive uses its numeric ID as the folder
-name. Accounts named `stories`, `posts`, or `highlight` use `<username>_<ID>` to avoid
-colliding with legacy directories. Folder assignments remain stable by numeric ID
-if a username later changes. Removed accounts' files and histories remain on disk.
-
-If legacy ownership is ambiguous, the destination already contains conflicting
-files, or a directory is a symlink, migration fails visibly without overwriting
-files. Resolve the reported layout conflict using your backup before retrying.
-Keep the old account configured during the upgrade so its outstanding supervisor
-alerts can also migrate and recover under the correct account identity.
-
-## Telegram private menus
-
-Send `/start` or `/menu` to your bot in a **private chat**. The home menu has
-Instagram, X / Twitter, TikTok, notifications and status. Each platform opens your
-account list directly, with status, supported features, account buttons and Add.
-Account pages retain individual notification settings, removal and archive export.
-
-The notifications page has a personal media master switch and a separate daily
-summary switch (disabled by default; Hong Kong time 20:00). Local downloads continue
-while notifications are off. Re-enabling preserves account preferences and does not
-backfill disabled-period media. Incidents still notify; recovery removes their saved
-notification messages instead of sending a recovery message. Pre-upgrade messages
-without saved Telegram IDs cannot be removed automatically.
-
-Navigation, refresh, settings and account-entry replies edit the existing bot message.
-A deleted or uneditable menu gets a replacement. `/status` shows your subscriptions
-and relevant incidents; use the back button or `/menu` to exit an account-entry prompt.
-Use `/igadd alice` to add an Instagram subscription.
-
-The owner is `TELEGRAM_OWNER_USER_ID`, or the positive private-user
-`TELEGRAM_CHAT_ID` when the owner variable is omitted. If the old destination is a
-group (negative chat ID), explicitly configure the owner's **numeric user ID**.
-Add other approved IDs to `TELEGRAM_ALLOWED_USER_IDS=123456789,987654321` in
-`.env.telegram`, then recreate **stalker-telegram**. Each user must start the bot privately
-before it can send them messages. Group messages and callbacks, unknown users, and
-callbacks whose private chat does not match the sender are ignored. The owner is
-always approved. Revoked users retain saved history but stop receiving messages and
-stop contributing targets to the active watch list.
-
-On first startup, `stalker-telegram` imports the environment's target list into the owner's
-settings and migrates acknowledged Story IDs. New users start with an empty list.
-It persists choices under `data/control/`; changes reach the worker at its next
-settings refresh (normally within five seconds when idle, or after the current cycle).
-The worker keeps its normal Instagram scan interval. Settings survive restarts and
-are never overwritten by the initial environment list. An empty subscription list
-is valid and leaves the worker idle.
-
-Adding an account sends its currently available Stories, subject to your switches.
-Existing posts/Highlights download quietly. Historical posts/Highlights first found
-after a new subscription are also kept quiet using their publication time. Turning
-a notification switch back on does not replay already observed or queued content
-from the disabled period; only subsequent discoveries are eligible. This uses first
-detection time: content not observed until after re-enabling is a new discovery,
-even when its publication time is earlier. New subscriptions separately suppress
-historical posts/Highlights using publication time. Media already
-acknowledged for one user is not resent if another user fails. Telegram can still
-produce a duplicate if its acknowledgement is lost after delivery.
-
-Account-specific alerts go to the users subscribed to that account. Shared login,
-storage-capacity and service failures notify all approved users, but only the owner
-receives technical details. Other users receive a generic service-unavailable message
-(or a brief recovery message). Shared incident details in status queries and daily
-summaries are also restricted to the owner. The watchdog routes
-alerts through the control service; if that service or its polling heartbeat fails,
-it sends a separate direct fallback warning, with technical instructions only for the owner. A blocked recipient does not prevent
-other users from receiving replies or fallback alerts.
-
-Only **one** `stalker-telegram` instance may poll a given bot token. An existing webhook
-is reported as a configuration error, never deleted automatically. A Telegram 429
-cooldown is persisted and shared between normal menu/media requests. The independent
-watchdog fallback has its own persisted cooldown. The bot uses the official
-[Telegram Bot API](https://core.telegram.org/bots/api#getupdates).
-
-To enable this feature on an existing deployment:
+### 建立或更新登入工作階段
 
 ```sh
-./igctl up -d --build --force-recreate ig-watch ig-watchdog stalker-telegram
+# 若正在監控，先停止 ig-watch 以免共用同一 Profile 衝突
+./igctl stop ig-watch
+
+docker compose --profile login build ig-login
+docker compose --profile login run --rm --service-ports ig-login
 ```
 
-Compose enables `IG_TELEGRAM_CONTROL=1` by default. Set it to `0` in `.env` and
-recreate the stack to use the legacy environment-driven, single-destination delivery;
-the control container then stays idle and does not poll or change saved settings.
-Switching to legacy mode does not synchronize menu subscriptions back to `.env`.
-
-`data/control/settings.json` and `delivery.json`, plus their `.required` markers,
-protect personal settings, update offsets and delivery history. Do not delete them
-to retry a notification. Delivery state and `data/watch/telegram-events/` may contain
-signed media URLs and user IDs. Include `data/control/` in private backups, and keep
-it out of Git/support attachments. Account archives retain their existing locations.
-
-## Download an Instagram link
-
-In the bot's private chat, paste a post, Reel, Story, Highlight or Instagram share
-link directly; there is no download menu entry. `/download <link>` remains compatible. Each
-message accepts up to ten links; each link is an independent durable job. Invalid
-or unavailable links are reported without discarding other valid jobs. This uses
-the existing approved-user list and saved Instagram login. Content must be
-accessible to that login. No separate login or extra bot token is needed.
-
-- A post/Reel downloads the whole carousel, in its original order; `img_index` and
-  tracking parameters do not limit the selection.
-- A Story URL downloads exactly the specified Story. An expired/deleted Story can
-  be returned from a complete manual cache, but cannot otherwise be recovered.
-- A Highlight URL downloads the whole accessible collection. Collection membership
-  is refreshed on each request, while complete media files are reused.
-- An account homepage prompts **加入 @account / 取消**. Only confirmation adds it to
-  that user's existing subscriptions; a homepage never triggers a bulk archive.
-- Repeating a link requests delivery again. Complete post/Story files are reused
-  after checking their size and signature; requests have independent delivery receipts.
-- Manual results bypass automatic Story/post/Highlight notification switches.
-  They do not automatically subscribe the requester to the source account.
-
-The worker finishes its current read/download, then gives queued manual jobs
-priority at the next safe boundary. Manual and background Instagram operations use
-one serialized browser profile. Menus and Telegram polling continue in a separate
-service. Background scans resume after due manual jobs, without losing their
-pagination or download checkpoints.
-
-Downloads choose the highest available resolution/bitrate. When a higher-quality
-DASH version has separate audio/video tracks, FFmpeg combines them with `-c copy`,
-without re-encoding. The worker image includes FFmpeg. Original media and captions
-are retained permanently under:
-
-```text
-downloads/instagram/manual/<username>/<post|story|highlight>/<content-id>/
-  001_<media-id>.jpg
-  002_<media-id>.mp4
-  manifest.json
-```
-
-Reels use the `post` directory. The complete manifest includes the source URL,
-caption and ordered file records. Partial-job metadata remains in `data/watch/manual/`.
-There is no automatic deletion of these downloaded files. Each source stream has a
-2,000,000,000-byte download ceiling, a five-minute transfer timeout, and up to three
-job attempts; larger/unavailable sources are reported. DASH source tracks and the
-merged file can coexist temporarily, so allow space for both.
-
-Telegram results are uploaded from local files, rather than asking Telegram to
-fetch Instagram's expiring CDN URLs. Photos/videos form albums of at most ten items,
-in order; a single item is sent normally. Oversized photos or rejected display
-formats can be sent as original documents, in separate document groups when needed.
-Before uploading, the controller probes the final local MP4 with ffprobe and supplies
-display width, height and duration to Telegram, accounting for rotation and pixel
-aspect ratio. It also extracts an upright JPEG preview (at most 320 pixels per
-side, preserving the display ratio) and uploads it as both thumbnail and cover
-for single videos and albums. This also applies to cached videos without
-re-encoding the original. If probing or preview extraction fails, the original
-group is sent as documents to preserve order and receipt boundaries. The
-controller image includes ffprobe and FFmpeg.
-The supplied `igctl` stack uses the Local Bot API, with a 2,000 MB single-file limit; the cloud API has a 50 MB upload limit. Files above the applicable limit stay local;
-other transferable media are sent and the bot reports **檔案過大，已下載但無法直接傳送**.
-The Local Bot API server is provided by the Compose stack.
-
-Temporary fetch/download failures retry while complete files remain available for
-reuse. After retries, successfully downloaded items are still sent with a partial
-failure report. Telegram group acknowledgements are persisted individually. A
-network timeout or a restart during an in-flight upload is treated as uncertain:
-files stay local and the bot asks the user to check their chat; it does not blindly
-upload that group again. Reposting the link creates a new explicit request.
-Confirmed rate-limit rejections can retry after the shared Telegram cooldown.
-
-Settings/update offsets and manual requests are saved together in
-`data/control/settings.json`. The watcher owns `data/watch/manual/jobs/` and its
-cache index; the controller owns `data/control/manual-delivery.json` and its
-`.required` marker. Keep all of these in private backups. Do not delete receipt
-state to retry an upload. The controller's `/downloads` mount is read-only, and
-only the watcher writes media. No Instagram seen/read mutation is allowed.
-
-After upgrading, recreate the services so that FFmpeg and the read-only download
-mount are present:
+在瀏覽器開啟 `http://127.0.0.1:6080/vnc.html?autoconnect=true&resize=scale`（遠端主機請先執行 `ssh -L 6080:127.0.0.1:6080 <user>@<host>`），輸入 `.env` 的 `VNC_PASSWORD`（至少 8 字元）並以**專用小號**登入。完成後於終端按 `Ctrl-C`，等待出現 `LOGIN_BROWSER_STOPPED`，再做自檢：
 
 ```sh
-./igctl up -d --build --force-recreate ig-watch stalker-telegram ig-watchdog
+docker compose build ig-check
+docker compose run --rm ig-check
+docker compose run --rm ig-check node /app/src/instagram/guard-selftest.mjs
 ```
+
+確認輸出 `SESSION_OK` 與 `GUARD_SELFTEST_PASS` 後再啟動 `./igctl up -d ig-watch`。
+
+### `checkpoint_required` 暫停與解除流程
+
+當 Instagram 回傳 HTTP 400 `checkpoint_required`（或共用登入失效）時，系統會保護帳號避免反覆觸發風控：
+
+```mermaid
+flowchart TD
+    Req["ig-watch 查詢 Instagram"] --> Err{"回傳 HTTP 400<br/>checkpoint_required？"}
+    Err -->|"否"| Normal["正常封存與排程"]
+    Err -->|"是"| Lock["寫入 /app/state/instagram-checkpoint.json<br/>立即排入 Telegram 告警並暫停全部 IG 查詢"]
+    Lock --> Stop["管理員停止 ig-watch<br/>啟動 ig-login 透過 noVNC 完成驗證"]
+    Stop --> Close["Ctrl-C 關閉 ig-login（等待 LOGIN_BROWSER_STOPPED）"]
+    Close --> Start["./igctl up -d ig-watch"]
+    Start --> Clear["./igctl exec -T ig-watch rm -f /app/state/instagram-checkpoint.json"]
+    Clear --> Resume["恢復正常輪詢，異常通知自動清除"]
+```
+
+---
+
+## 四、手動連結下載
+
+在 Bot 私人聊天直接貼上 Instagram 貼文、Reel、Story、Highlight 或分享連結（或使用 `/download <連結>`），每則訊息 IG／X 合計最多 10 個連結：
+
+- **貼文／Reel**：下載完整輪播（維持原順序，`img_index` 與追蹤參數不會截斷內容），Reel 存放於 `manual/<username>/post/<content-id>/`。
+- **Story**：精準下載指定 Story；已過期或刪除的 Story 若命中既有完整手動快取仍可回傳。
+- **Highlight**：每次重新整理集合清單並下載全部可存取項目，已完整保存的檔案直接重用。
+- **帳號首頁連結**：Bot 會詢問「加入 `@account`／取消」，避免誤觸發整帳號全量下載。
+- **高畫質 DASH 合併**：自動選取最高解析度／位元率；遇到影音分離的 DASH 串流時，以 FFmpeg `-c copy` 無損合併（暫存空間須容納來源軌與合併檔）。單一來源上限 2 GB、單次傳輸逾時 5 分鐘、最多嘗試 3 次。
+- **優先排程與快取**：背景任務完成當前安全邊界後優先處理手動下載，結束後接續背景 checkpoint。重複貼同一連結會重用經大小與簽章驗證的本機檔案，並建立獨立傳送收據；手動下載不受自動通知開關影響，也不會自動訂閱來源帳號。
+
+---
+
+## 五、每日追蹤關係封存
+
+`ig-watch` 在啟用 `IG_RELATIONSHIPS_ENABLED=1`（預設開啟）時，會沿用已登入的 Chromium 瀏覽器，針對已訂閱帳號分頁掃描 `followers` 與 `following` 名單（每批最多 3 頁並透過 GraphQL 核對官方總數），完成一輪後約 24 小時再執行下一輪，透過 [`shared/relationship_archive.py`](../../shared/relationship_archive.py) 寫入 `downloads/relationships/instagram.sqlite3`。
+
+- 受平台限制、截斷或中途發生錯誤時，已確認成員仍存為部分快照，不會破壞既有完整基準與 `changes` 差異紀錄。
+- 欲暫停 Instagram 追蹤關係收集，於 `.env` 設定 `IG_RELATIONSHIPS_ENABLED=0` 並重建 `ig-watch`。
+
+---
+
+## 六、舊版封存目錄遷移（Upgrading Existing Downloads）
+
+升級自早期根目錄直接放置 `stories/`、`posts/`、`highlight/` 的部署時：
+
+1. 先停止舊 watcher 並私下備份整個 `data/` 與 `downloads/`。
+2. 首次啟動新版本時，`src/instagram/archive-layout.mjs` 會依數字帳號 ID 自動將舊資料夾與舊 `downloads/manual/` 遷移至 `downloads/instagram/`，並以 journal 記錄搬移進度與 `data/watch/archive-layout.json`（含 `.required` 標記）。
+3. 帳號目錄依**數字 ID** 維持穩定（即使日後改名亦維持原目錄）；帳號名稱若與 `stories`、`posts`、`highlight` 撞名則改用 `<username>_<ID>`。
+4. 若遇到來源歸屬不明、symlink 或目的地檔案衝突，遷移會**安全停止且不覆寫任何檔案**；請依錯誤訊息以備份釐清後再重啟。切勿手動搬移帳號目錄或刪除 `archive-layout.json`／`.required`。
+
+---
+
+## 七、常用環境變數與診斷排障
+
+| 變數（`.env`） | 預設值 | 用途 |
+| --- | --- | --- |
+| `IG_TARGET_USERNAMES` | 範例值 | 首次啟動匯入擁有者的初始帳號（逗號分隔、免 `@`） |
+| `IG_CHECK_INTERVAL_SECONDS` | `300` | Story 檢查間隔（範圍 `60–86400` 秒） |
+| `IG_CATALOG_ENABLED` | `1` | 設為 `0` 停用貼文／精選掃描，保留 Story 封存 |
+| `IG_POSTS_INTERVAL_SECONDS`／`IG_HIGHLIGHTS_INTERVAL_SECONDS` | `900` | 貼文／精選掃描間隔（範圍 `300–86400` 秒） |
+| `IG_POSTS_DOC_ID`／`IG_POSTS_PAGE_DOC_ID` | 內建 GraphQL ID | Instagram 調整私有查詢 ID 時可於此覆寫 |
+| `IG_RELATIONSHIPS_ENABLED` | `1` | 每日追蹤者／追蹤中快照開關（`0` 停用） |
+| `ARCHIVE_PRESSURE_ENABLED` | `1` | 共用 NAS I/O 背壓控制 |
+| `VNC_PASSWORD`／`NOVNC_BIND_ADDRESS`／`NOVNC_PORT` | 必填／`127.0.0.1`／`6080` | 互動登入 noVNC 設定（維持 loopback＋SSH tunnel） |
+
+### 診斷與日誌核對
+
+- **核對日誌關鍵字**：`WATCH_MEDIA_STARTED` 確認 `archiveEnabled:true` 與 `catalogEnabled:true`；`STORY_ARCHIVE_SAVED`／`CATALOG_MEDIA_SAVED` 確認檔案確實落地（`STORY_MEDIA_SENT` 僅代表通知送出）；`CATALOG_STATUS` 確認基準完成與待辦進度。
+- **單次測試 Story 擷取（不傳 Telegram）**：
+  ```sh
+  docker compose run --rm -e IG_TARGET_USERNAME=alice -e IG_TARGET_USER_ID= -e IG_TARGET_USERNAMES= ig-check node /app/src/instagram/fetch-story.mjs
+  ```
+- **單次完整檢查（須先停止常駐 `ig-watch`）**：
+  ```sh
+  ./igctl stop ig-watch
+  ./igctl run --rm ig-watch node /app/src/instagram/watch-media.mjs --once
+  ./igctl up -d ig-watch
+  ```
+- **狀態保護檔**：`data/watch/archive-<target>.json`、`catalog-<target>.json`、`manual/jobs/` 與各自 `.required` 標記皆屬關鍵狀態，請與 `data/control/`、`data/profile/` 一同私密備份，**切勿刪除狀態檔來重試下載**。

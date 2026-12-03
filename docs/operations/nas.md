@@ -1,152 +1,153 @@
-# NAS 執行環境
+# NAS 執行環境、部署 SOP 與維運排障
 
-正式服務位於 `ssh nas` 的 `/volume1/docker/social-media-stalker`。
+[返回 README](../../README.md) · [文件索引](../README.md) · [NAS 效能與 I/O 調校](../performance/nas-tuning.md)
 
-## NAS 開機時恢復 TikTok
+正式環境運行於 Synology NAS（`/volume1/docker/social-media-stalker`）。本文件記錄 DSM SSH 環境注意、開機自動恢復、快速疊層部署 SOP、完整備份與還原、CPU CFS 相容設定，以及搬遷與日常維運排障。
 
-在 DSM **控制台 → 工作排程器 → 新增 → 觸發的任務 → 使用者定義的指令碼**，
-將事件設為 **開機**，執行帳號選 `Eddie`（具有 Docker 存取權），並啟用任務。
-在工作設定填入以下命令。
+> 在 DSM 非互動 SSH 環境執行 `docker`／`git` 指令前，通常須先補上 PATH：
+> ```sh
+> export PATH=/usr/local/bin:/usr/bin:/bin:$PATH
+> ```
+
+---
+
+## 一、NAS 開機自動恢復 TikTok
+
+於 DSM **控制台 → 工作排程器 → 新增 → 觸發的任務 → 使用者定義的指令碼**，事件選「**開機**」，執行帳號選擇具 Docker 存取權的 NAS 使用者（例如 `<your-nas-user>`），填入：
 
 ```sh
 /bin/sh /volume1/docker/social-media-stalker/scripts/restore-tiktok-after-boot.sh
 ```
 
-腳本使用既有容器，等各自的 VPN 健康及解析器 HTTP 正常才啟動依賴服務。
-正式分支也會等待共用 Telegram 容器健康；獨立錄影只啟動 `tiktok-recorder-record-only`。
-等待時間共用 20 分鐘上限，退出碼 1 表示至少一組未完成，DSM 任務輸出會列出等待的服務。
-建立後可在 DSM 手動執行一次，確認任務有權使用 Docker。若打算在開機後讓 TikTok 維持停機，先停用這個開機任務。
+腳本只操作既有容器，共用 20 分鐘等待上限，依下列順序確保 VPN、解析器與共用 Telegram 就緒後才啟動相依服務：
 
-## TikTok catalog 的 NAS 設定
+```mermaid
+flowchart LR
+    Boot["NAS 開機觸發排程<br/>restore-tiktok-after-boot.sh"] --> WaitVPN["等待 tiktok-vpn 容器健康"]
+    WaitVPN --> WaitRes["等待 tiktok-browser-resolver<br/>HTTP 127.0.0.1:8787 就緒"]
+    WaitRes --> WaitTG["等待共用 stalker-telegram<br/>容器健康"]
+    WaitTG --> StartTT["依序啟動既有<br/>tiktok-watch 與 tiktok-catalog"]
+    Boot -.->|"獨立錄影分支"| Standalone["等待獨立 VPN 後啟動<br/>tiktok-recorder-record-only"]
+```
 
-NAS `.env` 使用 `TIKTOK_CATALOG_FREEZE_IDLE=0`，使帳號切換時保持腳本可執行；
-每輪結束仍會將讀取頁面移至 `about:blank`，避免持續執行 TikTok 頁面。
-Chromium CDP 啟動等待最多 60 秒，帳號頁面導航最多 120 秒，均有有限上限。
-`docker/compose.tiktok.yml` 將 catalog 的 `/tmp` 掛載為 256 MiB tmpfs，供暫存 cache
-與 X11 sockets 使用；登入 profile 繼續保存在 named volume，不會因重啟而清除。
+- 退出碼 `1` 代表超過 20 分鐘仍有至少一組未完成，DSM 任務輸出會列出等待中的服務。
+- 建立後可在 DSM 手動測試執行一次；若計畫開機後讓 TikTok 維持停機，請先暫時停用此排程任務。
 
-依使用者要求，NAS catalog 採最大資源額度：`TIKTOK_CATALOG_MEMORY_LIMIT=6056730624`
-（目前主機 `/proc/meminfo` 的 MemTotal，約 5.64 GiB），CPU 配額為 0。
-資源按需與 DSM／其他容器共享。硬體記憶體變更時須重新核對此值。
-NAS 舊核心動態提高 RAM 限制時，應先提高 RAM+swap 總額，再提高 RAM；
-`docker update --memory 0` 不會清除既有限制，而 swap `-1` 在此主機也未實際解除
-原 cgroup 限制，因此必須檢查 cgroup 實際值，不能只看 Docker 設定欄位。
+---
 
-NAS 的 Compose 2.20 在只選 catalog 並使用 `--no-deps` 時，可能無法解析
-`network_mode: service:tiktok-vpn`。更新 catalog 時使用
-`./igctl up -d --no-build tiktok-vpn tiktok-catalog`，讓 Compose 納入既有 VPN；
-不需強制重建或重新建立 VPN 容器。
+## 二、快速疊層部署與更新 SOP
 
-只複製專案目錄不包含 Docker named volumes。遷移時也應保留 Telegram Local
-Bot API、TikTok browser／catalog profiles；cookies JSON 不等於完整瀏覽器 profile。
+NAS 磁碟 I/O 較慢，直接重跑全量 `docker build`（重裝 `apt-get`／`npm ci`／`pip`／Playwright）會大幅拉長建置時間並影響正在運作的服務。更新前先檢查本機與 NAS 的 Git 狀態，再依變更類型選擇更新路徑：
 
-gallery-dl 以函式庫使用時，需提供它的 `LoggerAdapter`，否則頁面解析失敗的
-錯誤處理可能再拋出缺少 `traceback` 的 `AttributeError`。本專案使用不輸出
-私人資料的 adapter，並只記錄來源位置、例外類型及限定格式的 Chromium 網路錯誤碼。
+```mermaid
+flowchart TD
+    Sync["同步前檢查兩端 git status 與 HEAD<br/>（禁止直接 git reset --hard 或覆蓋 .env*）"] --> Pull["工作目錄乾淨時 git pull --ff-only<br/>（有衝突先備份比對）"]
+    Pull --> Preflight["執行 ./igctl preflight 與 ./igctl config --quiet"]
+    Preflight --> ChangeType{"本次變動是否包含<br/>Dockerfile* 或套件鎖定檔？"}
+    ChangeType -->|"僅改 src/ 或 export_service/（已 bind mount）"| RestartOnly["直接重啟受影響服務<br/>./igctl up -d --no-build {service}"]
+    ChangeType -->|"僅改打進映像的應用程式碼（如 tiktok/、x_worker/）"| Overlay["既有映像快速疊層建置<br/>FROM 現有映像 + 精簡 COPY 層"]
+    Overlay --> UpNoBuild["./igctl up -d --no-build 啟動受影響服務"]
+    ChangeType -->|"有改 Dockerfile*／package*.json／requirements*.txt 或無既有映像"| FullBuild["DOCKER_BUILDKIT=0 ./igctl build {service}<br/>再 up -d 啟動"]
+    RestartOnly & UpNoBuild & FullBuild --> Verify["核對 ps、healthcheck、日誌與 lastSuccess"]
+```
 
-## Compose 專案名稱
+### 既有映像快速疊層範例（以 `tiktok-catalog` 為例）
 
-`docker-compose.yml` 的預設專案名稱為 `social-media-stalker`，一般容器名稱為
-`social-media-stalker-<服務名稱>-1`。請勿以 `COMPOSE_PROJECT_NAME` 或 `-p`
-重新指定舊的 `ig-story-stalker` 名稱。
+```sh
+CTX=$(mktemp -d)
+mkdir -p "$CTX/tiktok" "$CTX/shared"
+cp tiktok/*.py "$CTX/tiktok/"
+cp shared/relationship_archive.py "$CTX/shared/"
 
-NAS 已從舊專案切換：既有映像以新名稱重新標記，三個 named volumes
-（Telegram Local Bot API、TikTok browser profile、TikTok catalog profile）
-於停止舊服務後複製到 `social-media-stalker_` 前綴的資料卷。
-`data/`、`downloads/`、`logs/` 的 bind mount 路徑維持不變。
-舊 `ig-story-stalker_` 資料卷保留作為切換當時的備份，不含新服務啟動後的變更。
-不要直接啟動舊專案；若需復原，先停止新專案並評估資料差異，以免出現兩份 writer。
+docker build --pull=false -t social-media-stalker-tiktok-catalog:latest -f - "$CTX" <<'EOF'
+FROM social-media-stalker-tiktok-catalog:latest
+COPY tiktok/ /app/tiktok/
+COPY shared/ /app/shared/
+EOF
 
-## CPU CFS 相容設定
+rm -rf "$CTX"
+./igctl up -d --no-build tiktok-vpn tiktok-catalog
+./igctl ps -a
+```
 
-此 NAS 的 Docker 回報不支援 CPU CFS quota／period。若啟動時出現
-`NanoCPUs can not be set`，在 **NAS 的 `.env`** 設定：
+> 含匯出與 Tunnel 的完整啟動指令請帶上 profile：`./igctl --profile archive-export --profile archive-tunnel up -d --no-build`。更新 `tiktok-catalog` 時切勿使用 `--no-deps`（原因見 [TikTok Catalog 指南](tiktok-catalog.md#22-建置與套用原則)）。
+
+---
+
+## 三、完整備份與災難復原
+
+僅複製專案目錄（`data/`、`downloads/`、`logs/`）**不包含**三個關鍵 Docker named volumes（`social-media-stalker_telegram-local-data`、`social-media-stalker_tiktok-browser-profile`、`social-media-stalker_tiktok-catalog-profile`），其中 `cookies.json` 也不等於完整瀏覽器 Profile。
+
+### 建議備份清單與安全指令
+
+1. **檔案系統與 Hard Link**：同步 `downloads/` 時務必使用 `rsync -aH` 以保留 TikTok 的 hard link 去重。
+2. **SQLite 線上熱備份（不鎖死寫入者）**：
+   ```sh
+   mkdir -p data/backups
+   ./igctl exec -T tiktok-catalog python -c 'import sqlite3; s=sqlite3.connect("file:/app/state/tiktok/catalog/catalog.sqlite?mode=ro",uri=True); d=sqlite3.connect("/app/state/tiktok/catalog/catalog.sqlite.bak"); s.backup(d,pages=64,sleep=.05); d.close(); s.close()'
+   ```
+   （`downloads/relationships/*.sqlite3` 與 `data/x-accounts/accounts.db` 建議同樣於停止對應 Worker 或使用 `sqlite3 .backup` 備份，勿直接複製仍有未提交 WAL 的主檔。）
+3. **Docker Named Volumes 備份（須先停止對應容器避免寫入中斷）**：
+   ```sh
+   for vol in social-media-stalker_telegram-local-data social-media-stalker_tiktok-browser-profile social-media-stalker_tiktok-catalog-profile; do
+     docker run --rm -v "${vol}:/src:ro" -v "$PWD/data/backups:/dst" alpine \
+       tar -czf "/dst/${vol}.tar.gz" -C /src .
+   done
+   ```
+4. **切勿執行 `./igctl down -v`**，也不要將 `.env*`、Cookies、收據與資料庫備份納入公開位置或 Git。
+
+---
+
+## 四、NAS 專屬設定與專案名稱規範
+
+### CPU CFS 相容設定
+
+若 NAS Docker 核心不支援 CPU CFS quota／period，啟動時會報 `NanoCPUs can not be set`。請於 **NAS 本機 `.env`**（勿提交至 Git）設定：
 
 ```dotenv
 X_CPU_LIMIT=0
 TIKTOK_CATALOG_CPU_LIMIT=0
 ```
 
-`0` 停用這兩個服務的 CPU 配額；原有記憶體限制仍保留。這是主機專用設定，
-不要將 NAS `.env` 提交至 Git，也不必修改支援 CPU CFS 的主機預設值。
-停用配額後，這兩個服務可以使用主機可用的 CPU，應留意 NAS 負載。
+`0` 會停用兩個服務的 CPU 配額（保留記憶體限制）；套用前先以 `./igctl preflight` 驗證，不須重建映像即可執行 `up -d --no-build`。
 
-設定變更不需重建映像。在 NAS 專案目錄執行：
+### TikTok Catalog 的 NAS 資源與環境設定
 
-```sh
-./igctl --profile archive-export --profile archive-tunnel config --quiet
-./igctl --profile archive-export --profile archive-tunnel up -d --no-build
-./igctl --profile archive-export --profile archive-tunnel ps -a
-```
+- NAS `.env` 可使用 `TIKTOK_CATALOG_FREEZE_IDLE=0` 保持帳號切換時腳本可執行；每輪結束仍會切回 `about:blank` 釋放記憶體。
+- `docker/compose.tiktok.yml` 將 `/tmp` 掛載為 256 MiB tmpfs，並將 Chromium 快取掛載為 32 MiB tmpfs；登入 Profile 維持保存於 named volume。
+- 若將 `TIKTOK_CATALOG_MEMORY_LIMIT` 調至主機 `/proc/meminfo` 的 MemTotal（例如 6 GB RAM 主機約 `6056730624` bytes），硬體記憶體變動時須重新核對。舊核心上動態調高 RAM 限制須先調高 RAM+swap 總額再調高 RAM，並核對實際 cgroup 數值而非只看 `docker inspect`。
+- `gallery-dl` 以函式庫呼叫時使用不輸出私密資料的客製 `LoggerAdapter`，避免解析失敗觸發缺少 `traceback` 的 `AttributeError`。
 
-確認容器健康檢查與日誌；成功建立容器不代表平台登入、VPN 或 Telegram 均正常。
+### Compose 專案名稱
 
-## 搬遷後 Telegram 無回應
+`docker-compose.yml` 預設專案名稱為 `social-media-stalker`（容器命名 `social-media-stalker-<服務名稱>-1`）。切勿以 `COMPOSE_PROJECT_NAME` 或 `-p` 切回舊名稱 `ig-story-stalker`，以免誤啟動舊資料卷產生雙重 writer。
 
-健康檢查的 `pollOk` 只表示 API 輪詢成功，不保證使用者訊息已被處理。
-若搬遷時未帶走原 Local Bot API 的 named volume，須留意新的待收
-`update_id` 是否小於 `data/control/settings.json` 保存的 `offset`；
-此情況會讓控制器略過訊息，即使容器仍顯示健康。
+---
 
-排查時先確認 Bot 身分、私人聊天授權、Webhook、回覆佇列及收訊位置。
-需要查看待收更新時先停止唯一收訊控制器，再以不含 `offset` 的
-`getUpdates` 檢查編號；不要使用負 offset 或丟棄待收訊息。
-只有確認來源切換造成編號不一致後，才在控制器停止期間備份設定，
-將 offset 調整至已檢查的待收編號，保留其餘訂閱、收據及狀態。
-重新啟動後確認 offset 前進、回覆佇列清空，並由使用者實測 `/menu`。
+## 五、高頻維運排障
 
-搬遷應保留 Local Bot API 資料卷，並依 Telegram 官方流程完成舊實例的
-交接。同一個 Bot 同時登入多套 Local Bot API 會讓更新接收不可靠；
-不要只因舊服務容器名稱不同就認為它們不會衝突。
+### 搬遷後 Telegram 無回應
 
-## TikTok catalog 搬遷後瀏覽器無法啟動
+健康檢查的 `pollOk` 僅代表 API 輪詢成功，不保證訊息被處理。若搬遷時未帶走原 `telegram-local-data` volume，新實例產生的 `update_id` 可能小於 `data/control/settings.json` 內記錄的 `offset`，導致控制器靜默略過所有新訊息：
 
-`TIKTOK_BROWSER_START_FAILED` 發生在一般 Chromium 啟動階段，須與 VPN、
-TikTok HTTP 錯誤分開檢查。profile 複製後可能留下指向舊容器 hostname／PID
-的 `SingletonLock`、`SingletonSocket`、`SingletonCookie` 符號連結。
-一般 Chromium 會拒絕使用被判定由另一台主機占用的 profile。
+1. 確認 Bot 身分、私人聊天白名單、未殘留舊 Webhook，且沒有其他機器同時登入同一 Bot 的 Local Bot API。
+2. 停止唯一的 `stalker-telegram` 後，以不含 `offset` 的 `getUpdates` 查詢實際待收編號（勿使用負 offset）。
+3. 確認編號斷層後，先備份 `data/control/settings.json`，僅在停止期間修正 `offset` 並保留所有訂閱與收據。
+4. 重啟後驗證 `offset` 前進、回覆佇列清空，並實測 `/menu`。
 
-先停止 catalog 與所有共用該 profile 的登入容器，確認沒有瀏覽器 writer，
-以相同的一般 Chromium 模式擷取錯誤；headless 模式成功不足以排除此問題。
-只有確認是失效的 singleton 鎖後，才備份並移除這三個鎖定連結。
-若用臨時容器驗證同一 profile，一般 Chromium 也會建立指向臨時容器的鎖；
-測試程序全部停止後須再次確認並清理失效鎖，才能讓正式容器接手。
-保留 cookies、`.cookie-version`、`Default/` 及其餘登入資料；不要刪除整個 profile。
-重新啟動後，確認 catalog 各帳號的 failures 歸零、lastSuccess 更新及容器健康，
-而不只是確認 VPN 容器健康。
+### TikTok Catalog 搬遷或重建 VPN 後瀏覽器無法啟動
 
-## Cookie 版本相同仍可能失去登入狀態
+`TIKTOK_BROWSER_START_FAILED` 常見於 profile 複製或重建 `tiktok-vpn`（導致 hostname 改變）後，持久 Profile 殘留指向舊 hostname／PID 的 `SingletonLock`、`SingletonSocket`、`SingletonCookie` symlink：
 
-只搬移專案目錄，不會搬移 Docker named volume 裡的 Chromium profile。
-另外，匯入的 session cookies 可能在瀏覽器關閉後消失；`.cookie-version`
-相同僅代表來源檔案沒改變，不能證明瀏覽器仍持有登入 cookies。
-此問題可造成個人資料及限時動態成功，貼文 API 卻回傳 HTTP 200 空內容。
+1. 停止 `tiktok-catalog` 與任何 `tiktok-login` 容器，確認沒有任何瀏覽器 writer。
+2. 確認確實是失效的舊 hostname symlink 後，備份並只移除這三個鎖定連結；**保留 Cookies、`.cookie-version`、`Default/` 與其餘資料，切勿刪除整個 Profile**。
+3. 若曾以臨時容器測試同一個 Profile，結束後也須再次清理該臨時容器留下的鎖定連結。
+4. 重啟後確認各帳號 `consecutiveFailures=0`、`lastSuccess` 更新且容器健康。
 
-啟動時會檢查瀏覽器實際 cookies：來源版本相同且沒有登入 cookie 時，
-只補入來源中缺少的名稱，保留瀏覽器更新的裝置 tokens。若已有任何受支援
-的登入 cookie，則保留人工登入的整組 session，避免混入舊帳號憑證。
-來源檔案版本改變時仍依原流程重新匯入。Cookie 存在不等於伺服器接受登入；
-部署驗證須確認各項目的 `lastSuccess` 晚於部署時間，且
-`consecutiveFailures` 歸零，不可只依賴容器的健康燈。
+### Cookie 版本相同仍失去登入狀態
 
-## Telegram 按鈕延遲
+`.cookie-version` 相同僅表示來源檔案未變，不保證瀏覽器內仍持有有效登入 Cookies（可能導致 Profile／Story 成功，但貼文 API 回傳 HTTP 200 空內容）。啟動時程式會核對實際瀏覽器 Cookies：版本相同但缺登入 Cookie 時會自動補齊缺少名稱並保留裝置 Token；若已持有人工登入 Session 則完整保留。部署驗證務必核對各串流 `lastSuccess` 晚於部署時間且失敗數歸零。
 
-NAS 上曾量到 7 KB 設定檔的單次 fsync 原子寫入約 137–1168 ms，
-同時本地 Bot API `getMe` 暖機後約 3–5 ms。這不能代表每個需要連線
-Telegram 的傳送方法也同樣快，但證明同步磁碟寫入會明顯阻塞控制器。
+### Telegram 按鈕延遲原因
 
-健康檔使用 15 秒 heartbeat，避免媒體派送迴圈每秒額外 fsync。
-共用 API 排程只授予當下可用時段，不讓多個媒體工作預約數秒後的時段；
-按鈕確認與選單回覆優先，同時保留每聊天約 1100 ms、全域 40 ms 的
-排程間隔與 Telegram 回傳的 429 冷卻。這不是精確 HTTP 起送時間保證。
-按鈕確認可安全重放，其刪除可併入下一筆選單回覆的 checkpoint；
-一般訊息與選單編輯完成後仍立即保存狀態，不合併延後其耐久寫入。
-
-`TELEGRAM_REPLY_SENT` 僅記錄方法、queueMs、elapsedMs，不包含訊息、
-callback 資料或 token。queueMs 從控制器產生回覆起算，elapsedMs 包含
-API 排程等待及回覆完成後的 checkpoint；兩者均不涵蓋使用者點擊至
-Telegram 把更新交給控制器之前的網路時間，不能當成端到端延遲。
-
-## Catalog 維護補充
-
-部署前執行 `./igctl preflight`；建置快取、相依服務 hash 漂移時的無中斷套用、profile 排他鎖及排障回復程序見 [TikTok Catalog 可靠性與排障指南](tiktok-catalog.md)。I/O 調校、Chromium tmpfs 快取與量測方式見 [NAS 效能與 I/O 調校指南](../performance/nas-tuning.md)。
+NAS 實測 7 KB 設定檔單次 fsync 約 137–1168 ms，遠高於 Local Bot API 暖機後的 3–5 ms。系統已透過 15 秒健康檔 heartbeat、共用 API 排程不預支未來時段、互動回覆優先於媒體上傳，以及將可重放按鈕確認併入下一筆選單 checkpoint 來壓低延遲。日誌中的 `TELEGRAM_REPLY_SENT`（`queueMs`、`elapsedMs`）僅涵蓋本機控制器處理耗時，不含使用者點擊至 Telegram 送達本機的網路延遲。

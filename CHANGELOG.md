@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-03｜全面審查與改進專案文件、補齊全景架構與各頁解說圖表
+
+- **語言統一與私人資訊佔位化**：全面將 `docs/` 與 `README.md` 統一為繁體中文為主（保留技術專有名詞與指令），改寫原為英文主體的 `docs/operations/instagram.md`，並將文件中殘留的私人網域、NAS 使用者帳號與本機絕對路徑替換為標準佔位符。
+- **補齊端到端運作原理全景圖與各文件專屬圖表**：
+  - 於 [README.md](README.md) 與 [docs/architecture/overview.md](docs/architecture/overview.md) 新增全專案運作原理與資料／隔離邊界全景 Mermaid 圖。
+  - 為全部 12 份 `docs/` 文件各自補上對應主題的流程圖、架構圖、狀態機或時序圖（涵蓋訊息切分與媒體比例降級、追蹤關係補查時序、Telegram IPC 與傳送狀態機、IG checkpoint 流程、X 雙引擎與缺口補抓、TikTok VPN 與 hard link 結構、Catalog 雙 Context 隔離與排障決策樹、ZIP 匯出生命週期、NAS 開機恢復與快速疊層 SOP、I/O 背壓狀態機與 Chromium tmpfs 分層）。
+- **結構重整與內容補缺**：
+  - 獨立抽出跨平台 [Telegram 控制面與 Local Bot API 指南](docs/operations/telegram.md)，解除原先散落於 Instagram 與 TikTok 文件的重複與混雜。
+  - 重整 [docs/operations/tiktok.md](docs/operations/tiktok.md)：移除一次性歷史部署流水帳與矛盾的 `--no-deps tiktok-catalog` 指令，補上 `scripts/rotate_recording.py` 橫躺錄影修復工具、TikTok 追蹤關係封存與完整環境變數表。
+  - 於 [docs/operations/nas.md](docs/operations/nas.md) 補上快速疊層部署 SOP、Docker named volumes 與 SQLite 線上備份指令及 DSM `PATH` 注意事項；於 [docs/performance/nas-tuning.md](docs/performance/nas-tuning.md) 補上 `ARCHIVE_PRESSURE_ENABLED` 具體門檻與 Fail-closed 規則。
+  - 於各平台文件補齊三平台追蹤關係封存、X 圖片 ALT、IG `checkpoint_required` 處理及排障速查表。
+- **強化並納入 Git 追蹤開發指引（`AGENTS.md`、`CLAUDE.md`、`.gitignore`）**：從 `.gitignore` 移除 `AGENTS.md` 使其正式由 Git 追蹤，並整合跨容器單一寫入者契約、改動範圍對應驗證／NAS 部署矩陣、核心架構不變量、歷史實證＋架構預判高危踩坑清單、`CHANGELOG.md` 僅保留近一個月與月度歸檔規則、安全診斷日誌及任務完成定義（DoD）；精簡 `CLAUDE.md` 直接指向 `AGENTS.md` 避免雙份規則漂移，並同步更新 NAS 的 `AGENTS.md`。
+- **修正過時路徑、失效指令與數值錯誤**：
+  - 全面更新 `overview.md` 與 `telegram-message-formats.md` 中未隨目錄重構更新的 `src/*/*.mjs`、`x_worker/`、`shared/`、`scripts/`、`docker/` 與 `test/*/` 路徑，修正 CI 圖表並標明 `demo/` 位於 `wip/archive-viewer-v1` 分支。
+  - 修正 `x.md`、`tiktok.md` 中因 `test/` 分層而靜默執行 0 測試的 `unittest` 指令與 `ruff` 路徑，修正 `x.md` 過時的 50 MB 限制、`tiktok-catalog.md` 的 `ig-telegram` 筆誤，以及 `nas-tuning.md` 中 `ig-watch` `Default/Cache` 實際為 64 MiB 的數值。
+
 ## 2026-12-03｜專案目錄分層重構與歷史變更歸檔
 
 - **根目錄歸類（`x_worker/`、`shared/`、`docker/`、`scripts/`）**：
