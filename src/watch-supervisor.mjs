@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
-import { Issues, atomic, load, safe, log, eventIssue } from './error-monitor.mjs';
+import { Issues, load, safe, log, eventIssue } from './error-monitor.mjs';
 
 const dir = process.env.IG_MONITOR_DIR || '/app/state/monitor';
 let worker, stopping = false, tick, wake = () => {};

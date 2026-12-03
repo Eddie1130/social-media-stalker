@@ -1,18 +1,28 @@
-import sys,unittest,time,threading
+import json,os,sys,tempfile,unittest,time,threading
 from pathlib import Path
 from unittest.mock import Mock,patch
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tiktok'))
-from catalog_pressure import PressureController
+import catalog_pressure
+from catalog_pressure import archive_limits
+
 class PressureTests(unittest.TestCase):
- def test_hysteresis_matches_js(self):
-  p=PressureController()
-  for _ in range(3):p.observe({'checkpointP95Ms':600,'eventLoopP95Ms':0,'oldestInteractiveMs':0})
-  self.assertEqual(p.limits()['downloadConcurrency'],1)
-  for _ in range(6):p.observe({'checkpointP95Ms':10,'eventLoopP95Ms':10,'oldestInteractiveMs':0})
-  self.assertEqual(p.limits()['downloadConcurrency'],2)
-  for _ in range(6):p.observe({'checkpointP95Ms':10,'eventLoopP95Ms':10,'oldestInteractiveMs':0})
-  self.assertEqual(p.limits()['downloadConcurrency'],3)
+ def setUp(self):
+  catalog_pressure._cache.update(at=0,file=None,value=None)
+
+ def test_archive_limits_reads_fresh_summary_and_fails_closed_when_stale(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   state=Path(tmp)
+   with patch.dict(os.environ,{'ARCHIVE_PRESSURE_ENABLED':'0'},clear=False):
+    self.assertEqual(archive_limits(state),{'downloadConcurrency':3,'allowHistoricalDiscovery':True})
+   with patch.dict(os.environ,{'ARCHIVE_PRESSURE_ENABLED':'1'},clear=False):
+    self.assertEqual(archive_limits(state),{'downloadConcurrency':1,'allowHistoricalDiscovery':False})
+    (state/'io-pressure.json').write_text(json.dumps({'at':time.time()*1000,'downloadConcurrency':2,'allowHistoricalDiscovery':False}))
+    catalog_pressure._cache.update(at=0,file=None,value=None)
+    self.assertEqual(archive_limits(state),{'downloadConcurrency':2,'allowHistoricalDiscovery':False})
+    (state/'io-pressure.json').write_text(json.dumps({'at':(time.time()-60)*1000,'downloadConcurrency':3,'allowHistoricalDiscovery':True}))
+    catalog_pressure._cache.update(at=0,file=None,value=None)
+    self.assertEqual(archive_limits(state),{'downloadConcurrency':1,'allowHistoricalDiscovery':False})
 
 from catalog_media import delivery_parts
 class SplitTests(unittest.TestCase):

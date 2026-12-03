@@ -43,11 +43,6 @@ class BrowserWorker:
         except (BrokenPipeError,OSError):self.close();raise RuntimeError('TIKTOK_BROWSER_TRANSPORT_FAILED') from None
         self.pending=rid
         return rid
-    def poll_results(self):
-        rows=[]
-        while True:
-            try:rows.append(self.results.get_nowait())
-            except queue.Empty:return rows
     def __call__(self,name,kind,cursor='0',item_id=None):
         rid=self.submit(name,kind,cursor,item_id);deadline=time.monotonic()+self.timeout
         try:
