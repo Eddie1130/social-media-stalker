@@ -1,10 +1,15 @@
 """Collect one relationship page per scheduled turn using the catalog browser."""
 
 import json
+from pathlib import Path
 import re
 import sqlite3
+import sys
 from urllib.parse import urlencode
 
+for _candidate in (Path(__file__).resolve().parent.parent / "shared", Path("/app/shared")):
+    if _candidate.is_dir() and str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
 if __package__:
     from .catalog_errors import safe_diagnostic
 else:

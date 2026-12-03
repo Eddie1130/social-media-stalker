@@ -4,7 +4,7 @@ services:
   ig-check:
     build:
       context: .
-      dockerfile: Dockerfile
+      dockerfile: docker/Dockerfile
     container_name: social-media-stalker-ig-check
     shm_size: "512mb"
     environment:
@@ -21,7 +21,7 @@ services:
     profiles: ["login"]
     build:
       context: .
-      dockerfile: Dockerfile.login
+      dockerfile: docker/Dockerfile.login
     container_name: social-media-stalker-ig-login
     shm_size: "768mb"
     environment:

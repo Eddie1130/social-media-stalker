@@ -27,7 +27,7 @@
 
 ### 2.1 Chromium 快取與 `/tmp` 掛載
 
-- `compose.watch.yml`（`ig-watch`）與 `compose.tiktok.yml`（`tiktok-catalog`）將 Chromium 的 `Default/Cache`（32 MiB）、`Default/Code Cache`（32 MiB）、`GPUCache`、`Dawn` caches 與 shader caches 掛載為有上限的 tmpfs。
+- `docker/compose.watch.yml`（`ig-watch`）與 `docker/compose.tiktok.yml`（`tiktok-catalog`）將 Chromium 的 `Default/Cache`（32 MiB）、`Default/Code Cache`（32 MiB）、`GPUCache`、`Dawn` caches 與 shader caches 掛載為有上限的 tmpfs。
 - `ig-watch` 的 `/tmp` 掛載為 128 MiB tmpfs，`tiktok-catalog` 保留 256 MiB tmpfs，避免 shared-memory fallback 或暫存檔寫入容器可寫層。
 - **持久化保留**：Cookies、Local Storage、Session Storage、History 與整個 profile volume 維持持久化；原磁碟快取僅被掛載遮蔽，不直接刪除。
 - **容量與記憶體提醒**：tmpfs 按實際用量消耗 RAM，在記憶體壓力下仍可能觸發 swap，應與 `swapOutPages` 一起觀察。僅靠 Chromium `--disk-cache-size` 參數無法保證實體硬上限，須以掛載點強制限制。

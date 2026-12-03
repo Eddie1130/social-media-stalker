@@ -9,12 +9,13 @@ fi
 
 compose() {
     exec docker compose \
+    --project-directory . \
     -f docker-compose.yml \
-    -f compose.watch.yml \
-    -f compose.health.yml \
-    -f compose.x.yml \
-    -f compose.tiktok.yml \
-    -f compose.export.yml \
+    -f docker/compose.watch.yml \
+    -f docker/compose.health.yml \
+    -f docker/compose.x.yml \
+    -f docker/compose.tiktok.yml \
+    -f docker/compose.export.yml \
     "$@"
 }
 

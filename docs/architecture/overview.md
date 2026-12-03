@@ -7,8 +7,8 @@
 
 ## 1. Deployment, Compose Overlays & Storage Topology / 容器部署、Compose 疊加與儲存拓撲
 
-The entrypoint [`igctl`](../../igctl) merges the Compose files (`docker-compose.yml`, `compose.watch.yml`, `compose.health.yml`, `compose.x.yml`, `compose.tiktok.yml`, `compose.export.yml`, and `demo/compose.viewer.yml`) and validates host CPU CFS quota compatibility via `./igctl preflight`.  
-管理入口 [`igctl`](../../igctl) 會合併上述 Compose 設定檔，並在 `preflight` 檢查主機 CPU CFS quota 支援度。
+The entrypoint [`igctl`](../../igctl) merges `docker-compose.yml` with the Compose overlays in `docker/` (`compose.watch.yml`, `compose.health.yml`, `compose.x.yml`, `compose.tiktok.yml`, and `compose.export.yml`) and validates host CPU CFS quota compatibility via `./igctl preflight`.  
+管理入口 [`igctl`](../../igctl) 會合併 `docker-compose.yml` 與 `docker/` 下的疊加 Compose 設定檔，並在 `preflight` 檢查主機 CPU CFS quota 支援度。
 
 ```mermaid
 flowchart TB
@@ -339,6 +339,6 @@ flowchart LR
 
 ## 6. Reference Index / 相關檔案索引
 
-- **Orchestration & Config / 編排與設定**: [`igctl`](../../igctl), [`package.json`](../../package.json), [`requirements-x.txt`](../../requirements-x.txt), [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)
+- **Orchestration & Config / 編排與設定**: [`igctl`](../../igctl), [`docker-compose.yml`](../../docker-compose.yml), `docker/`, [`package.json`](../../package.json), [`x_worker/requirements.txt`](../../x_worker/requirements.txt), [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)
 - **Main Documentation / 主要文件**: [`README.md`](../../README.md), [`docs/README.md`](../README.md), [`docs/operations/instagram.md`](../operations/instagram.md), [`docs/operations/x.md`](../operations/x.md), [`docs/operations/tiktok.md`](../operations/tiktok.md), [`docs/operations/tiktok-catalog.md`](../operations/tiktok-catalog.md), [`docs/operations/archive-export.md`](../operations/archive-export.md), [`docs/operations/nas.md`](../operations/nas.md), [`docs/architecture/archive-viewer.md`](archive-viewer.md), [`docs/architecture/telegram-message-formats.md`](telegram-message-formats.md), [`docs/performance/nas-tuning.md`](../performance/nas-tuning.md)
-- **Relationship SQLite Engine / 追蹤關係資料庫**: [`relationship_archive.py`](../../relationship_archive.py) (`downloads/relationships/{instagram,x,tiktok}.sqlite3`)
+- **Relationship SQLite Engine / 追蹤關係資料庫**: [`shared/relationship_archive.py`](../../shared/relationship_archive.py) (`downloads/relationships/{instagram,x,tiktok}.sqlite3`)

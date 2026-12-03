@@ -22,7 +22,7 @@
 NAS `.env` 使用 `TIKTOK_CATALOG_FREEZE_IDLE=0`，使帳號切換時保持腳本可執行；
 每輪結束仍會將讀取頁面移至 `about:blank`，避免持續執行 TikTok 頁面。
 Chromium CDP 啟動等待最多 60 秒，帳號頁面導航最多 120 秒，均有有限上限。
-`compose.tiktok.yml` 將 catalog 的 `/tmp` 掛載為 256 MiB tmpfs，供暫存 cache
+`docker/compose.tiktok.yml` 將 catalog 的 `/tmp` 掛載為 256 MiB tmpfs，供暫存 cache
 與 X11 sockets 使用；登入 profile 繼續保存在 named volume，不會因重啟而清除。
 
 依使用者要求，NAS catalog 採最大資源額度：`TIKTOK_CATALOG_MEMORY_LIMIT=6056730624`

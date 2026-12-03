@@ -26,3 +26,7 @@
 | 文件 | 說明 |
 | --- | --- |
 | [NAS 效能架構、I/O 調校與量測](performance/nas-tuning.md) | 非同步狀態寫入、背壓並行、Chromium tmpfs 快取掛載、VPN healthcheck 調校與量測指令 |
+
+## Changelog Archive / 歷史變更歸檔
+
+- [歷史變更紀錄（2026-11 及以前）](changelog-archive-2026-11.md)（最新紀錄見 [CHANGELOG.md](../CHANGELOG.md)）

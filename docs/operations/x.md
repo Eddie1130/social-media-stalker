@@ -12,7 +12,7 @@ X 功能直接整合於現有 Node.js／Docker 架構，不需要 n8n 或額外�
 ./igctl logs -f x-watch stalker-telegram
 ```
 
-上述命令只升級 Telegram 並啟動 X worker；既有 IG 服務可繼續執行。完整部署可使用 `./igctl up -d`。`igctl` 現在會同時載入 `compose.x.yml`。
+上述命令只升級 Telegram 並啟動 X worker；既有 IG 服務可繼續執行。完整部署可使用 `./igctl up -d`。`igctl` 現在會同時載入 `docker/compose.x.yml`。
 
 | 設定 | 預設 | 用途 |
 | --- | --- | --- |
@@ -64,7 +64,7 @@ X 功能需要 `IG_TELEGRAM_CONTROL=1`（既有預設值）。若使用 `IG_TELE
 ```sh
 ./igctl stop x-watch
 ./igctl run --rm --no-deps x-watch twscrape --db /app/x-accounts/accounts.db add_cookie archive01
-./igctl run --rm --no-deps x-watch python3 /app/x_history_worker.py status --accounts-db /app/x-accounts/accounts.db
+./igctl run --rm --no-deps x-watch python3 /app/x_worker/x_history_worker.py status --accounts-db /app/x-accounts/accounts.db
 ./igctl up -d x-watch
 ```
 

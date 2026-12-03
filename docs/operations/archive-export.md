@@ -24,7 +24,7 @@
 
 ## Docker 部署：Mac 與 NAS
 
-`igctl` 已包含 `compose.export.yml`；新增服務預設透過 profile 關閉。Docker Desktop 的 Mac 與支援 Docker Compose v2 的 Linux NAS 使用同一套設定，不依賴主機 Python 或 Node。
+`igctl` 已包含 `docker/compose.export.yml`；新增服務預設透過 profile 關閉。Docker Desktop 的 Mac 與支援 Docker Compose v2 的 Linux NAS 使用同一套設定，不依賴主機 Python 或 Node。
 
 在 `.env` 設定：
 

@@ -5,9 +5,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "node --check src/*.mjs",
-    "test": "npm run check && node --test",
-    "test:export": "python3 -m unittest discover -s test -p runtime_export.py -v"
+    "check": "node --check src/*/*.mjs",
+    "test": "npm run check && node --test 'test/node/*.test.mjs'",
+    "test:python": "python3 -m unittest discover -s test/python -v",
+    "test:export": "python3 -m unittest discover -s test/runtime -p runtime_export.py -v"
   },
   "engines": {
     "node": ">=22"

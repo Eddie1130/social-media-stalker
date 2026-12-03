@@ -51,14 +51,13 @@ Instagram 與 X 的收集器定期分別掃描「追蹤者」與「追蹤中」�
 
 ### 相關程式
 
+> 檢視器原型程式碼（`demo/` 與 `viewer-profile-socket.mjs`）目前另存於備份分支 `wip/archive-viewer-v1`，待後續重構時參考。
+
 | 功能 | 位置 |
 | --- | --- |
-| 收集追蹤名單 | [Instagram 收集器](../../src/ig-relationships.mjs)、[X 收集器](../../x_relationships.py) |
-| 寫入關係快照 | [SQLite 封存程式](../../relationship_archive.py) |
-| 建索引、讀名單與提供 API | [檢視器後端](../../demo/archive_viewer.py) |
-| 存取驗證與即時個人資料查詢 | [Cloudflare Access 驗證](../../demo/viewer_access.py)、[資料查詢](../../demo/viewer_profiles.py)、[IG Socket](../../src/viewer-profile-socket.mjs) |
-| 網頁介面 | [最新封存頁](../../demo/viewer/index.html)、[追蹤關係頁](../../demo/viewer/relationships.js) |
-| NAS 服務配置與說明 | [檢視器 Compose](../../demo/compose.viewer.yml)、[檢視器 README](../../demo/README.md) |
+| 收集追蹤名單 | [Instagram 收集器](../../src/instagram/ig-relationships.mjs)、[X 收集器](../../x_worker/x_relationships.py) |
+| 寫入關係快照 | [SQLite 封存程式](../../shared/relationship_archive.py) |
+| 檢視器原型（位於 `wip/archive-viewer-v1`） | `demo/archive_viewer.py`、`demo/viewer_access.py`、`demo/viewer_profiles.py`、`demo/viewer/`、`demo/compose.viewer.yml` |
 
 ---
 
@@ -80,7 +79,7 @@ Instagram 與 X 的收集器定期分別掃描「追蹤者」與「追蹤中」�
 - **按欄位補查與合併**：X `lookup()` 依所需欄位決定是否呼叫 socket，合併時保留 SQLite 已知的 `0` 與 `false`，避免被舊 CSV 覆蓋。
 - **縮小 `/api/profiles` 查詢範圍**：先鎖定指定目標的兩份快照驗證成員資格，再查詢必要欄位，移除整批重建全平台 `relationships(platform)` 的呼叫。
 - **離線排序沿用封存數字**：Instagram socket 不可用時，仍允許依 SQLite 已封存數字排序，僅停用即時補查並保留離線提示。
-- **確認來源端授權邊界**：檢視器已引入 [viewer_access.py](../../demo/viewer_access.py) 與 Cloudflare Access 環境變數（`ARCHIVE_VIEWER_ACCESS_TEAM_DOMAIN`、`ARCHIVE_VIEWER_ACCESS_AUD`），部署時須實測無效／過期憑證無法存取 API 與媒體，並確認 NAS 容器網路隔離邊界。
+- **確認來源端的授權邊界**：檢視器原型（`wip/archive-viewer-v1` 中的 `demo/viewer_access.py`）已引入 Cloudflare Access 環境變數（`ARCHIVE_VIEWER_ACCESS_TEAM_DOMAIN`、`ARCHIVE_VIEWER_ACCESS_AUD`），部署時須實測無效／過期憑證無法存取 API 與媒體，並確認 NAS 容器網路隔離邊界。
 
 ### 4.3 GUI 規劃：動態牆原位閱讀與官方嵌入
 

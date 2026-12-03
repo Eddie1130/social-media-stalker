@@ -135,7 +135,7 @@ ssh -L 6080:127.0.0.1:6080 user@your-server
 ```sh
 docker compose build ig-check
 docker compose run --rm ig-check
-docker compose run --rm ig-check node /app/src/guard-selftest.mjs
+docker compose run --rm ig-check node /app/src/instagram/guard-selftest.mjs
 ```
 
 預期分別看到 `SESSION_OK` 與 `GUARD_SELFTEST_PASS`。
@@ -149,7 +149,7 @@ docker compose run --rm ig-check node /app/src/guard-selftest.mjs
 ```sh
 ./igctl up -d telegram-bot-api
 ./igctl build ig-watch ig-watchdog stalker-telegram
-./igctl run --rm ig-watch node /app/src/watch-media.mjs --test-telegram
+./igctl run --rm ig-watch node /app/src/instagram/watch-media.mjs --test-telegram
 ./igctl up -d stalker-telegram ig-watchdog
 ```
 
@@ -188,7 +188,7 @@ docker compose run --rm ig-check node /app/src/guard-selftest.mjs
 
 在 Bot 的私人聊天傳送 `/start` 或 `/menu`，以 `/status` 查看自己的訂閱與狀態。查看其他平台日誌時，將服務名稱換成 `x-watch`、`tiktok-watch` 或 `tiktok-catalog`。
 
-`igctl` 會合併 `docker-compose.yml`、`compose.watch.yml`、`compose.health.yml`、`compose.x.yml`、`compose.tiktok.yml` 及 `compose.export.yml`。匯出與 tunnel 服務預設透過 profile 關閉。
+`igctl` 會合併 `docker-compose.yml` 與 `docker/compose.{watch,health,x,tiktok,export}.yml`。匯出與 tunnel 服務預設透過 profile 關閉。
 
 ## Telegram 操作
 
@@ -310,21 +310,21 @@ ZIP 匯出只處理當時的本機封存，不代表來源平台歷史已完整�
 對指定 Instagram 帳號執行一次 Story 擷取，不傳 Telegram：
 
 ```sh
-docker compose run --rm -e IG_TARGET_USERNAME=alice -e IG_TARGET_USER_ID= -e IG_TARGET_USERNAMES= ig-check node /app/src/fetch-story.mjs
+docker compose run --rm -e IG_TARGET_USERNAME=alice -e IG_TARGET_USER_ID= -e IG_TARGET_USERNAMES= ig-check node /app/src/instagram/fetch-story.mjs
 ```
 
 執行一次完整 Instagram 檢查與配送；請先停止使用同一 profile 的常駐 watcher：
 
 ```sh
 ./igctl stop ig-watch
-./igctl run --rm ig-watch node /app/src/watch-media.mjs --once
+./igctl run --rm ig-watch node /app/src/instagram/watch-media.mjs --once
 ./igctl up -d ig-watch
 ```
 
 測試 watchdog 告警路徑（會排入測試告警）：
 
 ```sh
-./igctl exec ig-watchdog node /app/src/watchdog.mjs --self-test
+./igctl exec ig-watchdog node /app/src/shared/watchdog.mjs --self-test
 ```
 
 ## 故障排除
