@@ -3,34 +3,36 @@
 .env.*
 !.env.example
 !.env.telegram.example
+!.env.tiktok.example
 
 # Browser credentials and runtime state
 data/
 logs/
+
+# Downloaded media archives
+downloads/
 
 # Node.js
 node_modules/
 npm-debug.log*
 coverage/
 
-# Local tooling and OS files
-.codebase-memory/
-.DS_Store
-*.tmp
-
-# Downloaded Instagram media
-downloads/
-
-# X account pools and Python runtime files
+# Python runtime, X account pools, and local caches
 *.db
 *.db-shm
 *.db-wal
 __pycache__/
 *.pyc
 .venv/
+.mypy_cache/
+.ruff_cache/
+
+# Local tooling, OS files, and private exports
+.codebase-memory/
+.DS_Store
+*.tmp
 # Original n8n export contains private deployment credentials.
 X Twitter Multi Account Monitor + NAS Archive.json
-!.env.tiktok.example
 
+# Host-specific agent guidelines
 AGENTS.md
-todo.md

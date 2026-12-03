@@ -11,7 +11,7 @@ coverage
 .DS_Store
 README*
 
-# Downloaded Instagram media
+# Downloaded media archives
 downloads/
 
 *.db
@@ -20,6 +20,8 @@ downloads/
 __pycache__
 *.pyc
 .venv
+.mypy_cache
+.ruff_cache
 X Twitter Multi Account Monitor + NAS Archive.json
 tiktok-private/
 

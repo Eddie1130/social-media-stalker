@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-03｜清理過時分支、設定檔與本機快取
+
+- 更新 `CLAUDE.md` 的文件路徑指向重整後的 `docs/operations/tiktok-catalog.md` 與 `docs/operations/nas.md`。
+- 整理 `.gitignore` 與 `.dockerignore`：補入 `.mypy_cache/`、`.ruff_cache/`、整理 `.env.*.example` 例外與結尾換行，並移除與實際 Git 追蹤狀態衝突的 `todo.md` 忽略條目。
+- 將 `package.json` 與 `package-lock.json` 套件名稱對齊為 `social-media-stalker` 並更新三平台說明。
+- 刪除已合併的 `format-fix/quote-telegram-format` 分支，並整合與 `origin/main`（`2069124`）的歷史分歧。
+
 ## 2026-12-03｜整理與分類 `docs/` 文件並移除過時檔案
 
 - 依用途重整 `docs/` 目錄為 `docs/architecture/`、`docs/operations/`、`docs/performance/`，並新增 [文件總覽](docs/README.md)。

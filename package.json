@@ -1,7 +1,7 @@
 {
-  "name": "ig-story-stalker",
+  "name": "social-media-stalker",
   "version": "0.1.0",
-  "description": "Self-hosted Instagram Story watcher with Telegram delivery and read-receipt guards",
+  "description": "Self-hosted Instagram, X/Twitter, and TikTok media monitor, archiver, and Telegram notifier",
   "private": true,
   "type": "module",
   "scripts": {
