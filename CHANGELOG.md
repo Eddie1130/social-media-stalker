@@ -15,7 +15,7 @@
   - 新增 `x_worker/x_alt_backfill.py` 與 `x_history_worker.py alt-backfill` 子命令，僅補查貼文 metadata 不重新下載圖片，寫回前核對貼文 ID、作者、URL 配置、本機圖片大小／檔頭簽章／SHA-256 及並發修改檢查；API 重查省略 ALT 時絕不覆蓋先前已保存的有效 ALT，並同步讓 `export_service/snapshot.py` 讀取寫回後的 `altText`／`altBackfill`。
 - **X／Twitter 重匯 Cookie／重啟保留端點冷卻**：
   - 新增 `x_worker/x_account_pool.py` 與 `x_history_worker.py import-cookie` 子命令（支援 Netscape／JSON／Cookie header），更新憑證並重新啟用帳號時明確保留 `accounts.db` 既有的各端點 rate-limit `locks`，並以 `(cookies, mtime_ns)` SHA-256 marker 防止子程序重啟誤重啟已失效帳號。
-- **測試與文件**：新增 `test/node/ig-reels-avatar.test.mjs`、`test/python/test_x_enhancements.py` 與 `test/runtime/runtime_export.py` 匯出案例；更新 `docker/compose.watch.yml`、`.env.example`、`docs/operations/instagram.md`、`docs/operations/x.md`、`docs/architecture/telegram-message-formats.md` 與 `todo.md`。
+- **測試與文件**：新增 `test/node/ig-reels-avatar.test.mjs`、`test/python/test_x_enhancements.py` 與 `test/runtime/runtime_export.py` 匯出案例（並修正 `test_x_enhancements.py`／`test_x_history.py` 無安裝 `twscrape` 時 stub 缺 `__spec__` 導致 CI `find_spec` 報錯）；更新 `docker/compose.watch.yml`、`.env.example`、`docs/operations/instagram.md`、`docs/operations/x.md`、`docs/architecture/telegram-message-formats.md` 與 `todo.md`。
 
 ## 2026-12-03｜全面審查與改進專案文件、補齊全景架構與各頁解說圖表
 

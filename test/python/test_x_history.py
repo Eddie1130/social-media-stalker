@@ -1,6 +1,7 @@
 """Offline history tests; no X credentials or installed twscrape required."""
 import asyncio
 import contextlib
+import importlib.machinery
 import importlib.util
 import io
 import json
@@ -16,8 +17,12 @@ from unittest.mock import AsyncMock, patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "x_worker"))
 sys.path.insert(0, str(ROOT))
-if importlib.util.find_spec("twscrape") is None:
-    sys.modules["twscrape"] = types.SimpleNamespace(API=object)
+if "twscrape" not in sys.modules and importlib.util.find_spec("twscrape") is None:
+    _twscrape = types.ModuleType("twscrape")
+    _twscrape.__spec__ = importlib.machinery.ModuleSpec("twscrape", None)
+    _twscrape.API = object
+    _twscrape.models = types.SimpleNamespace()
+    sys.modules["twscrape"] = _twscrape
 import x_archive as archive
 
 
