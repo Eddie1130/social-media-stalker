@@ -1,4 +1,5 @@
 import { platformMenu } from './platform-menu.mjs';
+import { archiveHistoryScope } from './platform-status.mjs';
 import { tikTokLinkPattern, parseTikTokLink } from '../tiktok/tiktok-links.mjs';
 import { tikTokCallback, tikTokMessage } from '../tiktok/tiktok-menu.mjs';
 import { instagramLinks } from '../instagram/instagram-links.mjs';
@@ -64,10 +65,18 @@ export function applyUpdate(settings, update, now = Date.now(), statusText = () 
   const isArchived = (platform, name) => {
     const sub = user[{ig:'targets', tt:'tiktokTargets', x:'xTargets'}[platform]]?.[name];
     if (!sub) return false;
-    const scope = platform === 'tt' && sub.notifications?.like?.enabled ? 'likes' : 'default';
-    if (overview(platform)?.archived?.[name]) {
-      sub.archivedHistory ||= {};
-      sub.archivedHistory[scope] = true;
+    const scope = archiveHistoryScope(platform, sub);
+    const live = overview(platform)?.archived;
+    if (live && Object.hasOwn(live, name)) {
+      if (live[name] === true) {
+        sub.archivedHistory ||= {};
+        sub.archivedHistory[scope] = true;
+        return true;
+      }
+      if (platform === 'ig') {
+        if (sub.archivedHistory) delete sub.archivedHistory[scope];
+        return false;
+      }
     }
     return sub.archivedHistory?.[scope] === true;
   };
@@ -90,7 +99,7 @@ export function applyUpdate(settings, update, now = Date.now(), statusText = () 
     else if (validHistory && isArchived(historyPlatform, historyName)) result = panel(archivedText(historyName), [back]);
     else if (action === 'history' && validUsername(name) && userTarget(user, name)?.generation.slice(0, 8) === kind) {
       userTarget(user, name).historyAt = now;
-      result = panel(`已申請 @${name} 的貼文與精選歷史回補。`, [back]);
+      result = panel(`已申請 @${name} 的貼文、Reels 與精選歷史回補。`, [back]);
     }
     else if (action === 'ex') result = exportCallback(settings, id, callback.data, update.update_id, now, exportEnabled, exportAccounts, messageId);
     else if (action === 'tt') result = tikTokCallback(user, callback.data, now, overview('tt'));

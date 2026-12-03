@@ -4,6 +4,8 @@
 
 - **Instagram 獨立 Reels 分頁自動掃描**：
   - 於 `src/instagram/catalog-api.mjs`、`src/instagram/fetch-catalog.mjs`、`src/instagram/catalog-watch.mjs` 與 `src/instagram/watch-media.mjs` 新增獨立 Reels 分頁自動掃描，嚴格分離首頁（`PolarisProfileReelsTabContentQuery`）與分頁（`PolarisProfileReelsTabContentQuery_connection`）查詢參數，加入嚴格 schema 驗證、cursor／media 去重、`REELS_MAX_PAGES=120` 頁數上限、與主格 `posts.records` 共用 ID 去重及摘要頁單篇 `reelMedia` 補查；新獨立 Reel 以 `[Instagram Reel]` 與 `/reel/{code}/` 通知並納入 ZIP 匯出。
+  - 為過去已完成歷史貼文／精選封存的既有帳號補上一次性自動歷史 Reels 全量回補（不受訂閱時間 `cutoff` 截斷、靜默封存不洗版）。
+  - 修正 Instagram「歷史內容已完全封存」判定（`src/telegram/platform-status.mjs`、`src/telegram/telegram-menu.mjs`、`src/telegram/telegram-control.mjs`）：改以各串流真實無截斷全量完成（`posts`、`reels`、`highlights` 的 `historyCompleted === true`、`avatar.baseline === true`、零待下載、零失敗、文案與頭像歷史全落地且 `catalog.historyAt >= sub.historyAt`）為準，並以版本化 scope（`ig:v2`）與即時重驗取代不可逆快取，避免未回補或新增封存類型時誤隱藏「一鍵歷史回補」按鈕。
   - 強化 `src/instagram/network-guard.mjs` 唯讀允許清單（`READONLY_GRAPHQL_OPERATIONS`、`validateReadOnlyCatalogSpec` 與 `/api/graphql` 精確變數比對），所有 catalog 請求一律通過唯讀防護檢查。
 - **Instagram 頭像版本追蹤與去重**：
   - 透過唯讀 `PolarisProfilePageContentQuery` 定期封存高畫質頭像至 `downloads/instagram/<account>/avatar/`，驗證 `.cdninstagram.com`／`.fbcdn.net` 主機白名單；優先以 `profile_pic_id` 識別版本，缺漏時改以 `uid` 與剝離輪換簽章參數後的 CDN 路徑雜湊值（SHA-256）去重，並原子寫入 `avatar/history.json`（含變更與回退紀錄）及納入 ZIP 匯出。

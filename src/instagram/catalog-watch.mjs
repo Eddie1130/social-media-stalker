@@ -134,7 +134,10 @@ export class CatalogWatcher {
       if(plan.cursor===null)posts.pendingHead=result.posts.map(p=>p.id);
       posts.cursor=more?result.cursor:null;
       if(more){posts.cursors.push(result.cursor);posts.nextAt=0;}
-      else{posts.previousHead=posts.pendingHead;posts.backfill=false;posts.cursors=[];posts.nextAt=Date.now()+this.postsInterval*1000;posts.baseline=true;}
+      else{
+        if(!this.cutoff||posts.backfill){posts.historyCompleted=true;posts.historyCompletedAt=this.state.historyAt||Date.now();}
+        posts.previousHead=posts.pendingHead;posts.backfill=false;posts.cursors=[];posts.nextAt=Date.now()+this.postsInterval*1000;posts.baseline=true;
+      }
       posts.failures=0;
     }else if(plan.kind==='reels'){
       if(!Array.isArray(result.reels)||typeof result.hasNext!=='boolean')throw Error('CATALOG_INVALID_REELS_RESULT');
@@ -155,8 +158,9 @@ export class CatalogWatcher {
       if(plan.cursor===null)reels.latestScan={nextAt:Date.now()+this.reelsInterval*1000,failures:0};
       if(plan.latest)return;
       const last=result.reels.at(-1);
-      const headHit=Array.isArray(reels.previousHead)&&result.reels.length>0&&reels.previousHead.includes(last.id);
-      const cutoffHit=Boolean(this.cutoff&&!reels.backfill&&last?.complete&&last.takenAt*1000<this.cutoff);
+      const lastKnownTakenAt=last?.complete?last.takenAt:posts.records[last?.id]?.takenAt;
+      const headHit=!reels.backfill&&Array.isArray(reels.previousHead)&&result.reels.length>0&&reels.previousHead.includes(last.id);
+      const cutoffHit=Boolean(this.cutoff&&!reels.backfill&&Number.isFinite(lastKnownTakenAt)&&lastKnownTakenAt*1000<this.cutoff);
       const more=result.hasNext&&!headHit&&!cutoffHit;
       if(more&&nextPageCount>=this.reelsMaxPages)throw Error('CATALOG_REELS_PAGE_BUDGET_REACHED');
       if(plan.cursor===null)reels.pendingHead=result.reels.map(r=>r.id);
@@ -167,7 +171,10 @@ export class CatalogWatcher {
       if(more){reels.cursors.push(result.cursor);reels.nextAt=0;}
       else{
         reels.previousHead=reels.pendingHead;reels.cursors=[];reels.seenIds=[];reels.pageCount=0;
-        if(!reels.todo.length){reels.backfill=false;reels.baseline=true;reels.nextAt=Date.now()+this.reelsInterval*1000;}
+        if(!reels.todo.length){
+          if(!this.cutoff||reels.backfill){reels.historyCompleted=true;reels.historyCompletedAt=this.state.historyAt||Date.now();}
+          reels.backfill=false;reels.baseline=true;reels.nextAt=Date.now()+this.reelsInterval*1000;
+        }
         else reels.nextAt=0;
       }
       reels.failures=0;
@@ -178,7 +185,10 @@ export class CatalogWatcher {
         this.ingestPostItem(result.post,{quiet,isReel:true});
       }
       reels.todo=reels.todo.filter(entry=>entry.id!==plan.id);reels.failures=0;
-      if(!reels.todo.length && reels.cursor===null){reels.backfill=false;reels.baseline=true;reels.nextAt=Date.now()+this.reelsInterval*1000;}
+      if(!reels.todo.length && reels.cursor===null){
+        if(!this.cutoff||reels.backfill){reels.historyCompleted=true;reels.historyCompletedAt=this.state.historyAt||Date.now();}
+        reels.backfill=false;reels.baseline=true;reels.nextAt=Date.now()+this.reelsInterval*1000;
+      }
       else reels.nextAt=0;
     }else if(plan.kind==='avatar'){
       const item=result.avatar;
@@ -216,7 +226,10 @@ export class CatalogWatcher {
       if(!Array.isArray(result.highlights))throw Error('CATALOG_INVALID_TRAY_RESULT');
       highlights.lastTrayAt=Date.now();
       highlights.todo=result.highlights.map(h=>({id:highlightId(h.id),title:String(h.title)}));
-      if(!highlights.todo.length){highlights.backfill=false;highlights.baseline=true;highlights.nextAt=Date.now()+this.highlightsInterval*1000;}
+      if(!highlights.todo.length){
+        if(!this.cutoff||highlights.backfill){highlights.historyCompleted=true;highlights.historyCompletedAt=this.state.historyAt||Date.now();}
+        highlights.backfill=false;highlights.baseline=true;highlights.nextAt=Date.now()+this.highlightsInterval*1000;
+      }
       else highlights.nextAt=0;
       highlights.failures=0;
     }else{
@@ -225,7 +238,10 @@ export class CatalogWatcher {
       if(!record){const index=highlights.nextIndex++;record=highlights.records[plan.id]={index,folder:`highlight/${String(index).padStart(2,'0')}_${safeTitle(plan.title)}`,parts:{},nextPart:1};}
       for(const part of result.media.filter(part=>!this.cutoff || highlights.backfill || part.takenAt*1000>=this.cutoff))this.addAsset('highlight',plan.id,part,record,plan.title,null,this.cutoff ? part.takenAt*1000 < this.cutoff : !highlights.baseline);
       highlights.todo=highlights.todo.filter(h=>h.id!==plan.id);highlights.failures=0;
-      if(!highlights.todo.length){highlights.backfill=false;highlights.baseline=true;highlights.nextAt=Date.now()+this.highlightsInterval*1000;}
+      if(!highlights.todo.length){
+        if(!this.cutoff||highlights.backfill){highlights.historyCompleted=true;highlights.historyCompletedAt=this.state.historyAt||Date.now();}
+        highlights.backfill=false;highlights.baseline=true;highlights.nextAt=Date.now()+this.highlightsInterval*1000;
+      }
       else highlights.nextAt=0;
     }
   }
@@ -234,10 +250,42 @@ export class CatalogWatcher {
     this.cutoff = policy?.cutoff || 0;
     if (policy?.historyAt > (this.state.historyAt || 0)) {
       this.state.historyAt = policy.historyAt;
-      Object.assign(this.state.posts, {cursor:null,cursors:[],nextAt:0,backfill:true});
-      Object.assign(this.state.reels, {cursor:null,cursors:[],seenIds:[],pageCount:0,todo:[],nextAt:0,backfill:true});
-      Object.assign(this.state.highlights, {todo:[],nextAt:0,backfill:true});
+      Object.assign(this.state.posts, {cursor:null,cursors:[],nextAt:0,backfill:true,historyCompleted:false});
+      Object.assign(this.state.reels, {baseline:false,cursor:null,cursors:[],seenIds:[],pageCount:0,todo:[],nextAt:0,backfill:true,historyCompleted:false,autoHistoryTriggered:true});
+      Object.assign(this.state.highlights, {todo:[],nextAt:0,backfill:true,historyCompleted:false});
       this.persist();
+    } else {
+      // One-time automatic Reels history backfill for accounts whose Posts/Highlights history was archived before Reels scanning existed.
+      const hasPreCutoffPosts = this.cutoff > 0 && Object.values(this.state.posts.records).some(r => Number.isFinite(r.takenAt) && r.takenAt * 1000 < this.cutoff);
+      const hadHistoricalArchive = (this.state.historyAt || 0) > 0 || policy?.previouslyArchived === true || hasPreCutoffPosts;
+      let migrated = false;
+      if (hadHistoricalArchive) {
+        if (this.state.posts.historyCompleted === undefined && this.state.posts.baseline === true && !this.state.posts.backfill && !this.state.posts.cursor) {
+          this.state.posts.historyCompleted = true;
+          migrated = true;
+        }
+        if (this.state.highlights.historyCompleted === undefined && this.state.highlights.baseline === true && !this.state.highlights.backfill && !this.state.highlights.todo.length) {
+          this.state.highlights.historyCompleted = true;
+          migrated = true;
+        }
+        if (this.reelsEnabled && this.state.reels.historyCompleted !== true && !this.state.reels.autoHistoryTriggered) {
+          Object.assign(this.state.reels, {
+            baseline: false,
+            cursor: null,
+            cursors: [],
+            seenIds: [],
+            pageCount: 0,
+            todo: [],
+            nextAt: 0,
+            backfill: true,
+            historyCompleted: false,
+            autoHistoryTriggered: true,
+          });
+          migrated = true;
+          this.log('CATALOG_REELS_AUTO_BACKFILL_STARTED');
+        }
+      }
+      if (migrated) this.persist();
     }
     const tasks=['latestPosts','posts',...(this.reelsEnabled?['latestReels','reels']:[]),...(this.avatarEnabled?['avatar']:[]),'highlights'];
     for(const task of tasks) {

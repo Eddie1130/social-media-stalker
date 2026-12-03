@@ -56,7 +56,7 @@ downloads/
 - **檔名時間與格式**：檔名採用發佈時間的 JST（Story 無發佈時間時退回偵測時間）。圖片保留實際副檔名（`.jpg`、`.png`、`.webp`）。
 - **編號與文案更新**：貼文與精選編號在首次發現時建立並持久保存；既有精選資料夾維持原本名稱。文案編輯會更新 `caption.txt`，不重送媒體。
 - **首次靜默基準**：新訂閱帳號首次貼文、獨立 Reels、頭像與精選掃描會安靜下載可存取的歷史內容，不逐篇發送通知；之後的新發現才送出通知（頭像採靜默歷史封存）。加入訂閱當下仍存活的 Story 則可立即通知。
-- **獨立 Reels 分頁自動掃描**：透過分離的首頁（`PolarisProfileReelsTabContentQuery`）與分頁（`PolarisProfileReelsTabContentQuery_connection`）唯讀 GraphQL 查詢掃描 Reels 分頁，並經 `network-guard.mjs` 白名單、嚴格 schema 驗證、cursor／media 去重與 `REELS_MAX_PAGES`（120 頁）上限保護；若 Reel 已由主格貼文封存則自動共用 ID 去重不重複下載或通知，僅獨立 Reels 分頁獨有項目會自動補齊並封存。
+- **獨立 Reels 分頁自動掃描**：透過分離的首頁（`PolarisProfileReelsTabContentQuery`）與分頁（`PolarisProfileReelsTabContentQuery_connection`）唯讀 GraphQL 查詢掃描 Reels 分頁，並經 `network-guard.mjs` 白名單、嚴格 schema 驗證、cursor／media 去重與 `REELS_MAX_PAGES`（120 頁）上限保護；若 Reel 已由主格貼文封存則自動共用 ID 去重不重複下載或通知，僅獨立 Reels 分頁獨有項目會自動補齊並封存。Telegram 選單的「歷史內容已封存」狀態會即時核對 Posts、Reels、Highlights 全量歷史完成標記（`historyCompleted`）、頭像基準及零待下載／零失敗，不再因舊快取誤隱藏回補按鈕。
 - **頭像版本追蹤與去重**：定期透過唯讀 `PolarisProfilePageContentQuery` 取得最高畫質頭像（驗證 `.cdninstagram.com`／`.fbcdn.net` 主機白名單），優先以 `profile_pic_id` 作為版本識別；若來源缺漏則改以 `uid` 與剝離輪換簽章參數後的 CDN 路徑雜湊值（SHA-256）去重，並將變更與回退紀錄原子寫入 `avatar/history.json`（同步納入 ZIP 封存匯出）。
 - **永久保留**：內容在 Instagram 上遭刪除或過期後，本機已保存的檔案不會自動刪除；反之，若手動刪除已標記成功的檔案，系統也不會自動補回。
 - **輪播相簿傳送**：新貼文輪播會依原始順序打包為 Telegram 相簿（每組最多 10 件），僅第 1 組附帶文案；Story 與 Highlight 維持逐則通知。

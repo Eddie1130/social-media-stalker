@@ -403,3 +403,74 @@ test('avatar version tracking prefers profile_pic_id, falls back to uid+stripped
   assert.equal(reloaded.state.reels.baseline, false);
   assert.equal(reloaded.state.avatar.baseline, false);
 });
+
+test('one-time automatic Reels history backfill runs for previously archived accounts without cutoff truncation, while fresh monitorOnly accounts wait for explicit backfill', async t => {
+  const cutoff = 1792080000000;
+  // 1. Previously archived account: pre-cutoff standalone reel is recovered automatically and quietly once.
+  const f1 = createWatcher(t, {
+    avatarEnabled: false,
+    reelsEnabled: true,
+    subscriptionPolicy: () => ({ cutoff, historyAt: 0, previouslyArchived: true }),
+    fetcher: async plan => {
+      if (plan.kind === 'reels' && plan.cursor === null) {
+        return wrap(normalizeResponse(reelsBody([
+          reelVideoNode('701', 'OLDREEL', { complete: false }),
+        ], false, null), plan, '99'));
+      }
+      if (plan.kind === 'reelMedia') {
+        return wrap(normalizeResponse({
+          items: [{
+            pk: '701',
+            code: 'OLDREEL',
+            media_type: 2,
+            taken_at: 1700000000, // older than cutoff
+            user: { pk: '99' },
+            caption: { text: 'old standalone reel' },
+            video_versions: [{ url: 'https://video.cdninstagram.com/v/701.mp4', width: 720, height: 1280 }],
+          }],
+        }, plan, '99'));
+      }
+      throw Error('UNEXPECTED_' + plan.kind);
+    },
+  });
+  const w1 = f1.watch;
+  w1.state.posts.baseline = true;
+  w1.state.posts.nextAt = Date.now() + 1e9;
+  w1.state.highlights.baseline = true;
+  w1.state.highlights.nextAt = Date.now() + 1e9;
+  const signal = new AbortController().signal;
+
+  await w1.check(signal); // triggers auto backfill + fetches page 1 -> adds 701 to todo
+  assert.equal(w1.state.reels.autoHistoryTriggered, true);
+  assert.equal(w1.state.reels.backfill, true);
+  assert.equal(w1.state.reels.historyCompleted, false);
+  await w1.check(signal); // resolves reelMedia 701 despite taken_at < cutoff
+  assert.ok(w1.state.posts.records['701']);
+  assert.equal(w1.state.assets['post:701:701'].telegramDone, true, 'historical reels stay quiet');
+  assert.equal(w1.state.posts.historyCompleted, true);
+  assert.equal(w1.state.highlights.historyCompleted, true);
+  assert.equal(w1.state.reels.historyCompleted, true);
+  assert.equal(w1.state.reels.backfill, false);
+
+  // 2. Fresh monitorOnly account (never archived history): skips pre-cutoff reels and stays historyCompleted !== true
+  const f2 = createWatcher(t, {
+    avatarEnabled: false,
+    reelsEnabled: true,
+    subscriptionPolicy: () => ({ cutoff, historyAt: 0, previouslyArchived: false }),
+    fetcher: async plan => {
+      if (plan.kind === 'reels') {
+        return wrap(normalizeResponse(reelsBody([
+          reelVideoNode('801', 'PRE801', { complete: true, takenAt: 1700000000 }),
+        ], false, null), plan, '99'));
+      }
+      throw Error('UNEXPECTED_' + plan.kind);
+    },
+  });
+  const w2 = f2.watch;
+  w2.state.posts.nextAt = Date.now() + 1e9;
+  w2.state.highlights.nextAt = Date.now() + 1e9;
+  await w2.check(signal);
+  assert.equal(w2.state.posts.records['801'], undefined);
+  assert.equal(w2.state.reels.baseline, true);
+  assert.notEqual(w2.state.reels.historyCompleted, true);
+});

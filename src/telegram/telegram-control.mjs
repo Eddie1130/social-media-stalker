@@ -4,7 +4,7 @@ import { writeSnapshot } from '../shared/atomic-state-store.mjs';
 import { DeliveryBroker } from './telegram-delivery-broker.mjs';
 import { snapshot as performanceSnapshot, record } from '../shared/performance-metrics.mjs';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
-import { platformStatus } from './platform-status.mjs';
+import { platformStatus, archiveHistoryScope } from './platform-status.mjs';
 import { telegramApiBase } from './telegram-endpoint.mjs';
 import { TikTokDelivery } from '../tiktok/tiktok-delivery.mjs';
 import { ManualDelivery } from '../instagram/manual-delivery.mjs';
@@ -147,7 +147,7 @@ export async function run({ env = process.env, args = process.argv } = {}) {
               const sub = candidate.users[id][{ig:'targets', tt:'tiktokTargets', x:'xTargets'}[panel.platform]]?.[panel.name];
               if (sub) {
                 sub.archivedHistory ||= {};
-                sub.archivedHistory[panel.platform === 'tt' && sub.notifications?.like?.enabled ? 'likes' : 'default'] = true;
+                sub.archivedHistory[archiveHistoryScope(panel.platform, sub)] = true;
               }
               delete panels[messageId];
               candidate.replies[`archived:${id}:${messageId}`] = { method: 'editMessageText', userId: id, at: Date.now(), body };

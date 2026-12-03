@@ -304,6 +304,7 @@ export function createTargetWatcher({ target, username, dir, root, interval, con
       return {
         cutoff: subs.length && subs.every(sub => sub.monitorOnly) ? Math.min(...subs.map(sub => sub.joinedAt)) : 0,
         historyAt: Math.max(0, ...subs.map(sub => sub.historyAt || 0)),
+        previouslyArchived: subs.some(sub => sub.archivedHistory?.default === true),
       };
     } : undefined,
     postsInterval: Number(env.IG_POSTS_INTERVAL_SECONDS || 900),

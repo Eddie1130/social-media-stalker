@@ -4,6 +4,11 @@ import path from 'node:path';
 import { platforms } from './platform-menu.mjs';
 const amount = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
 const phases = { idle: '未開播', offline: '未開播', waiting: '等待檢查', checking: '檢查中', live: '直播中', recording: '錄影中', downloading: '下載中', stopped: '已停止', error: '異常／重試中', failed: '異常／重試中', retry: '等待重試', ready: '正常', complete: '正常', ok: '正常', watching: '監看中', polling: '監看中' };
+export function archiveHistoryScope(platform, sub) {
+  if (platform === 'ig') return 'ig:v2';
+  if (platform === 'tt') return sub?.notifications?.like?.enabled ? 'likes' : 'default';
+  return 'default';
+}
 export function platformStatus(user, platform, stateDir, read, now = Date.now(), { settings = {}, id } = {}) {
   const config = platforms[platform], names = Object.keys(user?.[config.key] || {}).sort();
   const health = read(path.join(stateDir, platform === 'ig' ? 'health.json' : platform === 'x' ? 'x/health.json' : 'tiktok/catalog/health.json'), null);
@@ -24,17 +29,27 @@ export function platformStatus(user, platform, stateDir, read, now = Date.now(),
       const catalog = read(path.join(stateDir, `catalog-${target.target}.json`), null);
       const assets = Object.values(catalog?.assets || {}), remaining = assets.filter(a => !a?.archiveDone).length;
       pending += remaining;
-      archived[name] = catalog?.posts?.baseline === true && catalog.highlights?.baseline === true &&
-        !catalog.posts.backfill && !catalog.highlights.backfill && !remaining &&
-        Object.values(catalog.captions || {}).every(c => c.savedHash === c.hash);
-      scanKnown = typeof catalog?.posts?.baseline === 'boolean' && typeof catalog?.highlights?.baseline === 'boolean';
-      searching = scanKnown && (!catalog.posts.baseline || !catalog.highlights.baseline);
-      routineScan = scanKnown && !searching && (!!catalog.posts.cursor || !!catalog.highlights.todo?.length);
-      scanBlocked = !!(catalog?.posts?.failures || catalog?.highlights?.failures || catalog?.posts?.latestScan?.failures || catalog?.highlights?.todo?.some(item => item?.failures));
-      if (typeof catalog?.posts?.baseline === 'boolean' && typeof catalog?.highlights?.baseline === 'boolean' &&
-          (!catalog.posts.baseline || !catalog.highlights.baseline || remaining)) {
-        const retrying = catalog.posts.failures > 0 || catalog.highlights.failures > 0 || (Array.isArray(catalog.highlights.todo) && catalog.highlights.todo.some(item => item?.failures > 0));
-        const scan = retrying ? '等待重試' : [!catalog.posts.baseline ? '貼文搜尋中' : '', !catalog.highlights.baseline ? '精選搜尋中' : ''].filter(Boolean).join('、') || '掃描完成';
+      const posts = catalog?.posts, reels = catalog?.reels, highlights = catalog?.highlights, avatar = catalog?.avatar;
+      const historySynced = (catalog?.historyAt || 0) >= (sub?.historyAt || 0);
+      const postsDone = posts?.baseline === true && posts.historyCompleted === true &&
+        !posts.backfill && !posts.cursor && !posts.failures && !posts.latestScan?.failures;
+      const highlightsDone = highlights?.baseline === true && highlights.historyCompleted === true &&
+        !highlights.backfill && !(highlights.todo?.length) && !highlights.failures &&
+        !(highlights.todo?.some(item => item?.failures));
+      const reelsDone = reels?.baseline === true && reels.historyCompleted === true &&
+        !reels.backfill && !reels.cursor && !(reels.todo?.length) && !reels.failures && !reels.latestScan?.failures;
+      const avatarDone = !avatar || (avatar.baseline === true && !avatar.failures && !avatar.historyDirty);
+      const captionsDone = Object.values(catalog?.captions || {}).every(c => c.savedHash === c.hash);
+      archived[name] = Boolean(catalog && historySynced && postsDone && highlightsDone && reelsDone && avatarDone && !remaining && captionsDone);
+      scanKnown = typeof posts?.baseline === 'boolean' && typeof highlights?.baseline === 'boolean' && (!reels || typeof reels.baseline === 'boolean');
+      searching = scanKnown && (!posts.baseline || !highlights.baseline || (reels ? !reels.baseline : false));
+      routineScan = scanKnown && !searching && (!!posts.cursor || !!highlights.todo?.length || !!reels?.cursor || !!reels?.todo?.length);
+      scanBlocked = !!(posts?.failures || highlights?.failures || posts?.latestScan?.failures || highlights?.todo?.some(item => item?.failures) || reels?.failures || reels?.latestScan?.failures || reels?.todo?.some(item => item?.failures) || avatar?.failures);
+      if (scanKnown && (searching || remaining)) {
+        const retrying = (posts.failures > 0 || highlights.failures > 0 || (reels?.failures || 0) > 0 ||
+          (Array.isArray(highlights.todo) && highlights.todo.some(item => item?.failures > 0)) ||
+          (Array.isArray(reels?.todo) && reels.todo.some(item => item?.failures > 0)));
+        const scan = retrying ? '等待重試' : [!posts.baseline ? '貼文搜尋中' : '', reels && !reels.baseline ? 'Reels 搜尋中' : '', !highlights.baseline ? '精選搜尋中' : ''].filter(Boolean).join('、') || '掃描完成';
         // Counts cover discovered assets; search may still discover more, so never claim an overall percentage.
         backfills[name] = `回補：${scan}\n封存：${assets.length ? `${assets.length - remaining}/${assets.length} 個已發現媒體` : '等待搜尋結果'}${fresh(health) ? '' : ' · 狀態未更新'}`;
       }
