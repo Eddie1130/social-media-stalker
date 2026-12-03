@@ -141,7 +141,7 @@ export class XDelivery {
     const { xFile } = await import('./x-archive.mjs');
     return ManualDelivery.prototype.upload.call({ root: this.root, fileResolver: xFile, probe: videoAttributes, preview: videoPreview }, group, result, userId, documents);
   }
-  async send(client, entry, method, body, files, expectedCount, eligible) {
+  async send(client, entry, method, body, files, expectedCount, eligible, onSent) {
     try {
       const response = await client.call(method, body, { files, timeoutMs: this.uploadTimeoutMs || (files?.length ? client.baseUrl && client.baseUrl !== 'https://api.telegram.org' ? 3600000 : 180000 : undefined),
         beforeRequest: () => {
@@ -151,6 +151,7 @@ export class XDelivery {
       const receipts = Array.isArray(response) ? response : [response];
       if (receipts.length !== expectedCount || receipts.some(r => !Number.isSafeInteger(r?.message_id) || r.message_id < 1)) throw Error('X_DELIVERY_UNCERTAIN');
       delete entry.inflight; entry.failures = 0; delete entry.retryAt;
+      onSent?.(receipts);
       return 'sent';
     } catch (error) {
       if (error.message === 'X_DELIVERY_CANCELLED') { entry.done = true; this.persist(); return 'cancelled'; }

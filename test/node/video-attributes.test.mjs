@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { displayAttributes, videoAttributes, previewSize, videoPreview, parseImageDimensions, photoFitsTelegram } from '../../src/shared/video-attributes.mjs';
+import { displayAttributes, videoAttributes, previewSize, videoPreview, parseImageDimensions, photoFitsTelegram, DEFAULT_PROBE_TIMEOUT_MS, DEFAULT_PREVIEW_TIMEOUT_MS } from '../../src/shared/video-attributes.mjs';
 import { ManualDelivery } from '../../src/instagram/manual-delivery.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,7 +15,11 @@ test('display dimensions account for rotation, pixel aspect ratio and duration',
 });
 test('invalid dimensions and arbitrary rotation cannot be represented as a Telegram video', async () => {
   for (const data of [null, {}, metadata({ width: 0 }), metadata({ height: -1 }), metadata({ width: 40000 }), metadata({ tags: { rotate: 45 } }), metadata({ sample_aspect_ratio: '1:0' }), metadata({ sample_aspect_ratio: 'bad' })]) assert.equal(displayAttributes(data), null);
-  assert.equal(await videoAttributes('/nonexistent/local-video.mp4'), null);
+  assert.equal(DEFAULT_PROBE_TIMEOUT_MS, 30000);
+  assert.equal(DEFAULT_PREVIEW_TIMEOUT_MS, 60000);
+  let probeError = null;
+  assert.equal(await videoAttributes('/nonexistent/local-video.mp4', { onError: error => { probeError = error; } }), null);
+  assert.ok(probeError && typeof probeError.reason === 'string' && typeof probeError.timedOut === 'boolean');
 });
 function fixture(t, probe, preview = async () => Buffer.from([255, 216, 255, 217])) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ig-video-display-'));

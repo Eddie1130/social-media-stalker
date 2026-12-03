@@ -192,21 +192,67 @@ test('finished recording removes only its own start, including when cleanup arri
   assert.equal(calls.length,3);
 });
 
-test('LIVE video sends portrait dimensions and matching thumbnail and cover', async t => {
+test('LIVE video sends portrait dimensions and matching thumbnail without cover, and logs accepted metadata', async t => {
   const { execFileSync } = await import('node:child_process');
+  const { validAttachmentName } = await import('../../src/telegram/telegram-delivery-broker.mjs');
   const f=fixture(t),s=f.settings;
   applyUpdate(s,msg(1,100,'/ttadd alice'),1000);
   const relative='tiktok/alice/live/TK_alice_2026.11.16_11-31-52.mp4';
   const filename=path.join(f.root,relative);fs.mkdirSync(path.dirname(filename),{recursive:true});
-  try { execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','testsrc=size=180x320:rate=5','-t','1','-c:v','mpeg4',filename]); }
+  try { execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','testsrc=size=180x320:rate=5','-t','2','-c:v','mpeg4',filename]); }
   catch(error) { if(error.code==='ENOENT'){t.skip('ffmpeg unavailable');return;} throw error; }
   atomic(path.join(f.stateDir,'tiktok/events','e'.repeat(64)+'.json'),{username:'alice',kind:'video',at:2000,text:'complete',files:[relative],recipients:[{userId:'100',generation:s.users['100'].tiktokTargets.alice.generation}]});
-  const calls=[],client={call:async(method,body,opts)=>{opts.beforeRequest?.();calls.push({method,body,files:opts.files});return{message_id:1};}};
-  assert.equal(await new TikTokDelivery({...f,settings:()=>s}).drain(client),true);
+  const calls=[],logs=[];
+  const client={call:async(method,body,opts)=>{opts.beforeRequest?.();calls.push({method,body,files:opts.files});return{message_id:1,video:{width:180,height:320,duration:2,thumbnail:{width:180,height:320}}};}};
+  assert.equal(await new TikTokDelivery({...f,settings:()=>s,log:(event,detail)=>logs.push({event,detail})}).drain(client),true);
   assert.equal(calls.length,1);const {body,files}=calls[0];
   assert.equal(body.width,180);assert.equal(body.height,320);
-  assert.equal(body.thumbnail,'attach://thumbnail');assert.equal(body.cover,'attach://cover0');
-  assert.equal(files.length,2);assert.ok(files.every(f=>f.blob.size>0));
+  assert.equal(body.thumbnail,'attach://thumb0');assert.equal(body.cover,undefined);
+  assert.equal(files.length,1);assert.equal(files[0].name,'thumb0');assert.equal(validAttachmentName(files[0].name),true);assert.ok(files[0].blob.size>0);
+  const sentLog=logs.find(entry=>entry.event==='TIKTOK_VIDEO_SENT');
+  assert.ok(sentLog);
+  assert.equal(sentLog.detail.sentWidth,180);assert.equal(sentLog.detail.sentHeight,320);
+  assert.equal(sentLog.detail.acceptedWidth,180);assert.equal(sentLog.detail.acceptedHeight,320);
+  assert.equal(sentLog.detail.acceptedThumbWidth,180);assert.equal(sentLog.detail.acceptedThumbHeight,320);
+});
+
+test('multi-part LIVE videos use broker-valid thumb0/thumb1 names and retry instead of sending naked video on probe timeout', async t => {
+  const { validAttachmentName } = await import('../../src/telegram/telegram-delivery-broker.mjs');
+  const f = fixture(t), s = f.settings;
+  applyUpdate(s, msg(1, 100, '/ttadd alice'), 1000);
+  const parts = ['tiktok/alice/live/part1.mp4', 'tiktok/alice/live/part2.mp4'];
+  for (const relative of parts) {
+    const filename = path.join(f.root, relative);
+    fs.mkdirSync(path.dirname(filename), { recursive: true });
+    fs.writeFileSync(filename, Buffer.alloc(4096));
+  }
+  atomic(path.join(f.stateDir, 'tiktok/events', '2'.repeat(64) + '.json'), {
+    username: 'alice', kind: 'video', at: 2000, text: 'live parts', files: parts,
+    recipients: [{ userId: '100', generation: s.users['100'].tiktokTargets.alice.generation }],
+  });
+  let probeCalls = 0;
+  const calls = [], logs = [];
+  const client = { call: async (method, body, opts) => { opts.beforeRequest?.(); calls.push({ method, body, files: opts.files }); return body.media.map((_, i) => ({ message_id: i + 1, video: { width: 640, height: 1280 } })); } };
+  const delivery = new TikTokDelivery({
+    ...f, settings: () => s, log: (event, detail) => logs.push({ event, detail }),
+    probe: async (_filename, opts) => {
+      probeCalls++;
+      if (probeCalls === 1) { opts?.onError?.({ timedOut: true, reason: 'TIMEOUT', elapsedMs: 30000 }); return null; }
+      return { width: 640, height: 1280, duration: 120 };
+    },
+    preview: async () => Buffer.from([255, 216, 255, 217]),
+  });
+  assert.equal(await delivery.drain(client, { lane: 'video' }), false);
+  assert.equal(calls.length, 0);
+  assert.ok(logs.some(entry => entry.event === 'TIKTOK_VIDEO_PROBE_FAILED' && entry.detail.timedOut === true));
+  for (const entry of Object.values(delivery.state.receipts)) entry.retryAt = 0;
+  assert.equal(await delivery.drain(client, { lane: 'video' }), true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'sendMediaGroup');
+  assert.deepEqual(calls[0].body.media.map(m => m.thumbnail), ['attach://thumb0', 'attach://thumb1']);
+  assert.ok(calls[0].body.media.every(m => m.cover === undefined));
+  assert.deepEqual(calls[0].files.map(file => file.name), ['thumb0', 'thumb1']);
+  assert.ok(calls[0].files.every(file => validAttachmentName(file.name)));
 });
 
 test('plain download failure notices remain visible', async t => {
@@ -218,7 +264,7 @@ test('plain download failure notices remain visible', async t => {
   assert.deepEqual(calls,[['sendMessage','download failed']]);
 });
 
-test('TikTok content video sends probed portrait/landscape dimensions, thumbnail and cover', async t => {
+test('TikTok content video sends probed portrait/landscape dimensions and thumbnail without cover', async t => {
   const f = fixture(t), s = f.settings;
   applyUpdate(s, msg(1, 100, '/ttadd alice'), 1000);
   const recipients = [{ userId: '100', generation: s.users['100'].tiktokTargets.alice.generation }];
@@ -244,9 +290,9 @@ test('TikTok content video sends probed portrait/landscape dimensions, thumbnail
   assert.equal(calls[0].body.width, 720);
   assert.equal(calls[0].body.height, 1280);
   assert.equal(calls[0].body.duration, 25);
-  assert.equal(calls[0].body.thumbnail, 'attach://thumbnail');
-  assert.equal(calls[0].body.cover, 'attach://cover0');
-  assert.equal(calls[0].files.length, 2);
+  assert.equal(calls[0].body.thumbnail, 'attach://thumb0');
+  assert.equal(calls[0].body.cover, undefined);
+  assert.equal(calls[0].files.length, 1);
 });
 
 test('TikTok content splits captions over 1024 chars and sends remaining text after media without losing links', async () => {

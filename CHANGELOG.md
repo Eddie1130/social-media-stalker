@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-04｜修正 TikTok 直播錄影上傳 Telegram 影片比例壓扁與多段縮圖命名問題
+
+- **拉長探測與縮圖超時並改為超時重試**：於 `src/shared/video-attributes.mjs` 將 `ffprobe`／`ffmpeg` 預設超時由 10s／15s 提升至 30s／60s（解決大檔冷快取與磁碟高負載時逾時並靜默回傳 `null`、導致裸送無寬高影片被 Telegram 壓扁的問題），縮圖改為優先擷取 `-ss 1`（長度不足或無效時自動回退第 0 幀）並回報安全錯誤碼與耗時。
+- **對齊 TikTok `sendVideo` 參數與修正多段縮圖命名**：於 `src/tiktok/tiktok-delivery.mjs` 移除多餘的 `cover` 欄位、統一以 `attach://thumb{index}` 附加等比例 JPEG 縮圖（同步修正多段 LIVE 錄影產生 `thumbnail1` 被 `telegram-delivery-broker.mjs` 拒收的缺陷）；當 `ffprobe` 或縮圖擷取發生超時時改為排程重試（最多 3 次）而非裸送無寬高影片。
+- **補齊 Telegram 影片接受維度日誌**：擴充 `src/x/x-delivery.mjs` 的 `send()` 回呼並在 `src/tiktok/tiktok-delivery.mjs` 記錄 `TIKTOK_VIDEO_PROBE_FAILED`、`TIKTOK_VIDEO_PREVIEW_FAILED` 與 `TIKTOK_VIDEO_SENT`（記錄送出與 Telegram 回應實際接受的 `width`/`height`/`duration` 與縮圖尺寸，不含敏感資料）。
+- **測試與文件**：更新 `test/node/tiktok.test.mjs`、`test/node/video-attributes.test.mjs` 與 `docs/architecture/telegram-message-formats.md`。
+
 ## 2026-12-03｜Instagram 與 X 封存增強（Reels、頭像版本追蹤、內嵌過濾、ALT 補抓與端點冷卻保留）
 
 - **Instagram 獨立 Reels 分頁自動掃描**：

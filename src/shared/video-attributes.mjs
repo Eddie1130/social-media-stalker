@@ -4,6 +4,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const run = promisify(execFile);
+export const DEFAULT_PROBE_TIMEOUT_MS = 30000;
+export const DEFAULT_PREVIEW_TIMEOUT_MS = 60000;
+
+function mediaToolError(error) {
+  const timedOut = Boolean(error?.killed || error?.signal === 'SIGTERM' || error?.code === 'ETIMEDOUT');
+  const reason = timedOut ? 'TIMEOUT'
+    : typeof error?.code === 'string' && /^[A-Z0-9_]+$/.test(error.code) ? error.code
+      : Number.isInteger(error?.code) ? `EXIT_${error.code}` : 'TOOL_FAILED';
+  return { timedOut, reason };
+}
 
 export function validMediaDimensions(width, height) {
   return Number.isInteger(width) && Number.isInteger(height) && width > 0 && height > 0 && width <= 32768 && height <= 32768;
@@ -128,16 +138,20 @@ export function displayAttributes(data) {
   return attributes;
 }
 
-export async function videoAttributes(filename) {
+export async function videoAttributes(filename, { timeoutMs = DEFAULT_PROBE_TIMEOUT_MS, onError } = {}) {
+  const started = Date.now();
   try {
     const { stdout } = await run('ffprobe', [
       '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov',
       '-select_streams', 'v:0', '-show_entries',
       'stream=width,height,sample_aspect_ratio,duration:stream_tags=rotate:stream_side_data=rotation:format=duration',
       '-of', 'json', path.resolve(filename),
-    ], { timeout: 10000, maxBuffer: 256 * 1024, encoding: 'utf8' });
-    return displayAttributes(JSON.parse(stdout));
-  } catch {
+    ], { timeout: timeoutMs, maxBuffer: 256 * 1024, encoding: 'utf8' });
+    const attributes = displayAttributes(JSON.parse(stdout));
+    if (!attributes) onError?.({ timedOut: false, reason: 'INVALID_ATTRIBUTES', elapsedMs: Date.now() - started });
+    return attributes;
+  } catch (error) {
+    onError?.({ ...mediaToolError(error), elapsedMs: Date.now() - started });
     return null;
   }
 }
@@ -147,19 +161,34 @@ export function previewSize({ width, height }) {
   return { width: Math.max(1, Math.round(width * factor)), height: Math.max(1, Math.round(height * factor)) };
 }
 
+function validJpegPreview(buffer) {
+  return Boolean(buffer && buffer.length >= 4 && buffer.length < 200000 && buffer[0] === 255 && buffer[1] === 216 && buffer.at(-2) === 255 && buffer.at(-1) === 217);
+}
+
 // Render an upright JPEG with square pixels; never crop or alter the video.
-export async function videoPreview(filename, attributes) {
-  try {
-    const size = previewSize(attributes);
-    const { stdout } = await run('ffmpeg', [
-      '-v', 'error', '-nostdin', '-threads', '1', '-protocol_whitelist', 'file', '-f', 'mov',
-      '-i', path.resolve(filename), '-map', '0:v:0', '-frames:v', '1', '-an',
-      '-vf', `scale=${size.width}:${size.height},setsar=1`,
-      '-threads', '1', '-c:v', 'mjpeg', '-q:v', '3', '-f', 'image2pipe', 'pipe:1',
-    ], { timeout: 15000, maxBuffer: 256 * 1024, encoding: 'buffer' });
-    if (stdout.length < 4 || stdout.length >= 200000 || stdout[0] !== 255 || stdout[1] !== 216 || stdout.at(-2) !== 255 || stdout.at(-1) !== 217) return null;
-    return stdout;
-  } catch {
-    return null;
+export async function videoPreview(filename, attributes, { timeoutMs = DEFAULT_PREVIEW_TIMEOUT_MS, onError } = {}) {
+  const started = Date.now();
+  const size = previewSize(attributes);
+  const resolved = path.resolve(filename);
+  const offsets = Number.isFinite(attributes?.duration) && attributes.duration >= 2 ? ['1', null] : [null];
+  let lastError = { timedOut: false, reason: 'INVALID_PREVIEW' };
+  for (const offset of offsets) {
+    try {
+      const args = [
+        '-v', 'error', '-nostdin', '-threads', '1', '-protocol_whitelist', 'file', '-f', 'mov',
+        ...(offset ? ['-ss', offset] : []),
+        '-i', resolved, '-map', '0:v:0', '-frames:v', '1', '-an',
+        '-vf', `scale=${size.width}:${size.height},setsar=1`,
+        '-threads', '1', '-c:v', 'mjpeg', '-q:v', '3', '-f', 'image2pipe', 'pipe:1',
+      ];
+      const { stdout } = await run('ffmpeg', args, { timeout: timeoutMs, maxBuffer: 256 * 1024, encoding: 'buffer' });
+      if (validJpegPreview(stdout)) return stdout;
+      lastError = { timedOut: false, reason: 'INVALID_PREVIEW' };
+    } catch (error) {
+      lastError = mediaToolError(error);
+      if (lastError.timedOut) break;
+    }
   }
+  onError?.({ ...lastError, elapsedMs: Date.now() - started });
+  return null;
 }

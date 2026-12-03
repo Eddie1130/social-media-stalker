@@ -30,20 +30,49 @@ export class TikTokDelivery extends XDelivery {
     this.probe = options.probe || videoAttributes;
     this.preview = options.preview || videoPreview;
   }
-  async enrichVideo(item, index, files) {
+  async enrichVideo(item, index, files, { kind = 'video' } = {}) {
     const media = item.video || item.media;
-    if (typeof media !== 'string' || !media.startsWith('file://')) return;
+    if (typeof media !== 'string' || !media.startsWith('file://')) return { ok: true, retryable: false };
     const filename = fileURLToPath(media);
-    const attributes = await this.probe(filename);
-    if (!attributes) return;
+    let probeError = null;
+    const attributes = await this.probe(filename, { onError: error => { probeError = error; } });
+    if (!attributes) {
+      if (probeError) this.log('TIKTOK_VIDEO_PROBE_FAILED', { kind, reason: probeError.reason, timedOut: probeError.timedOut, elapsedMs: probeError.elapsedMs });
+      return { ok: false, retryable: Boolean(probeError?.timedOut) };
+    }
     Object.assign(item, attributes);
-    const preview = await this.preview(filename, attributes);
-    if (!preview) return;
+    let previewError = null;
+    const preview = await this.preview(filename, attributes, { onError: error => { previewError = error; } });
+    if (!preview) {
+      if (previewError) this.log('TIKTOK_VIDEO_PREVIEW_FAILED', { kind, reason: previewError.reason, timedOut: previewError.timedOut, elapsedMs: previewError.elapsedMs });
+      return { ok: true, hasThumbnail: false, retryable: Boolean(previewError?.timedOut) };
+    }
     const blob = new Blob([preview], { type: 'image/jpeg' });
-    for (const field of ['thumbnail', 'cover']) {
-      const name = field === 'thumbnail' && index === 0 ? field : field + index;
-      files.push({ name, blob, filename: field + '.jpg' });
-      item[field] = 'attach://' + name;
+    const name = 'thumb' + index;
+    files.push({ name, blob, filename: 'thumbnail.jpg' });
+    item.thumbnail = 'attach://' + name;
+    return { ok: true, hasThumbnail: true, retryable: false };
+  }
+  logVideoReceipts(kind, method, body, receipts) {
+    const sentItems = method === 'sendVideo' ? [body] : method === 'sendMediaGroup' && Array.isArray(body.media) ? body.media : [];
+    for (let idx = 0; idx < sentItems.length; idx++) {
+      const sent = sentItems[idx];
+      if (method === 'sendMediaGroup' && sent?.type !== 'video') continue;
+      const accepted = receipts[idx]?.video;
+      const acceptedThumb = accepted?.thumbnail || accepted?.thumb;
+      this.log('TIKTOK_VIDEO_SENT', {
+        kind,
+        method,
+        sentWidth: sent.width ?? null,
+        sentHeight: sent.height ?? null,
+        sentDuration: sent.duration ?? null,
+        hasThumbnail: Boolean(sent.thumbnail),
+        acceptedWidth: accepted?.width ?? null,
+        acceptedHeight: accepted?.height ?? null,
+        acceptedDuration: accepted?.duration ?? null,
+        acceptedThumbWidth: acceptedThumb?.width ?? null,
+        acceptedThumbHeight: acceptedThumb?.height ?? null,
+      });
     }
   }
   eligible(event, recipient) {
@@ -104,6 +133,7 @@ export class TikTokDelivery extends XDelivery {
         for (let i = entry.nextGroup; i < items.length && !stopping(); i++) {
           if (event.kind === 'video' && !items[i]) { entry.nextGroup = i + 1; this.persist(); continue; }
           let files = [];
+          let retryableEnrichFailure = false;
           let body = { chat_id: recipient.userId, text: event.text }, method = 'sendMessage';
           if (content) {
             method = items[i].method;
@@ -112,10 +142,14 @@ export class TikTokDelivery extends XDelivery {
               const fallback = asDocuments(method, body);
               if (fallback) { method = fallback.method; body = fallback.body; }
             } else if (method === 'sendVideo') {
-              await this.enrichVideo(body, 0, files);
+              const enriched = await this.enrichVideo(body, 0, files, { kind: event.kind });
+              if (enriched.retryable) retryableEnrichFailure = true;
             } else if (method === 'sendMediaGroup' && Array.isArray(body.media)) {
               for (const [index, item] of body.media.entries()) {
-                if (item.type === 'video') await this.enrichVideo(item, index, files);
+                if (item.type === 'video') {
+                  const enriched = await this.enrichVideo(item, index, files, { kind: event.kind });
+                  if (enriched.retryable) retryableEnrichFailure = true;
+                }
               }
             }
           }
@@ -128,7 +162,8 @@ export class TikTokDelivery extends XDelivery {
               if (!filename.startsWith(root + path.sep) || !fs.statSync(filename).isFile() || fs.statSync(filename).size > 2_000_000_000) throw Error('TIKTOK_FILE_INVALID');
               const item = {type:'video', media:'file://' + filename, supports_streaming:true};
               if (i === 1 && index === 0) item.caption = (event.text || `🎥 TikTok LIVE recording\n${path.basename(filename)}`).slice(0,1024);
-              await this.enrichVideo(item, index, files);
+              const enriched = await this.enrichVideo(item, index, files, { kind: event.kind });
+              if (enriched.retryable) retryableEnrichFailure = true;
               media.push(item);
             }
             if (media.length === 1) {
@@ -139,7 +174,19 @@ export class TikTokDelivery extends XDelivery {
             }
             i += group.length - 1;
           }
-          const outcome = await this.send(client, entry, method, body, files, method === 'sendMediaGroup' ? body.media.length : 1, () => this.eligible(event, recipient));
+          if (retryableEnrichFailure && entry.failures < 3) {
+            entry.failures++;
+            entry.retryAt = Date.now() + 15000;
+            this.persist();
+            ok = false;
+            break;
+          }
+          const outcome = await this.send(
+            client, entry, method, body, files,
+            method === 'sendMediaGroup' ? body.media.length : 1,
+            () => this.eligible(event, recipient),
+            receipts => this.logVideoReceipts(event.kind, method, body, receipts),
+          );
           if (outcome === 'rejected' && content && !entry.documents && asDocuments(method, body)) {
             entry.documents = true; delete entry.retryAt; delete entry.localError; this.persist();
             i--; continue;

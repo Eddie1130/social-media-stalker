@@ -236,19 +236,20 @@ flowchart TD
     ImgCheck -->|"是"| SendPhoto["以 sendPhoto / 相簿 photo 傳送"]
     ImgCheck -->|"否"| SendDoc["自動降級為 sendDocument<br/>保留原始解析度與順序"]
 
-    Kind -->|"影片"| VidProbe["videoAttributes() + videoPreview()<br/>ffprobe 計算 SAR 與 90°/270° 旋轉<br/>擷取等比例 JPEG thumbnail 與 cover"]
+    Kind -->|"影片"| VidProbe["videoAttributes() + videoPreview()<br/>ffprobe 計算 SAR 與 90°/270° 旋轉（30s）<br/>擷取等比例 JPEG thumbnail（60s，優先 -ss 1）"]
     VidProbe --> VidOk{"探測與預覽<br/>產生成功？"}
-    VidOk -->|"是"| SendVid["以 sendVideo / 相簿 video 傳送<br/>附帶 width、height、duration、cover"]
+    VidOk -->|"是"| SendVid["以 sendVideo / 相簿 video 傳送<br/>附帶 width、height、duration、thumbnail"]
+    VidOk -->|"超時"| RetryVid["記錄錯誤並延後重試<br/>避免裸送無寬高影片"]
     VidOk -->|"否"| SendDoc
     SendPhoto & SendVid --> Api400{"Telegram 回傳<br/>400 格式拒收？"}
     Api400 -->|"是"| SendDoc
-    Api400 -->|"否"| Done["傳送完成"]
+    Api400 -->|"否"| Done["傳送完成並記錄 Telegram 接受維度"]
 ```
 
 | 平台與管線 | 影片處理 | 圖片處理 |
 | :--- | :--- | :--- |
-| **TikTok Content**<br>(`src/tiktok/tiktok-delivery.mjs`, `src/tiktok/tiktok-content-files.mjs`) | 透過 `src/shared/video-attributes.mjs` 寫入 `width`、`height`、`duration` 並產生等比例 JPEG `thumbnail` 與 `cover`；遭 Telegram 400 拒收時自動降級為 `document`。 | 解析 PNG、JPEG（含 EXIF Orientation 5–8 寬高互換）與 WebP（VP8 / VP8L / VP8X）；不符大小或比例限制時改走 `document`。 |
-| **TikTok LIVE**<br>(`src/tiktok/tiktok-delivery.mjs`) | 同上，對所有 LIVE 錄影檔探測真實顯示寬高與時長，並附帶等比例 `thumbnail` 與 `cover`。 | — |
+| **TikTok Content**<br>(`src/tiktok/tiktok-delivery.mjs`, `src/tiktok/tiktok-content-files.mjs`) | 透過 `src/shared/video-attributes.mjs` 寫入 `width`、`height`、`duration` 並產生等比例 JPEG `thumbnail`（`attach://thumb{index}`，不附加 `cover`）；探測／縮圖超時時延後重試避免裸送，遭 Telegram 400 拒收時自動降級為 `document`，送出後記錄 Telegram 回傳接受維度。 | 解析 PNG、JPEG（含 EXIF Orientation 5–8 寬高互換）與 WebP（VP8 / VP8L / VP8X）；不符大小或比例限制時改走 `document`。 |
+| **TikTok LIVE**<br>(`src/tiktok/tiktok-delivery.mjs`) | 同上，對所有單段與多段 LIVE 錄影檔探測真實顯示寬高與時長（30s 超時），擷取 `-ss 1`（備援第 0 幀）等比例 JPEG `thumbnail`（`thumb0`、`thumb1`…，60s 超時），超時自動重試不裸送並於送出後核對記錄 Telegram 接受的寬高與縮圖尺寸。 | — |
 | **X / Twitter（自動與手動）**<br>(`src/x/x-delivery.mjs`, `src/instagram/manual-delivery.mjs`) | 透過 `ManualDelivery.prototype.upload` 執行 `videoAttributes()` 與 `videoPreview()`；探測失敗或遭拒時整組降級為 `document`。 | `albumPlan()` 優先讀取本機檔真實 `imageDimensions()`（含 EXIF Orientation）並套用 `photoFitsTelegram()` 判定 `photo` 或 `document`。 |
 | **Instagram 手動下載**<br>(`src/instagram/manual-delivery.mjs`) | 同 X，使用 `videoAttributes()` 與 `videoPreview()` 傳送正確比例影片與封面。 | 同 X，`albumPlan()` 依本機檔真實顯示尺寸與比例決定 `photo` 或 `document`，支援 400 降級為 `document`。 |
 | **Instagram 自動監控**<br>(`src/instagram/story-media.mjs`, `src/instagram/catalog-api.mjs`, `src/instagram/catalog-watch.mjs`, `src/telegram/telegram-delivery.mjs`) | 保留來源 API 的有效正整數 `width` 與 `height`（`1..32768`），並透過 `sendVideo` / `sendMediaGroup` 透傳給 Telegram。 | 直接傳送經 CDN 白名單驗證的圖片 URL。 |
