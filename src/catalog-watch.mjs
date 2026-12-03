@@ -14,6 +14,8 @@ import { atomic } from './error-monitor.mjs';
 import { downloadStory, archiveReason } from './story-archive.mjs';
 import { formatJST } from './time-jst.mjs';
 import { validMediaUrl } from './story-media.mjs';
+import { splitCaption } from './telegram-text.mjs';
+import { validMediaDimensions } from './video-attributes.mjs';
 import { checkpointRequired, sessionInvalid } from './targets.mjs';
 import { idOK, highlightId } from './catalog-api.mjs';
 
@@ -224,19 +226,26 @@ export class CatalogWatcher {
         if(signal.aborted||shouldYield()||Date.now()-started>=90000||tgBlocked||sends>=5)break;
         const batch=group.slice(offset,offset+10),asset=batch[0];
         const isPost=asset.kind==='post';
-        const label=isPost?`[Instagram Post] ${asset.parent}`:`IG 精選：${asset.title}`;
-        const text=asset.kind==='post'?this.state.captions[asset.parent]?.text||'':'';
-        const link=asset.code?`https://www.instagram.com/p/${asset.code}/`:'';
-        const caption=[`@${this.username}`,label,...(isPost?[formatJST((this.state.posts.records[asset.parent].takenAt ?? asset.takenAt)*1000),text,link]:[dateJST(asset.takenAt),link])].filter(Boolean).join('\n');
+        const label=isPost?'[Instagram Post]':'[Instagram Highlight]';
+        const takenAt=isPost?(this.state.posts.records[asset.parent].takenAt ?? asset.takenAt):asset.takenAt;
+        const time=Number.isFinite(takenAt)&&takenAt>0?formatJST(takenAt*1000):'Published: Unknown';
+        const text=isPost?this.state.captions[asset.parent]?.text||'':asset.title?`Highlight: ${asset.title}`:'';
+        const link=isPost?(asset.code?`https://www.instagram.com/p/${asset.code}/`:''):`https://www.instagram.com/stories/highlights/${asset.parent}/`;
+        const caption=[`@${this.username}`,label,asset.parent,time,text,link].filter(Boolean).join('\n');
+        const {caption:mediaCaption,tail:captionTail}=splitCaption(caption);
         const captionSent=asset.kind==='post'&&Object.values(this.state.assets).some(a=>a.kind==='post'&&a.parent===asset.parent&&a.telegramDone);
-        const media=batch.map((a,index)=>({type:a.mediaType===2?'video':'photo',media:a.mediaUrl,
-          ...(a.mediaType===2?{supports_streaming:true}:{}),...(!captionSent&&index===0?{caption:[...caption].slice(0,900).join('')}:{})}));
+        const media=batch.map((a,index)=>{
+          const dims=a.mediaType===2&&validMediaDimensions(a.width,a.height)?{width:a.width,height:a.height}:{};
+          return {type:a.mediaType===2?'video':'photo',media:a.mediaUrl,
+            ...(a.mediaType===2?{supports_streaming:true,...dims}:{}),...(!captionSent&&index===0?{caption:mediaCaption}:{})};
+        });
         const method=media.length>1?'sendMediaGroup':asset.mediaType===2?'sendVideo':'sendPhoto';
-        const body=media.length>1?{media}:{[media[0].type]:media[0].media,...(media[0].caption!==undefined?{caption:media[0].caption}:{}),...(asset.mediaType===2?{supports_streaming:true}:{})};
+        const firstDims=asset.mediaType===2&&validMediaDimensions(asset.width,asset.height)?{width:asset.width,height:asset.height}:{};
+        const body=media.length>1?{media}:{[media[0].type]:media[0].media,...(media[0].caption!==undefined?{caption:media[0].caption}:{}),...(asset.mediaType===2?{supports_streaming:true,...firstDims}:{})};
         const ids=batch.map(a=>a.key),id=batch.length>1?`${asset.kind}:${asset.parent}:album:${batch.map(a=>a.id).join('-')}`:asset.key;
         for(const a of batch)this.log('CATALOG_TELEGRAM_STARTED',{key:a.key});
         let sent=false;sends++;
-        try{await sendTelegram(method,body,{id,ids,...(asset.kind==='post'?{postId:asset.parent,postOrder:this.state.posts.records[asset.parent].parts[asset.id]}:{}),kind:asset.kind==='post'?'post':'highlight',detectedAt:Math.min(...batch.map(a=>a.detectedAt)),publishedAt:asset.takenAt*1000,publishedTimes:batch.map(a=>a.takenAt*1000)});sent=true;}
+        try{await sendTelegram(method,body,{id,ids,...(asset.kind==='post'?{postId:asset.parent,postOrder:this.state.posts.records[asset.parent].parts[asset.id]}:{}),...(!captionSent&&captionTail.length?{captionTail}:{}),kind:asset.kind==='post'?'post':'highlight',detectedAt:Math.min(...batch.map(a=>a.detectedAt)),publishedAt:asset.takenAt*1000,publishedTimes:batch.map(a=>a.takenAt*1000)});sent=true;}
         catch(e){if(!e.message?.startsWith('TELEGRAM_'))throw e;ok=false;const reason=/^TELEGRAM_[A-Z0-9_]+$/.test(e.message)?e.message:'CATALOG_TELEGRAM_ERROR';for(const a of batch)this.log('CATALOG_TELEGRAM_RETRY',{key:a.key,reason});if(/_(401|403|429)$/.test(reason)||reason==='TELEGRAM_RETRY_WAIT')tgBlocked=true;}
         for(const a of batch){if(sent)a.telegramDone=true;a.lastAttemptAt=Date.now();}
         await this.persistAsync();

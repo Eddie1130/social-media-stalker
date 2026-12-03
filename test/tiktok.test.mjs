@@ -217,3 +217,44 @@ test('plain download failure notices remain visible', async t => {
   assert.equal(await new TikTokDelivery({...f,settings:()=>s}).drain(client),true);
   assert.deepEqual(calls,[['sendMessage','download failed']]);
 });
+
+test('TikTok content video sends probed portrait/landscape dimensions, thumbnail and cover', async t => {
+  const f = fixture(t), s = f.settings;
+  applyUpdate(s, msg(1, 100, '/ttadd alice'), 1000);
+  const recipients = [{ userId: '100', generation: s.users['100'].tiktokTargets.alice.generation }];
+  const relative = 'tiktok/alice/reposts/7400000000000000001/01.mp4';
+  const filename = path.join(f.root, relative);
+  fs.mkdirSync(path.dirname(filename), { recursive: true });
+  fs.writeFileSync(filename, Buffer.alloc(4096));
+  const text = '@alice\n[TikTok Repost]\n7400000000000000001\nCaptured: 2026-10-16 02:00:00 JST\nAuthor: @bob\nhttps://www.tiktok.com/@bob/video/7400000000000000001';
+  atomic(path.join(f.stateDir, 'tiktok/events', '1'.repeat(64) + '.json'), {
+    username: 'alice', kind: 'repost', at: 2000, text, mediaCaption: text,
+    files: [relative], recipients,
+  });
+  const calls = [];
+  const client = { call: async (method, body, opts) => { opts.beforeRequest?.(); calls.push({ method, body, files: opts.files }); return { message_id: 1 }; } };
+  const delivery = new TikTokDelivery({
+    ...f, settings: () => s,
+    probe: async () => ({ width: 720, height: 1280, duration: 25 }),
+    preview: async () => Buffer.from([255, 216, 255, 217]),
+  });
+  assert.equal(await delivery.drain(client, { lane: 'content' }), true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'sendVideo');
+  assert.equal(calls[0].body.width, 720);
+  assert.equal(calls[0].body.height, 1280);
+  assert.equal(calls[0].body.duration, 25);
+  assert.equal(calls[0].body.thumbnail, 'attach://thumbnail');
+  assert.equal(calls[0].body.cover, 'attach://cover0');
+  assert.equal(calls[0].files.length, 2);
+});
+
+test('TikTok content splits captions over 1024 chars and sends remaining text after media without losing links', async () => {
+  const { tikTokContentPlan } = await import('../src/tiktok-content-files.mjs');
+  const full = '@alice\n[TikTok Post]\n123\n2026-10-16 01:00:00 JST\n' + '字'.repeat(1300) + '\nhttps://www.tiktok.com/@alice/video/123';
+  const actions = tikTokContentPlan({ username: 'alice', kind: 'post', text: full, mediaCaption: full, files: ['tiktok/alice/posts/123/01.mp4'] });
+  assert.deepEqual(actions.map(a => a.method), ['sendVideo', 'sendMessage']);
+  assert.ok(actions[0].body.caption.length <= 1024);
+  assert.equal(actions[0].body.caption + actions[1].body.text, full);
+  assert.ok(actions[1].body.text.endsWith('https://www.tiktok.com/@alice/video/123'));
+});

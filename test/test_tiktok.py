@@ -35,7 +35,9 @@ class TikTokWorkerTests(unittest.TestCase):
 
     def test_live_message_uses_room_id_and_jst(self):
         self.assertEqual(w.live_message('alice', '123', 57600000),
-                         '@alice\n[TikTok Live] 123\n1970-01-02 01:00:00 JST')
+                         '@alice\n[TikTok Live]\n123\n1970-01-02 01:00:00 JST\nhttps://www.tiktok.com/@alice/live')
+        self.assertEqual(w.live_message('alice', '123', 57600000, recording=True),
+                         '@alice\n[TikTok Live Recording]\n123\n1970-01-02 01:00:00 JST\nhttps://www.tiktok.com/@alice/live')
 
     def test_cookie_dictionary_and_browser_array_without_exposing_values(self):
         file = self.root / 'cookies.json'
@@ -61,7 +63,7 @@ class TikTokWorkerTests(unittest.TestCase):
         self.assertFalse(source.exists())
         event = next(e for e in (json.loads(p.read_text()) for p in (w.STATE / 'events').glob('*.json')) if e['kind'] == 'video')
         self.assertEqual(event['kind'], 'video')
-        self.assertEqual(event['text'], '@alice\n[TikTok Live] —\n1970-01-01 09:00:01 JST')
+        self.assertEqual(event['text'], '@alice\n[TikTok Live]\n—\n1970-01-01 09:00:01 JST\nhttps://www.tiktok.com/@alice/live')
         self.assertEqual(event['files'], [str(dest.relative_to(w.ROOT))])
 
     @unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg unavailable')

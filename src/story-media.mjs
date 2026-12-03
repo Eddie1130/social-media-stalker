@@ -1,4 +1,5 @@
 import { formatJST } from './time-jst.mjs';
+import { validMediaDimensions } from './video-attributes.mjs';
 export function mediaFailureReason(error) {
   const message = error?.message || '';
   // Keep only machine-readable fetch errors; never include paths or signed URLs.
@@ -33,10 +34,14 @@ export function buildMediaResult(items, targetUserId, username, reelId) {
 }
 export function mediaRequest(story, chatId) {
   if (!validMediaUrl(story.mediaUrl)) throw new Error('MEDIA_INVALID_URL');
-  const iso = Number.isFinite(story.takenAt) ? formatJST(story.takenAt * 1000) : '發佈時間未知';
-  const caption = [`@${story.username}`, story.id ? `[Instagram Story] ${story.id}` : '[Instagram Story]', iso].join('\n');
+  const iso = Number.isFinite(story.takenAt) ? formatJST(story.takenAt * 1000) : 'Published: Unknown';
+  const storyPk = story.id ? String(story.id).split('_')[0] : '';
+  const link = story.username && storyPk ? `https://www.instagram.com/stories/${story.username}/${storyPk}/` : '';
+  const caption = [`@${story.username}`, '[Instagram Story]', story.id || '', iso, link].filter(Boolean).join('\n');
+  const dimensions = story.mediaType === 2 && validMediaDimensions(story.width, story.height)
+    ? { width: story.width, height: story.height } : {};
   return story.mediaType === 2
-    ? { method: 'sendVideo', body: { chat_id: chatId, video: story.mediaUrl, caption, supports_streaming: true } }
+    ? { method: 'sendVideo', body: { chat_id: chatId, video: story.mediaUrl, caption, supports_streaming: true, ...dimensions } }
     : { method: 'sendPhoto', body: { chat_id: chatId, photo: story.mediaUrl, caption } };
 }
 export function enqueue(state, media, now = Date.now()) {

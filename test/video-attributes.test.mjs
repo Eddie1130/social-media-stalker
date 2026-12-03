@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { displayAttributes, videoAttributes, previewSize, videoPreview } from '../src/video-attributes.mjs';
+import { displayAttributes, videoAttributes, previewSize, videoPreview, parseImageDimensions, photoFitsTelegram } from '../src/video-attributes.mjs';
 import { ManualDelivery } from '../src/manual-delivery.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -62,4 +62,37 @@ test('failed preview extraction preserves files by sending the original group as
   assert.deepEqual(upload.body.media.map(m => m.type), ['document', 'document']);
   assert.equal(upload.files.length, 2);
   assert.equal(await videoPreview('/nonexistent/local-video.mp4', { width: 720, height: 1280 }), null);
+});
+
+test('image dimension parser handles PNG, JPEG with EXIF orientation and WebP ratios', () => {
+  const png = Buffer.alloc(24);
+  Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png);
+  png.writeUInt32BE(1920, 16); png.writeUInt32BE(1080, 20);
+  assert.deepEqual(parseImageDimensions(png), { width: 1920, height: 1080 });
+  assert.equal(photoFitsTelegram(500_000, parseImageDimensions(png)), true);
+
+  // JPEG with APP1 EXIF Orientation=6 (90 deg rotation) + SOF0 1920x1080 -> display 1080x1920 (9:16)
+  const exifPayload = Buffer.alloc(32);
+  exifPayload.write('Exif\0\0', 0, 'ascii');
+  exifPayload.write('II', 6, 'ascii');
+  exifPayload.writeUInt16LE(42, 8);
+  exifPayload.writeUInt32LE(8, 10);
+  exifPayload.writeUInt16LE(1, 14);
+  exifPayload.writeUInt16LE(0x0112, 16);
+  exifPayload.writeUInt16LE(3, 18);
+  exifPayload.writeUInt32LE(1, 20);
+  exifPayload.writeUInt16LE(6, 24);
+  const app1 = Buffer.concat([Buffer.from([0xff, 0xe1]), Buffer.from([(exifPayload.length + 2) >> 8, (exifPayload.length + 2) & 0xff]), exifPayload]);
+  const sof0 = Buffer.from([0xff, 0xc0, 0x00, 0x0b, 0x08, 0x04, 0x38, 0x07, 0x80, 0x01, 0x01, 0x11, 0x00]); // h=1080, w=1920
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8]), app1, sof0]);
+  assert.deepEqual(parseImageDimensions(jpeg), { width: 1080, height: 1920 });
+
+  // WebP VP8X 720x1280
+  const webp = Buffer.alloc(30);
+  webp.write('RIFF', 0, 'ascii'); webp.write('WEBP', 8, 'ascii'); webp.write('VP8X', 12, 'ascii');
+  const w = 720 - 1, h = 1280 - 1;
+  webp[24] = w & 0xff; webp[25] = (w >> 8) & 0xff; webp[26] = (w >> 16) & 0xff;
+  webp[27] = h & 0xff; webp[28] = (h >> 8) & 0xff; webp[29] = (h >> 16) & 0xff;
+  assert.deepEqual(parseImageDimensions(webp), { width: 720, height: 1280 });
+  assert.equal(photoFitsTelegram(500_000, { width: 100, height: 2500 }), false);
 });

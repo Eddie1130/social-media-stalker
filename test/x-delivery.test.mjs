@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { XDelivery, xTextChunks } from '../src/x-delivery.mjs';
+import { XDelivery } from '../src/x-delivery.mjs';
+import { textChunks } from '../src/telegram-text.mjs';
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'x-delivery-'));
@@ -184,7 +185,9 @@ test('manual albums carry one caption and keep long text without duplication', a
   await delivery.drain(f.client);
   assert.deepEqual(f.calls.map(c=>c.method),['sendMediaGroup','sendPhoto','sendMessage']);
   const caption=f.calls[0].body.media[0].caption,tail=f.calls[2].body.text;
-  assert.ok(caption.length<=1024);assert.equal((caption+tail).match(/字/g).length,1500);assert.ok(tail.endsWith('😀'));
+  assert.ok(caption.length<=1024);assert.equal((caption+tail).match(/字/g).length,1500);
+  assert.ok(caption.startsWith('@alice\n[X/twitter Post]\n123\n'));
+  assert.ok(tail.endsWith(`😀\n${f.event.result.url}`));
   assert.ok(!f.calls[1].body.caption);assert.ok(!f.calls[0].body.media[1].caption);
   await delivery.drain(f.client);assert.equal(f.calls.length,3);
 });
@@ -233,7 +236,7 @@ test('X delivery refuses missing required receipt history and symlink events', a
 });
 
 test('X text chunks preserve emoji surrogate pairs',()=>{
-  const text='a'.repeat(3999)+'😀'+'b'.repeat(10);const chunks=xTextChunks(text);
+  const text='a'.repeat(3999)+'😀'+'b'.repeat(10);const chunks=textChunks(text);
   assert.equal(chunks.join(''),text);assert.ok(chunks.every(c=>c.length<=4000));assert.equal(chunks[1].startsWith('😀'),true);
 });
 
@@ -279,13 +282,15 @@ test('monitored X albums include the post text only in the first media caption',
   await delivery.drain(f.client);assert.equal(f.calls.length,1);
 });
 
-for (const [kind, expected] of [
-  ['post', ['[X/twitter Post] 123', '2026-10-16 01:00:00 JST', 'hello']],
-  ['repost', ['[X/twitter Repost]', '爬取時間：2026-10-16 01:00:00 JST', '原作者 @bob', 'hello', '原文時間：2026-10-16 01:00:00 JST']],
+for (const [kind, expected, publishedAt = 1792080000000] of [
+  ['post', ['[X/twitter Post]', '123', '2026-10-16 01:00:00 JST', 'hello']],
+  ['reply', ['[X/twitter Reply]', '123', '2026-10-16 01:00:00 JST', 'hello']],
+  ['repost', ['[X/twitter Repost]', '123', 'Captured: 2026-10-16 02:00:00 JST', 'Original: 2026-10-16 01:00:00 JST', 'Author: @bob', 'hello']],
+  ['repost', ['[X/twitter Repost]', '123', 'Captured: 2026-10-16 02:00:00 JST', 'Author: @bob', 'hello'], null],
 ]) {
-  test(`X ${kind} notification formats its header and content`, async t => {
+  test(`X ${kind} notification formats its header and content (publishedAt=${publishedAt})`, async t => {
     const f = fixture(t);
-    Object.assign(f.event, { kind, publishedAt: 1792080000000, quote: { author: 'bob', text: 'original' } });
+    Object.assign(f.event, { kind, at: 1792083600000, publishedAt, quote: { author: 'bob', text: 'original' } });
     f.event.result.url = kind === 'repost' ? 'https://x.com/bob/status/123' : 'https://x.com/alice/status/123';
     f.publish();
     assert.equal(await f.delivery().drain(f.client), true);
@@ -300,6 +305,23 @@ test('X quote notification distinguishes the quote from the original post', asyn
     quote: { author: 'bob', statusId: '456', publishedAt: 1792076400000, text: 'original' },
   });
   f.event.result.url = 'https://x.com/alice/status/123';
+  f.publish();
+  assert.equal(await f.delivery().drain(f.client), true);
+  assert.deepEqual(f.calls[0].body.text.split('\n'), [
+    '@alice', '[X/twitter Quote]', '123', '2026-10-16 01:00:00 JST', 'hello', f.event.result.url,
+    '────────────', 'Quote', '@bob', '[X/twitter Post]', '456', '2026-10-16 00:00:00 JST',
+    'original', 'https://x.com/bob/status/456',
+  ]);
+});
+
+test('manual X quote uses the standard quote format', async t => {
+  const f = fixture(t);
+  Object.assign(f.event, {
+    manual: true, userId: '1', requestId: '1-10-0', recipients: f.event.recipients.slice(0, 1),
+    kind: 'quote', publishedAt: 1792080000000,
+    quote: { author: 'bob', statusId: '456', publishedAt: 1792076400000, text: 'original' },
+  });
+  f.settings.xRequests['1-10-0'] = { id: '1-10-0', type: 'manual', userId: '1', username: 'alice', url: f.event.result.url };
   f.publish();
   assert.equal(await f.delivery().drain(f.client), true);
   assert.deepEqual(f.calls[0].body.text.split('\n'), [

@@ -1,8 +1,108 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import fs from 'node:fs';
 import path from 'node:path';
 
 const run = promisify(execFile);
+
+export function validMediaDimensions(width, height) {
+  return Number.isInteger(width) && Number.isInteger(height) && width > 0 && height > 0 && width <= 32768 && height <= 32768;
+}
+
+function exifOrientation(bytes, start, length) {
+  const end = Math.min(bytes.length, start + length);
+  if (end - start < 14 || bytes.toString('ascii', start, start + 6) !== 'Exif\0\0') return 1;
+  const tiff = start + 6;
+  const little = bytes[tiff] === 0x49 && bytes[tiff + 1] === 0x49;
+  const big = bytes[tiff] === 0x4d && bytes[tiff + 1] === 0x4d;
+  if (!little && !big) return 1;
+  const u16 = offset => little ? bytes.readUInt16LE(offset) : bytes.readUInt16BE(offset);
+  const u32 = offset => little ? bytes.readUInt32LE(offset) : bytes.readUInt32BE(offset);
+  if (u16(tiff + 2) !== 42) return 1;
+  const ifd = tiff + u32(tiff + 4);
+  if (ifd + 2 > end) return 1;
+  const count = u16(ifd);
+  for (let i = 0; i < count; i++) {
+    const entry = ifd + 2 + i * 12;
+    if (entry + 12 > end) break;
+    if (u16(entry) === 0x0112) {
+      const value = u16(entry + 8);
+      return value >= 1 && value <= 8 ? value : 1;
+    }
+  }
+  return 1;
+}
+
+// Parse actual display dimensions for PNG, JPEG (including EXIF orientation) and WebP.
+export function parseImageDimensions(bytes) {
+  if (!bytes || bytes.length < 12) return null;
+  if (bytes.length >= 24 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+    const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20);
+    return validMediaDimensions(width, height) ? { width, height } : null;
+  }
+  if (bytes.length >= 30 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') {
+    const chunk = bytes.toString('ascii', 12, 16);
+    if (chunk === 'VP8X') {
+      const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+      const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      return validMediaDimensions(width, height) ? { width, height } : null;
+    }
+    if (chunk === 'VP8 ' && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      const width = bytes.readUInt16LE(26) & 0x3fff, height = bytes.readUInt16LE(28) & 0x3fff;
+      return validMediaDimensions(width, height) ? { width, height } : null;
+    }
+    if (chunk === 'VP8L' && bytes[20] === 0x2f) {
+      const bits = bytes.readUInt32LE(21);
+      const width = (bits & 0x3fff) + 1, height = ((bits >> 14) & 0x3fff) + 1;
+      return validMediaDimensions(width, height) ? { width, height } : null;
+    }
+    return null;
+  }
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+  let orientation = 1;
+  for (let at = 2; at + 3 < bytes.length;) {
+    if (bytes[at] !== 0xff) return null;
+    while (at < bytes.length && bytes[at] === 0xff) at++;
+    if (at >= bytes.length) return null;
+    const marker = bytes[at];
+    if (marker === 0xd9 || marker === 0xda) return null;
+    if ((marker >= 0xd0 && marker <= 0xd8) || marker === 0x01) { at++; continue; }
+    if (at + 2 >= bytes.length) return null;
+    const length = bytes.readUInt16BE(at + 1);
+    if (length < 2) return null;
+    if (marker === 0xe1 && orientation === 1) orientation = exifOrientation(bytes, at + 3, length - 2);
+    if ([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf].includes(marker)) {
+      if (at + 7 >= bytes.length) return null;
+      let height = bytes.readUInt16BE(at + 4), width = bytes.readUInt16BE(at + 6);
+      if (orientation >= 5 && orientation <= 8) [width, height] = [height, width];
+      return validMediaDimensions(width, height) ? { width, height } : null;
+    }
+    at += 1 + length;
+  }
+  return null;
+}
+
+export function imageDimensions(filename) {
+  let fd;
+  try {
+    fd = fs.openSync(filename, 'r');
+    const size = fs.fstatSync(fd).size;
+    const bytes = Buffer.alloc(Math.min(524288, size));
+    const read = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    return parseImageDimensions(bytes.subarray(0, read));
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+export function photoFitsTelegram(bytes, dimensions) {
+  if (!Number.isFinite(bytes) || bytes > 10_000_000 || !dimensions) return false;
+  const { width, height } = dimensions;
+  if (!validMediaDimensions(width, height)) return false;
+  return width + height <= 10000 && Math.max(width, height) / Math.min(width, height) <= 20;
+}
 
 // Telegram needs display dimensions, including pixel aspect ratio and rotation.
 export function displayAttributes(data) {

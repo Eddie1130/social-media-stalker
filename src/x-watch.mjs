@@ -356,7 +356,8 @@ export class XWatcher {
         const payload=await this.json(`https://api.fxtwitter.com/${link.username}/status/${link.statusId}`);
         const e=normalizeFxPost(payload,link), result=await this.archive.save(e,{manual:true});
         if(result.errors?.length)throw Error('X_MEDIA_DOWNLOAD_INCOMPLETE');
-        this.emit({type:'post',username:e.targetUsername,kind:e.kind,statusId:e.statusId,publishedAt:e.publishedAt,at:r.at,manual:true,requestId:r.id,userId:r.userId,recipients:[{userId:r.userId}],result},`manual:${r.id}`);
+        const quote = e.kind === 'quote' ? quotedPost(e.raw) : undefined;
+        this.emit({type:'post',username:e.targetUsername,kind:e.kind,statusId:e.statusId,publishedAt:e.publishedAt,at:r.at,manual:true,requestId:r.id,userId:r.userId,recipients:[{userId:r.userId}],result,quote},`manual:${r.id}`);
         task.status='complete';task.manualArchiveVersion=1;
       } catch(error) {
         task.attempts++;task.reason=safeReason(error);task.retryAt=now+30000;

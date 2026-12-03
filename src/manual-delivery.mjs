@@ -4,17 +4,44 @@ import path from 'node:path';
 import { atomic, load } from './error-monitor.mjs';
 import { validManualFile } from './manual-files.mjs';
 import { jobFile } from './manual-jobs.mjs';
-import { videoAttributes, videoPreview } from './video-attributes.mjs';
+import { formatJST } from './time-jst.mjs';
+import { splitCaption } from './telegram-text.mjs';
+import { videoAttributes, videoPreview, imageDimensions, photoFitsTelegram, validMediaDimensions } from './video-attributes.mjs';
 
-export const CLOUD_FILE_LIMIT = 50_000_000;
-export function albumPlan(files, limit = telegramFileLimit()) {
+const manualKindLabels = { post: 'Post', story: 'Story', highlight: 'Highlight' };
+
+export function manualCaption(result) {
+  const kindLabel = manualKindLabels[result?.kind];
+  if (!kindLabel) return [`@${result.username}`, result.caption, result.url].filter(Boolean).join('\n');
+  const label = `[Instagram ${kindLabel}]`;
+  const time = Number.isFinite(result.takenAt) && result.takenAt > 0 ? formatJST(result.takenAt * 1000) : 'Published: Unknown';
+  const text = result.kind === 'highlight' ? (result.caption ? `Highlight: ${result.caption}` : '') : result.caption;
+  return [`@${result.username}`, label, result.contentId || '', time, text, result.url].filter(Boolean).join('\n');
+}
+
+function resolvePhotoDimensions(file, root, fileResolver) {
+  if (root && typeof file.relativePath === 'string') {
+    try {
+      const filename = fileResolver ? fileResolver(root, file) : path.resolve(root, file.relativePath);
+      const probed = imageDimensions(filename);
+      if (probed) return probed;
+    } catch { /* Fall back to metadata dimensions when the file is absent or unprobed. */ }
+  }
+  const width = Number(file.width), height = Number(file.height);
+  return validMediaDimensions(width, height) ? { width, height } : null;
+}
+
+export function albumPlan(files, limit = telegramFileLimit(), { root, fileResolver } = {}) {
   const groups = [], oversized = [];
   let current = [];
   const flush = () => { if (current.length) groups.push(current); current = []; };
   for (const file of files) {
     if (file.bytes > limit) { flush(); oversized.push(file); continue; }
-    const ratio = file.width && file.height ? Math.max(file.width/file.height,file.height/file.width) : 1;
-    const type = file.mediaType === 2 ? 'video' : file.bytes > 10_000_000 || Number(file.width || 0)+Number(file.height || 0)>10000 || ratio>20 ? 'document' : 'photo';
+    let type = 'video';
+    if (file.mediaType !== 2) {
+      const dimensions = resolvePhotoDimensions(file, root, fileResolver);
+      type = dimensions ? (photoFitsTelegram(file.bytes, dimensions) ? 'photo' : 'document') : (file.bytes > 10_000_000 ? 'document' : 'photo');
+    }
     if (current.length && ((current[0].type === 'document') !== (type === 'document'))) flush();
     current.push({ ...file, type });
     if (current.length === 10) flush();
@@ -61,14 +88,15 @@ export class ManualDelivery {
         job = { status: 'failed', reason: 'MANUAL_JOB_HISTORY_INVALID', userId: request.userId, url: request.url };
       }
       const result = job.status === 'ready' ? job.result : null;
-      const plan = result ? albumPlan(result.files) : { groups: [], oversized: [] };
+      const plan = result ? albumPlan(result.files, undefined, { root: this.root, fileResolver: this.fileResolver }) : { groups: [], oversized: [] };
+      const captionSplit = result ? splitCaption(manualCaption(result)) : { caption: '', tail: [] };
       if (job.status === 'ready' && !entry.uncertain) {
         while (entry.next < plan.groups.length && !entry.localError && !stopping()) {
           if (!this.settings().allowedIds.includes(request.userId)) break;
           const group = plan.groups[entry.next];
           let upload;
           try {
-            upload = await this.upload(group, result, request.userId, entry.documents === entry.next, entry.next === 0);
+            upload = await this.upload(group, result, request.userId, entry.documents === entry.next, entry.next === 0, captionSplit.caption);
           } catch (error) {
             entry.localError = /^MANUAL_[A-Z0-9_]+$/.test(error.message) ? error.message : 'MANUAL_LOCAL_FILE_UNAVAILABLE'; this.persist(); break;
           }
@@ -95,6 +123,32 @@ export class ManualDelivery {
         }
         if (stopping()) break;
         if (entry.next < plan.groups.length && !entry.localError && !entry.uncertain) continue;
+        if (!entry.localError && !entry.uncertain && captionSplit.tail.length) {
+          entry.nextTail ||= 0;
+          while (entry.nextTail < captionSplit.tail.length && !entry.localError && !entry.uncertain && !stopping()) {
+            if (!this.settings().allowedIds.includes(request.userId)) break;
+            try {
+              const response = await client.call('sendMessage', { chat_id: request.userId, text: captionSplit.tail[entry.nextTail], link_preview_options: { is_disabled: true } }, {
+                beforeRequest: () => { if (!this.settings().allowedIds.includes(request.userId)) throw Error('TELEGRAM_RETRY_WAIT'); entry.inflight = { tail: entry.nextTail, at: Date.now() }; this.persist(); },
+              });
+              if (!Number.isSafeInteger(response?.message_id)) throw Error('MANUAL_DELIVERY_UNCERTAIN');
+              delete entry.inflight; entry.nextTail++; entry.failures = 0; this.persist();
+            } catch (error) {
+              if (error.code || !/^(TELEGRAM_|MANUAL_DELIVERY_UNCERTAIN)/.test(error.message)) throw error;
+              const notSent = /^(TELEGRAM_RETRY_WAIT|TELEGRAM_STOPPING|TELEGRAM_ERROR_(400|401|403|429))$/.test(error.message);
+              if (notSent) {
+                delete entry.inflight;
+                entry.failures++;
+                entry.retryAt = Math.max(client.rate?.retryAt || 0, Date.now() + 30000);
+                if (entry.failures >= 3 && !/RETRY_WAIT|STOPPING|429/.test(error.message)) entry.localError = error.message;
+                this.persist(); ok = false; break;
+              }
+              entry.uncertain = true; delete entry.inflight; this.persist(); break;
+            }
+          }
+          if (stopping()) break;
+          if (entry.nextTail < captionSplit.tail.length && !entry.localError && !entry.uncertain) continue;
+        }
       }
       let text;
       if (entry.uncertain) text = `Telegram 傳送結果不明，已保留本機原檔，沒有自動重送。請先確認收到的內容，需要時可重新貼上連結。\n${request.url}`;
@@ -143,7 +197,7 @@ export class ManualDelivery {
     }
     this.persist();
   }
-  async upload(group, result, userId, documents, includeCaption = true) {
+  async upload(group, result, userId, documents, includeCaption = true, captionOverride) {
     const files = [], media = [];
     const filenames = group.map(file => this.fileResolver(this.root, file));
     const attributes = [], previews = [];
@@ -155,6 +209,7 @@ export class ManualDelivery {
         if (!attributes[i] || !previews[i]) documents = true;
       }
     }
+    const caption = captionOverride !== undefined ? captionOverride : splitCaption(manualCaption(result)).caption;
     // Keep original group boundaries so persisted delivery receipts stay valid.
     // Telegram forbids mixing documents with photos/videos in the same album.
     for (let i = 0; i < group.length; i++) {
@@ -168,7 +223,7 @@ export class ManualDelivery {
         files.push({ name: 'cover' + i, blob, filename: 'cover.jpg' });
       }
       media.push({ type, media: 'attach://' + name, ...(type === 'video' ? { supports_streaming: true, ...attributes[i], thumbnail: 'attach://thumb' + i, cover: 'attach://cover' + i } : {}),
-        ...(includeCaption && i === 0 ? { caption: [`@${result.username}`, result.url, result.caption].filter(Boolean).join('\n').slice(0,900) } : {}) });
+        ...(includeCaption && i === 0 && caption ? { caption } : {}) });
     }
     if (media.length > 1) return { method: 'sendMediaGroup', body: { chat_id: userId, media }, files };
     const item = media[0], method = { photo: 'sendPhoto', video: 'sendVideo', document: 'sendDocument' }[item.type];

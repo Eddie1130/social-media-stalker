@@ -404,9 +404,11 @@ export function createTargetWatcher({ target, username, dir, root, interval, con
         if(!archiveOnly)await catalog.check(control.signal, control.onChild, { shouldYield: yieldToManual });
         if (yieldToManual()) { persist(); return { yielded: true }; }
         if (!control.stopping) catalogOk = await catalog.deliver(control.signal,
-          (method, body, metadata) => notifications
-            ? Promise.resolve(notifications.media(username, target, method, body, metadata))
-            : callTelegram(method, body), { shouldYield: yieldToManual });
+          async (method, body, metadata) => {
+            if (notifications) return notifications.media(username, target, method, body, metadata);
+            await callTelegram(method, body);
+            for (const text of metadata?.captionTail || []) await callTelegram('sendMessage', { text, link_preview_options: { is_disabled: true } });
+          }, { shouldYield: yieldToManual });
       }
       persist();
       const now=Date.now();

@@ -119,6 +119,7 @@ export class ManualJobs {
       }
       const failures = new Map();
       const manifest = { version: 1, identity: result.identity, username: result.username, kind: result.kind, contentId: result.contentId,
+        takenAt: Number.isFinite(result.takenAt) ? result.takenAt : (result.media[0]?.takenAt ?? null),
         url: result.url, caption: result.caption, files: [], total: result.media.length, errors: [] };
       const snapshot = () => {
         manifest.files = result.media.map(item => savedById.get(item.id)).filter(Boolean);

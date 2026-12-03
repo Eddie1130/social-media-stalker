@@ -37,6 +37,53 @@ def now_ms():
     return int(time.time() * 1000)
 
 
+def format_jst(ms):
+    if not isinstance(ms, (int, float)) or ms <= 0:
+        return ""
+    return datetime.fromtimestamp(ms / 1000, timezone(timedelta(hours=9))).strftime(
+        "%Y-%m-%d %H:%M:%S JST"
+    )
+
+
+def format_content_message(username, kind, item, observed_at, url=None):
+    iid = item.get("id") or ""
+    media_type = f"[TikTok {kind.title()}]"
+    published = format_jst(item.get("publishedAt") or 0)
+    captured = format_jst(observed_at)
+    caption = item.get("caption") or ""
+    author = item.get("author") or ""
+    if kind == "profile":
+        lines = [
+            f"@{username}",
+            media_type,
+            f"Captured: {captured}" if captured else "Captured: Unknown",
+            caption,
+            url or f"https://www.tiktok.com/@{username}",
+        ]
+        return "\n".join(line for line in lines if line)
+    if kind in ("repost", "like"):
+        lines = [
+            f"@{username}",
+            media_type,
+            iid,
+            f"Captured: {captured}" if captured else "Captured: Unknown",
+            f"Original: {published}" if published else "",
+            f"Author: @{author}" if author else "",
+            caption,
+            url or (f"https://www.tiktok.com/@{author or '_'}/video/{iid}" if iid else ""),
+        ]
+        return "\n".join(line for line in lines if line)
+    lines = [
+        f"@{username}",
+        media_type,
+        iid,
+        published or "Published: Unknown",
+        caption,
+        url or (f"https://www.tiktok.com/@{author or '_'}/video/{iid}" if iid else ""),
+    ]
+    return "\n".join(line for line in lines if line)
+
+
 def invoke_provider(request, timeout):
     proc = subprocess.Popen(
         [sys.executable, str(Path(__file__).with_name("catalog_provider.py"))],
@@ -492,7 +539,7 @@ class Catalog:
                     ).hexdigest(),
                     "authorId": uid,
                     "author": name,
-                    "caption": f"暱稱：{profile['nickname']}\n簡介：{profile['bio']}",
+                    "caption": f"Username: {profile['nickname']}\nBio: {profile['bio']}",
                     "publishedAt": 0,
                     "assets": [{"url": media_url(result["avatar"]), "type": "photo"}],
                     "profile": profile,
@@ -895,40 +942,15 @@ class Catalog:
         return files
 
     def queue_event(self, record, files):
-        item, kind, iid = record["item"], record["kind"], record["item"]["id"]
-        text = (
-            f"TikTok [{kind}] @{record['username']}\n原作者：@{item.get('author', '')}\n"
-            + item.get("caption", "")
-        )
-        if kind in ("post", "repost"):
-            published_at = item.get("publishedAt") or 0
-            published = (
-                datetime.fromtimestamp(published_at / 1000, timezone(timedelta(hours=9)))
-                .strftime("%Y-%m-%d %H:%M:%S JST")
-                if published_at > 0 else ""
-            )
-            media_type = f"[TikTok {kind.title()}]"
-            lines = [
-                f"@{record['username']}",
-                f"{media_type} {iid}" if iid else media_type,
-                (published if kind == "post" else "") or "發佈時間未知",
-            ]
-            if kind == "repost" and item.get("author"):
-                lines.append(f"原作者 @{item['author']}")
-            if item.get("caption"):
-                lines.append(item["caption"])
-            if kind == "repost" and published:
-                lines.append(f"原文時間：{published}")
-            text = "\n".join(lines)
-        if kind in ("post", "repost", "story", "like") and iid:
-            text += f"\nhttps://www.tiktok.com/@{item.get('author') or '_'}/video/{iid}"
+        item, kind = record["item"], record["kind"]
+        text = format_content_message(record["username"], kind, item, record["at"])
         event = {
             "username": record["username"],
             "archiveFolder": record["folder"],
             "kind": kind,
             "at": record["at"],
             "text": text,
-            "mediaCaption": text[:900],
+            "mediaCaption": text,
             "files": files,
             "recipients": record["recipients"],
         }
@@ -1176,7 +1198,8 @@ class Catalog:
                 if item["id"] != iid:
                     raise ValueError("TIKTOK_ITEM_IDENTITY_INVALID")
                 record = {"item": item, "folder": name, "kind": "post", "target": item["authorId"], "at": request["at"], "manual": True}
-                event.update(username=name, kind="post", manual=True, files=(self.coordinator.archive_manual(record,self.read_settings()) if getattr(self,"coordinator",None) else self.archive(record)), text=f"TikTok @{name}\n{item.get('caption', '')}\n{url}", mediaCaption=f"@{name}\n{url}\n{item.get('caption', '')}"[:900])
+                text = format_content_message(name, "post", item, request["at"], url=url)
+                event.update(username=name, kind="post", manual=True, files=(self.coordinator.archive_manual(record,self.read_settings()) if getattr(self,"coordinator",None) else self.archive(record)), text=text, mediaCaption=text)
                 done = 1
             except Exception as error:
                 if isinstance(error, sqlite3.Error):

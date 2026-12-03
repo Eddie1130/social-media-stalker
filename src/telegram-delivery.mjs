@@ -2,20 +2,21 @@ import { updateNotice, validateNotices } from './telegram-notices.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomic, load } from './error-monitor.mjs';
-import { userTarget, subscribed, alertRecipients, alertText, validUsername, kinds, mediaEnabled } from './telegram-settings.mjs';
+import { userTarget, subscribed, alertRecipients, alertText, validUsername, mediaEnabled } from './telegram-settings.mjs';
 import { mediaRequest, validMediaUrl } from './story-media.mjs';
+import { validMediaDimensions } from './video-attributes.mjs';
 
 const object = v => v && typeof v === 'object' && !Array.isArray(v);
 // Validate every album member at the event boundary; never forward arbitrary URLs.
 function catalogMedia(method, body) {
-  const items=method==='sendMediaGroup'?body?.media:[{type:method==='sendPhoto'?'photo':method==='sendVideo'?'video':'',media:body?.photo||body?.video,...(body?.caption!==undefined?{caption:body.caption}:{})}];
+  const items=method==='sendMediaGroup'?body?.media:[{type:method==='sendPhoto'?'photo':method==='sendVideo'?'video':'',media:body?.photo||body?.video,...(body?.width!==undefined||body?.height!==undefined?{width:body.width,height:body.height}:{}),...(body?.caption!==undefined?{caption:body.caption}:{})}];
   if(!Array.isArray(items)||items.length<1||items.length>10||(method==='sendMediaGroup'&&items.length<2)||
-    items.some(item=>!['photo','video'].includes(item?.type)||!validMediaUrl(item.media)||(item.caption!==undefined&&typeof item.caption!=='string')))throw Error('TELEGRAM_EVENT_MEDIA_INVALID');
-  return items.map(item=>({type:item.type,media:item.media,...(item.type==='video'?{supports_streaming:true}:{}),...(item.caption!==undefined?{caption:item.caption}:{})}));
+    items.some(item=>!['photo','video'].includes(item?.type)||!validMediaUrl(item.media)||(item.caption!==undefined&&typeof item.caption!=='string')||((item.width!==undefined||item.height!==undefined)&&!validMediaDimensions(item.width,item.height))))throw Error('TELEGRAM_EVENT_MEDIA_INVALID');
+  return items.map(item=>({type:item.type,media:item.media,...(item.type==='video'?{supports_streaming:true,...(validMediaDimensions(item.width,item.height)?{width:item.width,height:item.height}:{})}:{}),...(item.caption!==undefined?{caption:item.caption}:{})}));
 }
 function mediaBody(items) {
   if(items.length>1)return {method:'sendMediaGroup',body:{media:items}};
-  const item=items[0];return {method:item.type==='video'?'sendVideo':'sendPhoto',body:{[item.type]:item.media,...(item.type==='video'?{supports_streaming:true}:{}),...(item.caption!==undefined?{caption:item.caption}:{})}};
+  const item=items[0];return {method:item.type==='video'?'sendVideo':'sendPhoto',body:{[item.type]:item.media,...(item.type==='video'?{supports_streaming:true,...(validMediaDimensions(item.width,item.height)?{width:item.width,height:item.height}:{})}:{}),...(item.caption!==undefined?{caption:item.caption}:{})}};
 }
 export class PersonalDelivery {
   constructor({ dir, stateDir, settings, log = () => {} }) {
@@ -51,7 +52,7 @@ export class PersonalDelivery {
   enqueue(key, task) {
     if (Object.hasOwn(this.state.seen, key)) return;
     const old = this.state.pending[key];
-    this.state.pending[key] = { ...task, at: old?.at ?? Date.now(), eligibilityAt: old?.eligibilityAt ?? task.eligibilityAt, failures: old?.failures || 0, retryAt: old?.retryAt || 0 };
+    this.state.pending[key] = { ...task, at: old?.at ?? task.at ?? Date.now(), eligibilityAt: old?.eligibilityAt ?? task.eligibilityAt, failures: old?.failures || 0, retryAt: old?.retryAt || 0 };
   }
   ingest(event) {
     const s = this.settings();
@@ -99,6 +100,7 @@ export class PersonalDelivery {
       const times = event.publishedTimes ?? media.map(() => event.publishedAt);
       if (!Array.isArray(times) || times.length !== media.length || !times.every(Number.isFinite)) throw Error('TELEGRAM_EVENT_MEDIA_INVALID');
       if((event.postId!==undefined||event.postOrder!==undefined)&&(!/^\d+$/.test(event.postId)||!Number.isInteger(event.postOrder)||event.postOrder<1||event.kind!=='post'))throw Error('TELEGRAM_EVENT_MEDIA_INVALID');
+      if(event.captionTail!==undefined&&(!Array.isArray(event.captionTail)||event.captionTail.length>50||event.captionTail.some(t=>typeof t!=='string'||!t.length||t.length>4000)))throw Error('TELEGRAM_EVENT_MEDIA_INVALID');
       for (const id of s.allowedIds) for (const name of new Set(names)) {
         const sub = subscribed(s, id, name), pref = sub?.notifications[event.kind];
         if (!sub || !mediaEnabled(s.users[id], event.at) || !pref.enabled || event.at < Math.max(sub.joinedAt, pref.since)) continue;
@@ -117,6 +119,15 @@ export class PersonalDelivery {
         this.enqueue(key, { userId: id, type: 'media', username: name, generation: sub.generation, kind: event.kind,
           eligibilityAt: event.at, target: event.target,...(event.postId!==undefined?{postId:event.postId,postOrder:event.postOrder}:{}), catalogKeys:indexes.map(i=>ids[i]),receiptKeys:indexes.map(i=>receiptKeys[i]),
           method:request.method, body:{...request.body,chat_id:id} });
+        if (selected[0]?.caption && event.captionTail?.length) {
+          const baseAt = this.state.pending[key]?.at ?? Date.now();
+          event.captionTail.forEach((text, i) => {
+            this.enqueue(`${key}:tail:${i}`, { userId: id, type: 'media', username: name, generation: sub.generation, kind: event.kind,
+              at: baseAt + 1 + i, eligibilityAt: event.at,
+              ...(event.postId !== undefined ? { postId: event.postId, postOrder: 1_000_000 + i } : {}),
+              method: 'sendMessage', body: { chat_id: id, text, link_preview_options: { is_disabled: true } } });
+          });
+        }
       }
     } else throw Error('TELEGRAM_EVENT_TYPE_INVALID');
     this.persist();

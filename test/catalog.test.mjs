@@ -195,7 +195,7 @@ test('new carousel sends one ordered mixed album with caption once and retries a
  await w.deliver(new AbortController().signal,async(method,body)=>{failed.push({method,body});throw Error('TELEGRAM_ERROR_500');});
  assert.equal(failed.length,1);assert.equal(failed[0].method,'sendMediaGroup');
  assert.deepEqual(failed[0].body.media.map(m=>m.type),['photo','video']);
- assert.equal(failed[0].body.media[0].caption,'@test\n[Instagram Post] 7\n2026-10-16 01:00:00 JST\ncaption 日本語\nhttps://www.instagram.com/p/ABC/');assert.equal(failed[0].body.media[1].caption,undefined);
+ assert.equal(failed[0].body.media[0].caption,'@test\n[Instagram Post]\n7\n2026-10-16 01:00:00 JST\ncaption 日本語\nhttps://www.instagram.com/p/ABC/');assert.equal(failed[0].body.media[1].caption,undefined);
  assert.ok(Object.values(w.state.assets).every(a=>!a.telegramDone));
  const restarted=new CatalogWatcher(f.args),sent=[];
  await restarted.deliver(new AbortController().signal,async(method,body,metadata)=>{sent.push({method,body,metadata});});
@@ -293,4 +293,46 @@ test('catalog guard only admits bounded continuations on the same relationship l
   guard.allowRelationshipPage(third);
   assert.equal(await request(third), true);
   assert.throws(() => guard.allowRelationshipPage({ ...first, search: '?count=50&max_id=fourth' }), /GUARD_REJECTED/);
+});
+
+test('Instagram highlights use standardized header, JST timestamp and link; long posts emit captionTail and video dimensions', async t => {
+  const longText = '字'.repeat(1200);
+  const longPost = {
+    pk: '88', media_type: 2, taken_at: 1792080000, user: { pk: '99' },
+    caption: { text: longText }, code: 'LONG1',
+    video_versions: [{ url: 'https://s.cdninstagram.com/v88.mp4', width: 720, height: 1280 }],
+  };
+  const hBody = {
+    data: {
+      xdt_api__v1__feed__reels_media__connection: {
+        edges: [{ node: { id: 'highlight:555', user: { pk: '99' }, items: [img('551')] } }],
+        page_info: { has_next_page: false, has_previous_page: false },
+      },
+    },
+  };
+  const { watch } = fixture(t, {
+    fetcher: async p => p.kind === 'posts'
+      ? wrap(normalizeResponse(body([longPost]), p, '99'))
+      : p.kind === 'tray'
+        ? wrap({ kind: 'tray', highlights: [{ id: '555', title: 'Trip 2026' }] })
+        : wrap(normalizeResponse(hBody, p, '99')),
+  });
+  watch.state.posts.baseline = true;
+  watch.state.highlights.baseline = true;
+  const signal = new AbortController().signal;
+  await watch.check(signal);
+  await watch.check(signal);
+  const sent = [];
+  await watch.deliver(signal, async (method, payload, metadata) => { sent.push({ method, payload, metadata }); });
+  const postSent = sent.find(s => s.metadata.kind === 'post');
+  assert.equal(postSent.method, 'sendVideo');
+  assert.equal(postSent.payload.width, 720);
+  assert.equal(postSent.payload.height, 1280);
+  assert.ok(postSent.payload.caption.length <= 1024);
+  assert.ok(postSent.metadata.captionTail?.length >= 1);
+  assert.equal(postSent.payload.caption + postSent.metadata.captionTail.join(''),
+    `@test\n[Instagram Post]\n88\n2026-10-16 01:00:00 JST\n${longText}\nhttps://www.instagram.com/p/LONG1/`);
+  const hlSent = sent.find(s => s.metadata.kind === 'highlight');
+  assert.equal(hlSent.payload.caption,
+    '@test\n[Instagram Highlight]\n555\n2026-10-16 01:00:00 JST\nHighlight: Trip 2026\nhttps://www.instagram.com/stories/highlights/555/');
 });

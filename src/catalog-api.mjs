@@ -1,5 +1,6 @@
 import { validMediaUrl } from './story-media.mjs';
 import { checkpointResponse } from './targets.mjs';
+import { validMediaDimensions } from './video-attributes.mjs';
 export const POSTS_NAME = 'PolarisProfilePostsQuery';
 export const PAGE_NAME = 'PolarisProfilePostsTabContentQuery_connection';
 export const POST_DOC = '28322872020710458';
@@ -69,7 +70,8 @@ function media(item, fallbackTime) {
   const best=Array.isArray(variants)?variants.filter(v=>v && typeof v.url==='string').sort((a,b)=>(Number(b.width)||0)*(Number(b.height)||0)-(Number(a.width)||0)*(Number(a.height)||0) || (Number(b.bitrate)||0)-(Number(a.bitrate)||0))[0]:null;
   if (!best) throw Error(type===2?'CATALOG_VIDEO_VARIANT_MISSING':'CATALOG_IMAGE_VARIANT_MISSING');
   if (!validMediaUrl(best.url)) throw Error('CATALOG_UNEXPECTED_CDN_URL');
-  return {id,mediaType:type,mediaUrl:best.url,takenAt:ts};
+  const width = Number(best.width), height = Number(best.height);
+  return {id,mediaType:type,mediaUrl:best.url,takenAt:ts,...(validMediaDimensions(width,height)?{width,height}:{})};
 }
 function owner(item,target,{coauthors=false}={}) {
   const user=item?.user;

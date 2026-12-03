@@ -82,9 +82,10 @@ def emit(name, kind, text, recipients, files=None, at=None, identity=None, notic
     atomic(STATE / 'events' / (key + '.json'), event)
 
 
-def live_message(name, room, at):
+def live_message(name, room, at, recording=False):
     timestamp = datetime.fromtimestamp(at / 1000, ZoneInfo('Asia/Tokyo'))
-    return f'@{name}\n[TikTok Live] {room or "—"}\n{timestamp:%Y-%m-%d %H:%M:%S JST}'
+    label = '[TikTok Live Recording]' if recording else '[TikTok Live]'
+    return f'@{name}\n{label}\n{room or "—"}\n{timestamp:%Y-%m-%d %H:%M:%S JST}\nhttps://www.tiktok.com/@{name}/live'
 
 
 def cookies():
@@ -268,7 +269,7 @@ def record_account(name, cookie_map, wake=None):
         def _download_stream(self, url, protocol):
             for chunk in super()._download_stream(url, protocol):
                 if not self.announced and chunk:
-                    emit(name, 'start', live_message(name, self.room_id, self.started), self.recipients, at=self.started)
+                    emit(name, 'start', live_message(name, self.room_id, self.started, recording=True), self.recipients, at=self.started)
                     self.announced = True
                     status(name, '錄影中')
                 if chunk and getattr(self, '_integration_interrupted', False):

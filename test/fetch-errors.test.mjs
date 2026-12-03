@@ -73,8 +73,16 @@ process.exitCode = 6;`);
 
 test('Instagram Story caption starts with account, type and ID, and JST time', () => {
   const { body } = media.mediaRequest({
-    username: 'alice', id: '123', takenAt: 1792080000,
+    username: 'alice', id: '123_999', takenAt: 1792080000,
     mediaUrl: 'https://example.cdninstagram.com/story.jpg',
   }, '1');
-  assert.equal(body.caption, '@alice\n[Instagram Story] 123\n2026-10-16 01:00:00 JST');
+  assert.equal(body.caption, '@alice\n[Instagram Story]\n123_999\n2026-10-16 01:00:00 JST\nhttps://www.instagram.com/stories/alice/123/');
+  const video = media.mediaRequest({
+    username: 'alice', id: '124', mediaType: 2, takenAt: 1792080000, width: 720, height: 1280,
+    mediaUrl: 'https://example.cdninstagram.com/story.mp4',
+  }, '1');
+  assert.equal(video.method, 'sendVideo');
+  assert.equal(video.body.width, 720);
+  assert.equal(video.body.height, 1280);
+  assert.equal(video.body.caption, '@alice\n[Instagram Story]\n124\n2026-10-16 01:00:00 JST\nhttps://www.instagram.com/stories/alice/124/');
 });

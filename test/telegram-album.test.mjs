@@ -80,3 +80,23 @@ test('duplicate events do not rewrite identical receipts; failed changed writes 
   assert.equal(JSON.parse(fs.readFileSync(f.delivery.file,'utf8')).summaries['100'],'2026-11-16');
  }finally{fs.fsyncSync=sync;}
 });
+
+test('personal delivery preserves video dimensions and sends captionTail after album chunks', async t => {
+  const f = fixture(t);
+  const event = {
+    ...album(), postId: '7', postOrder: 1,
+    body: { media: [
+      { type: 'photo', media: 'https://s.cdninstagram.com/a.jpg', caption: 'head' },
+      { type: 'video', media: 'https://s.cdninstagram.com/b.mp4', supports_streaming: true, width: 720, height: 1280 },
+    ] },
+    captionTail: ['tail part 1', 'tail part 2'],
+  };
+  f.delivery.ingest(event);
+  const calls = [];
+  await f.delivery.drain({ call: async (method, body) => { calls.push({ method, body }); } });
+  assert.deepEqual(calls.map(c => c.method), ['sendMediaGroup', 'sendMessage', 'sendMessage']);
+  assert.equal(calls[0].body.media[1].width, 720);
+  assert.equal(calls[0].body.media[1].height, 1280);
+  assert.equal(calls[1].body.text, 'tail part 1');
+  assert.equal(calls[2].body.text, 'tail part 2');
+});

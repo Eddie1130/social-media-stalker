@@ -51,7 +51,7 @@ export function normalizeManual(body, spec, target) {
   } else throw Error('MANUAL_UNSUPPORTED_LINK');
   const username = owner?.username?.toLowerCase(), ownerId = String(owner?.pk ?? owner?.id ?? '');
   if (!validUsername(username) || !/^\d+$/.test(ownerId) || typeof caption !== 'string' || !items.length || new Set(items.map(i => i.id)).size !== items.length) throw Error('MANUAL_RESULT_SCHEMA');
-  return { version: 1, kind, contentId, identity: spec.identity, username, ownerId, caption, media: items, url: spec.url };
+  return { version: 1, kind, contentId, identity: spec.identity, username, ownerId, takenAt: items[0]?.takenAt ?? null, caption, media: items, url: spec.url };
 }
 
 // Runs inside Chromium. MPD text is parsed as XML data; it is never navigated to.

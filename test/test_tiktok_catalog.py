@@ -29,22 +29,45 @@ from catalog_media import delivery_parts
 
 class CatalogTests(unittest.TestCase):
     def test_post_and_repost_notification_headers(self):
-        for kind, expected in (
-            ("post", ["[TikTok Post] 123", "2026-10-16 01:00:00 JST", "caption"]),
-            ("repost", ["[TikTok Repost] 123", "發佈時間未知", "原作者 @bob",
-                        "caption", "原文時間：2026-10-16 01:00:00 JST"]),
+        observed_at = 1792083600000
+        for kind, expected, url in (
+            ("post", ["[TikTok Post]", "123", "2026-10-16 01:00:00 JST", "caption"],
+             "https://www.tiktok.com/@bob/video/123"),
+            ("story", ["[TikTok Story]", "123", "2026-10-16 01:00:00 JST", "caption"],
+             "https://www.tiktok.com/@bob/video/123"),
+            ("repost", ["[TikTok Repost]", "123", "Captured: 2026-10-16 02:00:00 JST",
+                        "Original: 2026-10-16 01:00:00 JST", "Author: @bob", "caption"],
+             "https://www.tiktok.com/@bob/video/123"),
+            ("like", ["[TikTok Like]", "123", "Captured: 2026-10-16 02:00:00 JST",
+                      "Original: 2026-10-16 01:00:00 JST", "Author: @bob", "caption"],
+             "https://www.tiktok.com/@bob/video/123"),
+            ("profile", ["[TikTok Profile]", "Captured: 2026-10-16 02:00:00 JST",
+                         "Username: Alice", "Bio: hi"],
+             "https://www.tiktok.com/@alice"),
         ):
+            caption = "Username: Alice\nBio: hi" if kind == "profile" else "caption"
             self.catalog.queue_event({
                 "username": "alice", "target": "alice", "folder": "alice",
-                "kind": kind, "at": self.time, "recipients": [],
-                "item": {"id": "123", "author": "bob", "caption": "caption",
+                "kind": kind, "at": observed_at, "recipients": [],
+                "item": {"id": "123", "author": "bob", "caption": caption,
                          "publishedAt": 1792080000000},
             }, ["video.mp4"])
             event = next(event for (data,) in self.catalog.db.execute("SELECT data FROM outbox")
                          if (event := json.loads(data))["kind"] == kind)
-            self.assertEqual(event["text"].splitlines(),
-                             ["@alice", *expected, "https://www.tiktok.com/@bob/video/123"])
+            self.assertEqual(event["text"].splitlines(), ["@alice", *expected, url])
             self.assertEqual(event["mediaCaption"], event["text"])
+
+    def test_long_tiktok_caption_is_preserved_for_delivery_splitting(self):
+        long_caption = "字" * 1500
+        self.catalog.queue_event({
+            "username": "alice", "target": "alice", "folder": "alice",
+            "kind": "post", "at": 1792083600000, "recipients": [],
+            "item": {"id": "123", "author": "alice", "caption": long_caption,
+                     "publishedAt": 1792080000000},
+        }, ["video.mp4"])
+        event = json.loads(self.catalog.db.execute("SELECT data FROM outbox").fetchone()[0])
+        self.assertEqual(event["mediaCaption"], event["text"])
+        self.assertTrue(event["mediaCaption"].endswith("https://www.tiktok.com/@alice/video/123"))
 
 
     def test_archive_repairs_existing_identical_copy_without_downloading(self):

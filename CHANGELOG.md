@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-03｜清理未使用程式碼與遺留模組精簡
+
+- 移除已確認零引用的安全死碼與未使用 import：`src/manual-delivery.mjs`（`CLOUD_FILE_LIMIT`）、`src/telegram-delivery.mjs`（未使用的 `kinds` import）、`src/watch-supervisor.mjs`（未使用的 `atomic` import）及 `tiktok/catalog_query.py`（未使用的 `BrowserWorker.poll_results`）。
+- 精簡正式環境已不再呼叫的遺留程式碼：
+  - `src/watch-story.mjs` 移除舊版單目標純文字 Story watcher（`ingest`、`drain`、`main` 及相依 import），僅保留 `watch-media.mjs` 使用的 `save` 與 `fetchStories`，並移除過時的 `test/target-startup.test.mjs`。
+  - `src/x-status.mjs` 移除正式環境未使用的 `formatXHistory`、`compactXHistory` 與 6 個專屬 helper，僅保留 `simpleXHistory`，並將 `test/x-status.test.mjs` 的安全與邊界測試對應至 `simpleXHistory`。
+  - `tiktok/catalog_pressure.py` 移除未使用的 Python 端 `PressureController`（背壓計算統一由 Node 端輸出），並將 `test/test_catalog_pressure.py` 改為直接驗證 `archive_limits` 的快取與 fail-closed 行為。
+  - `src/x-delivery.mjs` 移除 `xTextChunks` 薄包裝並直接呼叫 `src/telegram-text.mjs` 的 `textChunks`，同步更新 `test/x-delivery.test.mjs`。
+
+## 2026-12-03｜統一三平台 Telegram 內容通知格式與媒體比例修正
+
+- 統一 Instagram、X/twitter、TikTok 自動監控與手動連結下載的內容通知格式，所有類型標籤與 ID 統一固定拆為兩行（例如 `[Instagram Highlight]\n{id}`、`[X/twitter Repost]\n{id}`、`[X/twitter Quote]\n{id}`、`[TikTok Story]\n{id}`、`[TikTok Like]\n{id}`、`[TikTok Live]\n{room}`、`[TikTok Profile]`），保留 `[X/twitter ...]` 命名，避免直式媒體窄氣泡自動折行不一致。
+- 修正 Instagram Highlight 改用標準 JST 時間格式、標題與精選連結；調整 X/twitter Repost 與 TikTok Repost／Like 改用「截取時間」緊接「原文時間」置於原作者與內文上方，並補齊 X 手動下載引用貼文的原文資訊。
+- 新增共用文案切分模組 `src/telegram-text.mjs`，讓 Instagram 自動監控、Instagram 手動下載、TikTok 內容與 X 一致採用 1024 字元標題上限，超長文案與末尾連結自動補發為後續文字訊息。
+- 修正 TikTok 內容影片（含 9:16、16:9 等比例）未帶 `width`、`height`、`duration`、`thumbnail`、`cover` 導致 Telegram 顯示變形的問題，並補上 Instagram 影片寬高透傳及 PNG／JPEG（含 EXIF 方向）／WebP 圖片顯示比例檢查。
+- 補齊 Instagram 自動監控 Story 連結（`https://www.instagram.com/stories/{user}/{pk}/`），將三平台內容通知欄位標籤全面英文化（`Captured:`、`Original:`、`Author:`、`Highlight:`、`Username:`、`Bio:`、`Published: Unknown`、`Captured: Unknown`），並區分 TikTok LIVE 開播通知 `[TikTok Live Recording]` 與錄影完成 `[TikTok Live]` 且附上直播連結。
+- 新增 [全平台 Telegram 內容通知格式總覽](docs/architecture/telegram-message-formats.md)（中英雙語），彙整三平台自動與手動下載訊息格式、長文補發與媒體比例規範。
+
+
 ## 2026-11-30｜文件帳號遮蔽
 
 - 遮蔽文件與變更紀錄中的監控帳號名稱。

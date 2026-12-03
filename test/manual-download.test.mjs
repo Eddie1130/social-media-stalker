@@ -394,3 +394,18 @@ test('one queue notice follows Instagram, X and TikTok even when request IDs coi
   assert.match(updates[0].body.text, /1\/3/);
   assert.match(updates[1].body.text, /2\/3/);
 });
+
+test('manual Instagram downloads use standardized format and send remaining caption after media', async t => {
+  const f = fixture(t);
+  const longText = '字'.repeat(1300);
+  f.result.takenAt = 1792080000;
+  f.result.caption = longText;
+  ready(f, [fileRecord(f, '7')]);
+  const calls = [];
+  const delivery = new ManualDelivery({ root: f.root, dir: f.controlDir, stateDir: f.stateDir, settings: () => f.settings });
+  await delivery.drain({ call: async (method, body, opts) => { opts?.beforeRequest?.(); calls.push({ method, body }); return { message_id: calls.length }; } });
+  assert.deepEqual(calls.map(c => c.method), ['sendPhoto', 'sendMessage']);
+  assert.ok(calls[0].body.caption.length <= 1024);
+  assert.equal(calls[0].body.caption + calls[1].body.text,
+    `@alice\n[Instagram Post]\n66\n2026-10-16 01:00:00 JST\n${longText}\nhttps://www.instagram.com/p/ABC/`);
+});

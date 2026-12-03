@@ -8,6 +8,7 @@ import { albumPlan, ManualDelivery } from './manual-delivery.mjs';
 import { videoAttributes, videoPreview } from './video-attributes.mjs';
 import { parseXLink } from './x-model.mjs';
 import { formatJST } from './time-jst.mjs';
+import { splitCaption, textChunks } from './telegram-text.mjs';
 
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const username = value => typeof value === 'string' && /^[a-z0-9_]{1,15}$/.test(value);
@@ -33,7 +34,7 @@ function notificationText(event) {
       `@${username}`,
       type,
       statusId,
-      time,
+      time || 'Published: Unknown',
       result.caption,
       result.url,
       quoteSeparator,
@@ -46,13 +47,15 @@ function notificationText(event) {
       quoteUrl,
     ].filter(Boolean).join('\n');
   }
-  const displayTime = kind === 'repost' ? `爬取時間：${time}` : (!repost && time) || '發佈時間未知';
+  const displayTime = repost ? `Captured: ${formatJST(event.at)}` : time || 'Published: Unknown';
   return [
-    `@${username}`, repost ? type : `${type} ${statusId}`,
+    `@${username}`,
+    type,
+    statusId,
     displayTime,
-    repost ? `原作者 @${author}` : '',
+    repost && time ? `Original: ${time}` : '',
+    repost ? `Author: @${author}` : '',
     result.caption,
-    repost && time ? `原文時間：${time}` : '',
     result.url,
   ].filter(Boolean).join('\n');
 }
@@ -92,18 +95,6 @@ function validateState(state) {
         (entry.inflight !== undefined && (!object(entry.inflight) || !Number.isFinite(entry.inflight.at)))) throw Error('X_DELIVERY_HISTORY_INVALID');
   }
   return state;
-}
-
-export function xTextChunks(text) {
-  const limit = 4000;
-  const chunks = [];
-  for (let start = 0; start < text.length;) {
-    let end = Math.min(text.length, start + limit);
-    // Avoid splitting a UTF-16 surrogate pair between Telegram messages.
-    if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
-    chunks.push(text.slice(start, end)); start = end;
-  }
-  return chunks;
 }
 
 export class XDelivery {
@@ -198,23 +189,22 @@ export class XDelivery {
     }
     const result = event.result;
     // A receipt started before this format change must resume at the original text offsets.
-    entry.standardFormat ??= !event.manual && entry.nextText === 0 && entry.nextGroup === 0;
+    entry.standardFormat ??= entry.nextText === 0 && entry.nextGroup === 0;
     const text = event.type === 'notice' ? event.text : entry.standardFormat ? notificationText(event) : [
       `[${event.kind.toUpperCase()}] @${event.username}`,
       Number.isFinite(event.publishedAt) ? `${event.kind === 'repost' ? '原文時間' : '發表時間'}：${formatJST(event.publishedAt)}` : '',
       event.kind === 'repost' ? `偵測時間：${formatJST(event.at)}（非精確轉發時間）` : '',
       result.url, result.caption,
     ].filter(Boolean).join('\n');
-    const plan = result ? albumPlan(result.files) : { groups: [], oversized: [] };
+    const plan = result ? albumPlan(result.files, undefined, { root: this.root }) : { groups: [], oversized: [] };
     // Existing receipts may already have sent text using the old delivery order.
     if (plan.groups.length && entry.captionMode === undefined && entry.nextText === 0 && entry.nextGroup === 0) {
       entry.captionMode = true; this.persist();
     }
     const captionMode = entry.captionMode === true;
-    let captionEnd = Math.min(text.length, 1024);
-    if (captionEnd < text.length && /[\uD800-\uDBFF]/.test(text[captionEnd - 1])) captionEnd--;
-    const caption = text.slice(0, captionEnd);
-    const texts = xTextChunks(captionMode ? text.slice(captionEnd) : text);
+    const split = splitCaption(text);
+    const caption = split.caption;
+    const texts = captionMode ? split.tail : textChunks(text);
     const sendTexts = async (chunks, allowLocalError = false) => {
       while (entry.nextText < chunks.length && !entry.uncertain && (!entry.localError || allowLocalError) && !stopping()) {
         if (!this.eligible(event, recipient)) return true;
@@ -250,7 +240,7 @@ export class XDelivery {
       entry.nextGroup++; delete entry.documents; this.persist();
     }
     if (captionMode && !entry.uncertain && !stopping()) {
-      const remaining = entry.nextGroup === 0 && entry.localError ? xTextChunks(text) : texts;
+      const remaining = entry.nextGroup === 0 && entry.localError ? textChunks(text) : texts;
       if (!await sendTexts(remaining, true)) return false;
     }
     if (stopping()) return false;

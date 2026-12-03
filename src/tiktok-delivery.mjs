@@ -6,13 +6,46 @@ import { tikTokContentPlan, contentBody } from './tiktok-content-files.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { load } from './error-monitor.mjs';
 import { XDelivery } from './x-delivery.mjs';
 import { tikTokName } from './tiktok-settings.mjs';
 
+function asDocuments(method, body) {
+  if (method === 'sendPhoto' || method === 'sendVideo') {
+    const media = body.photo || body.video;
+    return { method: 'sendDocument', body: { chat_id: body.chat_id, document: media, ...(body.caption !== undefined ? { caption: body.caption } : {}) } };
+  }
+  if (method === 'sendMediaGroup' && Array.isArray(body.media)) {
+    return { method: 'sendMediaGroup', body: { chat_id: body.chat_id, media: body.media.map(item => ({ type: 'document', media: item.media, ...(item.caption !== undefined ? { caption: item.caption } : {}) })) } };
+  }
+  return null;
+}
+
 // Reuse the established durable, per-recipient acknowledgement/uncertainty logic.
 export class TikTokDelivery extends XDelivery {
-  constructor(options) { super({ ...options, dir: path.join(options.dir, 'tiktok') }); this.uploadTimeoutMs = 3600000; }
+  constructor(options) {
+    super({ ...options, dir: path.join(options.dir, 'tiktok') });
+    this.uploadTimeoutMs = 3600000;
+    this.probe = options.probe || videoAttributes;
+    this.preview = options.preview || videoPreview;
+  }
+  async enrichVideo(item, index, files) {
+    const media = item.video || item.media;
+    if (typeof media !== 'string' || !media.startsWith('file://')) return;
+    const filename = fileURLToPath(media);
+    const attributes = await this.probe(filename);
+    if (!attributes) return;
+    Object.assign(item, attributes);
+    const preview = await this.preview(filename, attributes);
+    if (!preview) return;
+    const blob = new Blob([preview], { type: 'image/jpeg' });
+    for (const field of ['thumbnail', 'cover']) {
+      const name = field === 'thumbnail' && index === 0 ? field : field + index;
+      files.push({ name, blob, filename: field + '.jpg' });
+      item[field] = 'attach://' + name;
+    }
+  }
   eligible(event, recipient) {
     const s = this.settings(), user = s.users[recipient.userId];
     if (recipient.requestId) {
@@ -72,7 +105,20 @@ export class TikTokDelivery extends XDelivery {
           if (event.kind === 'video' && !items[i]) { entry.nextGroup = i + 1; this.persist(); continue; }
           let files = [];
           let body = { chat_id: recipient.userId, text: event.text }, method = 'sendMessage';
-          if (content) { method = items[i].method; body = { chat_id: recipient.userId, ...contentBody(this.root, event, items[i]) }; }
+          if (content) {
+            method = items[i].method;
+            body = { chat_id: recipient.userId, ...contentBody(this.root, event, items[i]) };
+            if (entry.documents === true) {
+              const fallback = asDocuments(method, body);
+              if (fallback) { method = fallback.method; body = fallback.body; }
+            } else if (method === 'sendVideo') {
+              await this.enrichVideo(body, 0, files);
+            } else if (method === 'sendMediaGroup' && Array.isArray(body.media)) {
+              for (const [index, item] of body.media.entries()) {
+                if (item.type === 'video') await this.enrichVideo(item, index, files);
+              }
+            }
+          }
           else if (items[i]) {
             const group = items.slice(i, i + 10);
             const media = [];
@@ -82,19 +128,7 @@ export class TikTokDelivery extends XDelivery {
               if (!filename.startsWith(root + path.sep) || !fs.statSync(filename).isFile() || fs.statSync(filename).size > 2_000_000_000) throw Error('TIKTOK_FILE_INVALID');
               const item = {type:'video', media:'file://' + filename, supports_streaming:true};
               if (i === 1 && index === 0) item.caption = (event.text || `🎥 TikTok LIVE recording\n${path.basename(filename)}`).slice(0,1024);
-              const attributes = await videoAttributes(filename);
-              if (attributes) {
-                Object.assign(item, attributes);
-                const preview = await videoPreview(filename, attributes);
-                if (preview) {
-                  const blob = new Blob([preview], {type:'image/jpeg'});
-                  for (const field of ['thumbnail','cover']) {
-                    const name = field === 'thumbnail' && index === 0 ? field : field + index;
-                    files.push({name, blob, filename:field+'.jpg'});
-                    item[field] = 'attach://' + name;
-                  }
-                }
-              }
+              await this.enrichVideo(item, index, files);
               media.push(item);
             }
             if (media.length === 1) {
@@ -106,8 +140,12 @@ export class TikTokDelivery extends XDelivery {
             i += group.length - 1;
           }
           const outcome = await this.send(client, entry, method, body, files, method === 'sendMediaGroup' ? body.media.length : 1, () => this.eligible(event, recipient));
+          if (outcome === 'rejected' && content && !entry.documents && asDocuments(method, body)) {
+            entry.documents = true; delete entry.retryAt; delete entry.localError; this.persist();
+            i--; continue;
+          }
           if (outcome !== 'sent') { ok = false; break; }
-          entry.nextGroup = i + 1; this.persist();
+          entry.nextGroup = i + 1; delete entry.documents; this.persist();
         }
         if (entry.nextGroup === items.length) { entry.done = true; this.persist(); }
       }

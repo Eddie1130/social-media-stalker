@@ -1,25 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { xTextChunks } from './x-delivery.mjs';
+import { fileURLToPath } from 'node:url';
+import { splitCaption, textChunks } from './telegram-text.mjs';
+import { imageDimensions, photoFitsTelegram } from './video-attributes.mjs';
 
-function photoDimensions(file) {
-  const fd = fs.openSync(file, 'r');
-  try {
-    const bytes = Buffer.alloc(Math.min(65536, fs.statSync(file).size)); fs.readSync(fd, bytes, 0, bytes.length, 0);
-    if (bytes.length >= 24 && bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) return [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
-    if (bytes[0] !== 255 || bytes[1] !== 216) return null;
-    for (let at = 2; at + 8 < bytes.length;) {
-      if (bytes[at] !== 255) return null;
-      const marker = bytes[at + 1], length = bytes.readUInt16BE(at + 2);
-      if ([192,193,194,195,197,198,199,201,202,203,205,206,207].includes(marker)) return [bytes.readUInt16BE(at + 7), bytes.readUInt16BE(at + 5)];
-      if (length < 2) return null; at += 2 + length;
-    }
-    return null;
-  } finally { fs.closeSync(fd); }
-}
 export function tikTokContentPlan(event, root) {
-  const caption = typeof event.mediaCaption === 'string' && event.files.length ? event.mediaCaption.slice(0, 900) : undefined;
-  const actions = xTextChunks(caption !== undefined ? '' : event.text).map(text => ({ method: 'sendMessage', body: { text } }));
+  const hasMediaCaption = typeof event.mediaCaption === 'string' && event.files.length > 0;
+  const fullCaption = hasMediaCaption
+    ? (typeof event.text === 'string' && event.text.startsWith(event.mediaCaption) ? event.text : event.mediaCaption)
+    : '';
+  const { caption, tail } = hasMediaCaption ? splitCaption(fullCaption) : { caption: undefined, tail: [] };
+  const actions = hasMediaCaption ? [] : textChunks(event.text).map(text => ({ method: 'sendMessage', body: { text, link_preview_options: { is_disabled: true } } }));
   let group = [], captionAttached = false;
   const flush = () => {
     if (!group.length) return;
@@ -32,17 +23,18 @@ export function tikTokContentPlan(event, root) {
   };
   for (const file of event.files) {
     let type = /\.mp4$/.test(file) ? 'video' : 'document';
-    if (root && /\.(jpg|png)$/.test(file)) {
+    if (root && /\.(jpg|png|webp)$/.test(file)) {
       const url = contentBody(root, event, { body: { document: 'local:' + file } }).document;
-      const filename = new URL(url);
-      const dimensions = photoDimensions(filename);
-      if (fs.statSync(filename).size <= 10_000_000 && dimensions && dimensions.every(n => n > 0) && dimensions[0] + dimensions[1] <= 10000 && Math.max(...dimensions) / Math.min(...dimensions) <= 20) type = 'photo';
+      const filename = fileURLToPath(url);
+      const dimensions = imageDimensions(filename);
+      if (photoFitsTelegram(fs.statSync(filename).size, dimensions)) type = 'photo';
     }
     if (group.length && (type === 'document') !== (group[0].type === 'document')) flush();
     group.push({ type, media: 'local:' + file, ...(type === 'video' ? { supports_streaming: true } : {}) });
     if (group.length === 10) flush();
   }
   flush();
+  for (const text of tail) actions.push({ method: 'sendMessage', body: { text, link_preview_options: { is_disabled: true } } });
   return actions;
 }
 export function contentBody(root, event, action) {
