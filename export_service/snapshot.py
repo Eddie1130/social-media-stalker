@@ -131,6 +131,15 @@ def x_media_alt(event, files):
     raw = event.get("raw")
     if isinstance(raw, dict):
         collect(raw.get("raw_twscrape", raw))
+    backfill_alts = {}
+    backfill = event.get("altBackfill")
+    if isinstance(backfill, dict) and isinstance(backfill.get("media"), list):
+        for entry in backfill["media"]:
+            if not isinstance(entry, dict):
+                continue
+            sid, idx, alt = str(entry.get("sourceId", "")), entry.get("index"), entry.get("altText")
+            if sid and isinstance(idx, int) and isinstance(alt, str) and alt.strip():
+                backfill_alts[(sid, idx)] = alt
     identities = {}
     for file in files:
         match = re.fullmatch(r"(\d+)_(\d{2,4})\.(?:jpg|jpeg|png|webp|mp4|gif)", PurePosixPath(file).name)
@@ -144,7 +153,8 @@ def x_media_alt(event, files):
         if not isinstance(index, int):
             continue
         file = identities.get((source, index))
-        text = descriptions.get((source, url_key(item.get("url"))))
+        direct = item.get("altText") if isinstance(item.get("altText"), str) and item.get("altText").strip() else None
+        text = direct or backfill_alts.get((source, index)) or descriptions.get((source, url_key(item.get("url"))))
         if file and file not in seen and text:
             output.append({"file": file, "altText": text})
             seen.add(file)
@@ -170,7 +180,12 @@ class Snapshot:
                 return matches[0]
         if not any(relative.startswith(prefix + "/") for prefix in self.account_roots):
             raise ValueError("UNSAFE_ACCOUNT_PATH")
-        if Path(relative).suffix.lower() not in MEDIA and Path(relative).name != "caption.txt" and not (self.platform == "x" and re.search(r"/posts/\d+\.txt$", relative)):
+        if (
+            Path(relative).suffix.lower() not in MEDIA
+            and Path(relative).name != "caption.txt"
+            and not (self.platform == "ig" and relative.endswith("/avatar/history.json"))
+            and not (self.platform == "x" and re.search(r"/posts/\d+\.txt$", relative))
+        ):
             return
         if any(part.startswith(".") or ".part" in part or part in {"manual", "media"} and self.platform == "tt" for part in PurePosixPath(relative).parts):
             return
@@ -218,7 +233,7 @@ class Snapshot:
         uid = ids[0]
         base = "instagram/" + folder_name(layout.get("accounts", {}).get(uid, self.name))
         self.account_roots = [base]
-        for category in ("stories", "posts", "highlight"):
+        for category in ("stories", "posts", "highlight", "avatar"):
             self.walk(base + "/" + category)
         archive = read_json(self.state, f"archive-{uid}.json", {})
         for iid, record in archive.get("saved", {}).items():
@@ -234,10 +249,15 @@ class Snapshot:
                 relative = base + "/" + asset["relativePath"]
                 relative = self.add(relative, True) or relative
                 code = asset.get("code")
-                url = f"https://www.instagram.com/p/{code}/" if code and re.fullmatch(r"[A-Za-z0-9_-]+", code) else None
                 if asset.get("kind") == "highlight":
                     url = f"https://www.instagram.com/stories/highlights/{asset['parent']}/"
-                self.records.append({"kind": asset.get("kind"), "id": asset.get("id"), "publishedAt": asset.get("takenAt"), "url": url, "caption": catalog.get("captions", {}).get(asset.get("parent"), {}).get("text", ""), "files": [relative]})
+                elif asset.get("kind") == "avatar":
+                    url = f"https://www.instagram.com/{self.name}/"
+                elif code and re.fullmatch(r"[A-Za-z0-9_-]+", code):
+                    url = f"https://www.instagram.com/{'reel' if asset.get('isReel') else 'p'}/{code}/"
+                else:
+                    url = None
+                self.records.append({"kind": "reel" if asset.get("isReel") else asset.get("kind"), "id": asset.get("id"), "publishedAt": asset.get("takenAt") or asset.get("detectedAt"), "url": url, "caption": catalog.get("captions", {}).get(asset.get("parent"), {}).get("text", ""), "files": [relative]})
 
     def twitter(self):
         base = "x/" + self.name

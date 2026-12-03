@@ -1,4 +1,30 @@
 const INSTAGRAM_HOST_RE = /(^|\.)instagram\.com$/i;
+const GRAPHQL_PATH_RE = /^\/(?:api\/graphql|graphql\/query)\/?$/i;
+const ALLOWED_RELAY_FORM_KEYS = new Set([
+  '__a',
+  '__d',
+  '__user',
+  '__comet_req',
+  'fb_api_caller_class',
+  'server_timestamps',
+  'lsd',
+  'fb_dtsg',
+  'jazoest',
+  'fb_api_req_friendly_name',
+  'doc_id',
+  'variables',
+]);
+
+export const READONLY_GRAPHQL_OPERATIONS = new Set([
+  'PolarisProfilePostsQuery',
+  'PolarisProfilePostsTabContentQuery_connection',
+  'PolarisProfileReelsTabContentQuery',
+  'PolarisProfileReelsTabContentQuery_connection',
+  'PolarisProfileStoryHighlightsTrayContentQuery',
+  'PolarisStoriesV3HighlightsPageQuery',
+  'PolarisProfilePageContentQuery',
+  'PolarisStoriesV3ReelPageStandaloneQuery',
+]);
 
 function safeDecode(s) {
   try { return decodeURIComponent(s); } catch { return s; }
@@ -22,28 +48,83 @@ function extractFriendlyName(body = '') {
   );
 }
 
-function hasReadReceiptMarker(text = '') {
+export function hasReadReceiptMarker(text = '') {
   const t = `${text}\n${safeDecode(text)}`;
   return (
     /PolarisStoriesV3SeenMutation/i.test(t) ||
     /\bSeenMutation\b/i.test(t) ||
-    /MarkThreadAsRead/i.test(t)
+    /MarkThreadAsRead/i.test(t) ||
+    /\/seen\/?|\/mark_seen\/?/i.test(t)
   );
 }
 
-function matchesGraphqlRule(body, rule) {
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+export function validateReadOnlyCatalogSpec(spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+    throw Error('CATALOG_READONLY_GUARD_REJECTED');
+  }
+  const method = String(spec.method || '').toUpperCase();
+  const pathname = String(spec.path || '');
+  if (hasReadReceiptMarker(`${pathname} ${spec.friendly || ''} ${JSON.stringify(spec.variables || '')}`)) {
+    throw Error('CATALOG_READONLY_GUARD_REJECTED');
+  }
+  if (method === 'GET') {
+    const allowedGet =
+      /^\/api\/v1\/friendships\/\d{1,30}\/(?:followers|following)\/$/.test(pathname) ||
+      /^\/api\/v1\/media\/\d{1,30}\/info\/$/.test(pathname);
+    if (!allowedGet || spec.friendly || spec.form) {
+      throw Error('CATALOG_READONLY_GUARD_REJECTED');
+    }
+    return true;
+  }
+  if (method === 'POST') {
+    if (
+      !GRAPHQL_PATH_RE.test(pathname) ||
+      !READONLY_GRAPHQL_OPERATIONS.has(spec.friendly) ||
+      !/^\d{1,30}$/.test(String(spec.doc || '')) ||
+      !spec.variables ||
+      typeof spec.variables !== 'object' ||
+      Array.isArray(spec.variables)
+    ) {
+      throw Error('CATALOG_READONLY_GUARD_REJECTED');
+    }
+    return true;
+  }
+  throw Error('CATALOG_READONLY_GUARD_REJECTED');
+}
+
+function matchesGraphqlRule(body, rule, pathname = '/graphql/query') {
+  const expectedPath = rule.path || '/graphql/query';
+  if (pathname.replace(/\/$/, '') !== expectedPath.replace(/\/$/, '')) return false;
+
   const p = parseForm(body);
   const friendlyName = p.get('fb_api_req_friendly_name') || '';
   const docId = p.get('doc_id') || '';
 
   if (friendlyName !== rule.friendlyName) return false;
   if (String(docId) !== String(rule.docId)) return false;
+  if (!READONLY_GRAPHQL_OPERATIONS.has(friendlyName)) return false;
 
   let variables;
   try {
     variables = JSON.parse(p.get('variables') || '{}');
   } catch {
     return false;
+  }
+
+  if (rule.variables && typeof rule.variables === 'object' && !Array.isArray(rule.variables)) {
+    const keys = [...p.keys()];
+    if (keys.length !== new Set(keys).size || !keys.every(k => ALLOWED_RELAY_FORM_KEYS.has(k))) {
+      return false;
+    }
+    return canonicalJson(variables) === canonicalJson(rule.variables);
   }
 
   // Exact expected shape for the read-only standalone Story query.
@@ -124,7 +205,7 @@ export async function installNetworkGuard(
       return;
     }
 
-    if (hasReadReceiptMarker(`${friendlyName}\n${body}`)) {
+    if (hasReadReceiptMarker(`${parsedUrl?.pathname || ''}\n${friendlyName}\n${body}`)) {
       stats.blockedReadReceipt++;
       log('CRITICAL_BLOCKED_READ_RECEIPT', {
         method,
@@ -143,11 +224,11 @@ export async function installNetworkGuard(
     }
 
     if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
-      const isGraphql = parsedUrl && /\/graphql\/query\/?$/i.test(parsedUrl.pathname);
+      const isGraphql = parsedUrl && GRAPHQL_PATH_RE.test(parsedUrl.pathname);
 
       if (isGraphql) {
         const matchedExactRule = allowedGraphqlRules.some(rule =>
-          matchesGraphqlRule(body, rule)
+          matchesGraphqlRule(body, rule, parsedUrl.pathname)
         );
 
         if (matchedExactRule) {

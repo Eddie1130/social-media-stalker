@@ -57,7 +57,7 @@ https://www.instagram.com/stories/target_user/1234567890123456789/
 
 *(若 `story.id` 帶 `_userId` 後綴，Story 連結會自動擷取底線前的 media pk 組成標準連結。)*
 
-### 2. Post（自動監控）
+### 2. Post / Reel（自動監控）
 - **來源程式**：`src/instagram/catalog-api.mjs`、`src/instagram/catalog-watch.mjs`、`src/instagram/watch-media.mjs`、`src/telegram/telegram-delivery.mjs`
 - **傳送方式**：`sendPhoto` / `sendVideo` / `sendMediaGroup`（超長時接續補發 `sendMessage`）
 
@@ -69,6 +69,8 @@ https://www.instagram.com/stories/target_user/1234567890123456789/
 {貼文內文}
 https://www.instagram.com/p/{shortcode}/
 ```
+
+*(來自獨立 Reels 分頁的新項目將第 2 行替換為 `[Instagram Reel]` 並使用 `https://www.instagram.com/reel/{shortcode}/`，沿用既有 Post 通知開關與去重。)*
 
 ### 3. Highlight（自動監控）
 - **來源程式**：`src/instagram/catalog-watch.mjs`、`src/telegram/telegram-delivery.mjs`
@@ -259,6 +261,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | Instagram | Story（自動／手動） | `[Instagram Story]` | `{storyId}` | `{JST}` + Story URL | 自動補發 `sendMessage` |
 | Instagram | Post（自動／手動） | `[Instagram Post]` | `{postId}` | `{JST}` + Post URL | 自動補發 `sendMessage` |
+| Instagram | Reel（獨立 Reels 自動監控） | `[Instagram Reel]` | `{reelId}` | `{JST}` + Reel URL | 自動補發 `sendMessage` |
 | Instagram | Highlight（自動／手動） | `[Instagram Highlight]` | `{highlightId}` | `{JST}` → `Highlight: {title}` + URL | 自動補發 `sendMessage` |
 | X/twitter | Post（自動／手動） | `[X/twitter Post]` | `{statusId}` | `{JST}` + URL | 自動補發 `sendMessage` |
 | X/twitter | Reply（自動／手動） | `[X/twitter Reply]` | `{statusId}` | `{JST}` + URL | 自動補發 `sendMessage` |

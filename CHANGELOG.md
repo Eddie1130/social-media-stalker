@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-03｜Instagram 與 X 封存增強（Reels、頭像版本追蹤、內嵌過濾、ALT 補抓與端點冷卻保留）
+
+- **Instagram 獨立 Reels 分頁自動掃描**：
+  - 於 `src/instagram/catalog-api.mjs`、`src/instagram/fetch-catalog.mjs`、`src/instagram/catalog-watch.mjs` 與 `src/instagram/watch-media.mjs` 新增獨立 Reels 分頁自動掃描，嚴格分離首頁（`PolarisProfileReelsTabContentQuery`）與分頁（`PolarisProfileReelsTabContentQuery_connection`）查詢參數，加入嚴格 schema 驗證、cursor／media 去重、`REELS_MAX_PAGES=120` 頁數上限、與主格 `posts.records` 共用 ID 去重及摘要頁單篇 `reelMedia` 補查；新獨立 Reel 以 `[Instagram Reel]` 與 `/reel/{code}/` 通知並納入 ZIP 匯出。
+  - 強化 `src/instagram/network-guard.mjs` 唯讀允許清單（`READONLY_GRAPHQL_OPERATIONS`、`validateReadOnlyCatalogSpec` 與 `/api/graphql` 精確變數比對），所有 catalog 請求一律通過唯讀防護檢查。
+- **Instagram 頭像版本追蹤與去重**：
+  - 透過唯讀 `PolarisProfilePageContentQuery` 定期封存高畫質頭像至 `downloads/instagram/<account>/avatar/`，驗證 `.cdninstagram.com`／`.fbcdn.net` 主機白名單；優先以 `profile_pic_id` 識別版本，缺漏時改以 `uid` 與剝離輪換簽章參數後的 CDN 路徑雜湊值（SHA-256）去重，並原子寫入 `avatar/history.json`（含變更與回退紀錄）及納入 ZIP 匯出。
+- **X／Twitter 過濾內嵌貼文避免污染分頁**：
+  - 於 `x_worker/x_archive.py` 新增 `extract_primary_tweet_ids`、`primary_tweets_from_response`、`retain_photo_alt` 與 `PrimaryTweetAPI`，僅保留 `TimelineTweet` 主貼文 ID 計入搜尋與時間軸分頁邊界（缺主貼文結構時 fail-closed 拋出 `X_UNSUPPORTED_TIMELINE_SCHEMA`），避免內嵌 quote／parent 貼文污染結果與 `limit`。
+- **X／Twitter 舊封存純補抓圖片 ALT（防倒退）**：
+  - 新增 `x_worker/x_alt_backfill.py` 與 `x_history_worker.py alt-backfill` 子命令，僅補查貼文 metadata 不重新下載圖片，寫回前核對貼文 ID、作者、URL 配置、本機圖片大小／檔頭簽章／SHA-256 及並發修改檢查；API 重查省略 ALT 時絕不覆蓋先前已保存的有效 ALT，並同步讓 `export_service/snapshot.py` 讀取寫回後的 `altText`／`altBackfill`。
+- **X／Twitter 重匯 Cookie／重啟保留端點冷卻**：
+  - 新增 `x_worker/x_account_pool.py` 與 `x_history_worker.py import-cookie` 子命令（支援 Netscape／JSON／Cookie header），更新憑證並重新啟用帳號時明確保留 `accounts.db` 既有的各端點 rate-limit `locks`，並以 `(cookies, mtime_ns)` SHA-256 marker 防止子程序重啟誤重啟已失效帳號。
+- **測試與文件**：新增 `test/node/ig-reels-avatar.test.mjs`、`test/python/test_x_enhancements.py` 與 `test/runtime/runtime_export.py` 匯出案例；更新 `docker/compose.watch.yml`、`.env.example`、`docs/operations/instagram.md`、`docs/operations/x.md`、`docs/architecture/telegram-message-formats.md` 與 `todo.md`。
+
 ## 2026-12-03｜全面審查與改進專案文件、補齊全景架構與各頁解說圖表
 
 - **語言統一與私人資訊佔位化**：全面將 `docs/` 與 `README.md` 統一為繁體中文為主（保留技術專有名詞與指令），改寫原為英文主體的 `docs/operations/instagram.md`，並將文件中殘留的私人網域、NAS 使用者帳號與本機絕對路徑替換為標準佔位符。

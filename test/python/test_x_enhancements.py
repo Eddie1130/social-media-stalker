@@ -1,0 +1,412 @@
+"""Offline tests for X primary tweet filtering, cookie cooldown preservation, and non-regressive ALT backfill."""
+import asyncio
+import contextlib
+from datetime import datetime, timedelta, timezone
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "x_worker"))
+sys.path.insert(0, str(ROOT))
+if importlib.util.find_spec("twscrape") is None:
+    sys.modules["twscrape"] = types.SimpleNamespace(API=object, models=types.SimpleNamespace())
+
+import x_account_pool as pool_mod
+import x_alt_backfill as alt_mod
+import x_archive as archive
+import x_history_worker as worker
+
+
+def make_tweet(tweet_id, *, photos=None, quoted=None, retweeted=None):
+    photo_objs = photos or []
+    return types.SimpleNamespace(
+        id=int(tweet_id),
+        user=types.SimpleNamespace(id=42, username="alice"),
+        rawContent=f"tweet {tweet_id}",
+        date=datetime(2026, 11, 1, tzinfo=timezone.utc),
+        media=types.SimpleNamespace(photos=photo_objs, videos=[], animated=[]),
+        quotedTweet=quoted,
+        retweetedTweet=retweeted,
+    )
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+class PrimaryTweetFilterTests(unittest.TestCase):
+    def test_embedded_quotes_and_parents_are_excluded_from_primary_results(self):
+        payload = {
+            "data": {
+                "instructions": [
+                    {
+                        "entries": [
+                            {
+                                "content": {
+                                    "itemContent": {
+                                        "itemType": "TimelineTweet",
+                                        "tweet_results": {
+                                            "result": {
+                                                "rest_id": "900",
+                                                "legacy": {
+                                                    "extended_entities": {
+                                                        "media": [
+                                                            {
+                                                                "type": "photo",
+                                                                "media_url_https": "https://pbs.twimg.com/media/p900.jpg",
+                                                                "ext_alt_text": "primary alt text",
+                                                            }
+                                                        ]
+                                                    }
+                                                },
+                                                "quoted_status_result": {
+                                                    "result": {"rest_id": "10"}
+                                                },
+                                            }
+                                        },
+                                    }
+                                }
+                            },
+                            {
+                                "content": {
+                                    "itemContent": {
+                                        "__typename": "TimelineTweet",
+                                        "tweet_results": {
+                                            "result": {
+                                                "tweet": {"rest_id": "899"}
+                                            }
+                                        },
+                                    }
+                                }
+                            },
+                        ]
+                    }
+                ]
+            }
+        }
+        photo = types.SimpleNamespace(url="https://pbs.twimg.com/media/p900.jpg", altText=None)
+        parsed = [make_tweet(900, photos=[photo], quoted=make_tweet(10)), make_tweet(10), make_tweet(899)]
+        filtered = archive.primary_tweets_from_response(FakeResponse(payload), parse_tweets_fn=lambda _: parsed)
+        self.assertEqual([t.id for t in filtered], [900, 899])
+        self.assertEqual(filtered[0].media.photos[0].altText, "primary alt text")
+
+    def test_missing_timeline_tweet_ids_fails_closed(self):
+        payload = {"data": {"unexpected_shape": []}}
+        with self.assertRaisesRegex(ValueError, "X_UNSUPPORTED_TIMELINE_SCHEMA"):
+            archive.primary_tweets_from_response(FakeResponse(payload), parse_tweets_fn=lambda _: [make_tweet(900)])
+
+    def test_limit_counts_only_primary_tweets_across_pages(self):
+        page1 = FakeResponse({
+            "entries": [
+                {"itemType": "TimelineTweet", "tweet_results": {"result": {"rest_id": "100"}}},
+            ]
+        })
+        page2 = FakeResponse({
+            "entries": [
+                {"itemType": "TimelineTweet", "tweet_results": {"result": {"rest_id": "99"}}},
+                {"itemType": "TimelineTweet", "tweet_results": {"result": {"rest_id": "98"}}},
+            ]
+        })
+
+        def parse_fn(resp):
+            if resp is page1:
+                return [make_tweet(100), make_tweet(1), make_tweet(2)]  # 2 embedded quotes
+            return [make_tweet(99), make_tweet(3), make_tweet(98)]
+
+        async def raw_pages(*_args, **_kwargs):
+            yield page1
+            yield page2
+
+        raw_api = types.SimpleNamespace(search_raw=raw_pages)
+        wrapped = archive.wrap_primary_api(raw_api, parse_tweets_fn=parse_fn)
+
+        async def collect():
+            return [t.id async for t in wrapped.search("from:alice", limit=2)]
+
+        self.assertEqual(asyncio.run(collect()), [100, 99])
+
+
+class AccountPoolCooldownTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.db = self.root / "accounts.db"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_reimporting_cookies_preserves_existing_endpoint_locks_and_supports_formats(self):
+        future = (datetime.now(timezone.utc) + timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
+        locks = json.dumps({"SearchTimeline": future, "UserTweetsAndReplies": future})
+        with sqlite3.connect(self.db) as conn:
+            pool_mod._ensure_accounts_table(conn)
+            conn.execute(
+                "INSERT INTO accounts(username, password, email, email_password, user_agent, active, locks, cookies, error_msg) VALUES(?,?,?,?,?,?,?,?,?)",
+                ("archive01", "_", "_", "_", "@chrome", 0, locks, '{"auth_token":"old","ct0":"old"}', "session expired"),
+            )
+            conn.commit()
+
+        # Re-import with Netscape cookie format
+        netscape = "\n".join([
+            "# Netscape HTTP Cookie File",
+            ".x.com\tTRUE\t/\tTRUE\t0\tauth_token\tnew-token-secret",
+            ".x.com\tTRUE\t/\tTRUE\t0\tct0\tnew-ct0-secret",
+            ".example.com\tTRUE\t/\tTRUE\t0\tignored\tbad",
+        ])
+        res = pool_mod.upsert_account_cookies(self.db, "archive01", netscape)
+        self.assertEqual(res["status"], "ok")
+        self.assertFalse(res["created"])
+        self.assertTrue(res["active"])
+        self.assertEqual(res["preservedLocks"], 2)
+        self.assertEqual(res["activeLocks"], 2)
+        self.assertNotIn("secret", json.dumps(res))
+
+        with sqlite3.connect(self.db) as conn:
+            active, saved_locks, saved_cookies, error_msg = conn.execute(
+                "SELECT active, locks, cookies, error_msg FROM accounts WHERE username='archive01'"
+            ).fetchone()
+        self.assertEqual(active, 1)
+        self.assertEqual(json.loads(saved_locks), json.loads(locks))
+        self.assertEqual(json.loads(saved_cookies), {"auth_token": "new-token-secret", "ct0": "new-ct0-secret"})
+        self.assertIsNone(error_msg)
+
+        # pool_status still sees account as locked until cooldown finishes
+        status = worker.pool_status(self.db)
+        self.assertEqual(status["active"], 1)
+        self.assertEqual(status["locked"], 1)
+        self.assertEqual(status["available"], 0)
+        self.assertIsNotNone(status["nextAvailableAt"])
+
+    def test_sync_cookie_file_survives_restart_without_reactivating_rejected_login_or_clearing_locks(self):
+        cookie_file = self.root / "cookies.txt"
+        cookie_file.write_text("auth_token=tok1; ct0=ct1\n", encoding="utf-8")
+
+        first = pool_mod.sync_cookie_file(self.db, cookie_file, username="archive01")
+        self.assertTrue(first["updated"])
+
+        future = (datetime.now(timezone.utc) + timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S")
+        with sqlite3.connect(self.db) as conn:
+            conn.execute(
+                "UPDATE accounts SET active = 0, locks = ? WHERE username = 'archive01'",
+                (json.dumps({"SearchTimeline": future}),),
+            )
+            conn.commit()
+
+        # Simulated child restart with identical cookie file: must not reactivate or unlock
+        second = pool_mod.sync_cookie_file(self.db, cookie_file, username="archive01")
+        self.assertEqual(second["status"], "unchanged")
+        self.assertFalse(second["updated"])
+        with sqlite3.connect(self.db) as conn:
+            active, saved_locks = conn.execute("SELECT active, locks FROM accounts WHERE username='archive01'").fetchone()
+        self.assertEqual(active, 0)
+        self.assertIn("SearchTimeline", json.loads(saved_locks))
+
+        # Explicit re-import (touch mtime_ns even with same cookie): reactivates while preserving lock
+        stamp = cookie_file.stat().st_mtime_ns + 2_000_000_000
+        os.utime(cookie_file, ns=(stamp, stamp))
+        third = pool_mod.sync_cookie_file(self.db, cookie_file, username="archive01")
+        self.assertTrue(third["updated"])
+        self.assertEqual(third["activeLocks"], 1)
+        with sqlite3.connect(self.db) as conn:
+            active, saved_locks = conn.execute("SELECT active, locks FROM accounts WHERE username='archive01'").fetchone()
+        self.assertEqual(active, 1)
+        self.assertEqual(json.loads(saved_locks)["SearchTimeline"], future)
+
+    def test_import_cookie_cli_reads_stdin_and_rejects_incomplete_cookies(self):
+        with patch.object(sys, "argv", ["x_history_worker.py", "import-cookie", "--accounts-db", str(self.db), "--account", "archive01"]), \
+             patch.object(sys, "stdin", io.StringIO("auth_token=a1; ct0=c1")), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            code = worker.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue())["status"], "ok")
+        self.assertNotIn("a1", out.getvalue())
+
+        with patch.object(sys, "argv", ["x_history_worker.py", "import-cookie", "--accounts-db", str(self.db), "--account", "archive01"]), \
+             patch.object(sys, "stdin", io.StringIO("auth_token=only-one")), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            code = worker.main()
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out.getvalue())["reason"], "X_COOKIES_INVALID")
+
+
+class AltBackfillTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.posts = self.root / "x" / "alice" / "posts"
+        self.media = self.root / "x" / "alice" / "media"
+        self.posts.mkdir(parents=True)
+        self.media.mkdir(parents=True)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def write_post(self, status_id, *, img_bytes=b"\xff\xd8\xff\xe0" + b"0" * 20, img_url="https://pbs.twimg.com/media/abc1.jpg?name=orig", alt_on_media=None, author="alice"):
+        rel_img = f"x/alice/media/{status_id}_01.jpg"
+        img_path = self.root / rel_img
+        img_path.write_bytes(img_bytes)
+        media_item = {"url": img_url, "mediaType": 1, "sourceId": status_id, "index": 1}
+        if alt_on_media is not None:
+            media_item["altText"] = alt_on_media
+        manifest = {
+            "version": 1,
+            "event": {
+                "targetUsername": "alice",
+                "statusId": status_id,
+                "authorUsername": author,
+                "kind": "post",
+                "text": "hello",
+                "url": f"https://x.com/{author}/status/{status_id}",
+                "publishedAt": 1760544000000,
+                "media": [media_item],
+                "raw": {"id": status_id},
+            },
+            "result": {
+                "username": "alice",
+                "kind": "post",
+                "contentId": status_id,
+                "url": f"https://x.com/{author}/status/{status_id}",
+                "caption": "hello",
+                "files": [{"relativePath": rel_img, "bytes": len(img_bytes), "mediaType": 1}],
+                "errors": [],
+            },
+        }
+        post_file = self.posts / f"{status_id}.json"
+        post_file.write_text(json.dumps(manifest), encoding="utf-8")
+        return post_file, img_path
+
+    def details_response(self, status_id, *, author="alice", media_url="https://pbs.twimg.com/media/abc1.jpg", alt="A sunlit bridge"):
+        return FakeResponse({
+            "data": {
+                "threaded_conversation_with_injections_v2": {
+                    "instructions": [
+                        {
+                            "entries": [
+                                {
+                                    "content": {
+                                        "itemContent": {
+                                            "tweet_results": {
+                                                "result": {
+                                                    "rest_id": status_id,
+                                                    "core": {"user_results": {"result": {"legacy": {"screen_name": author}}}},
+                                                    "legacy": {
+                                                        "extended_entities": {
+                                                            "media": [
+                                                                {
+                                                                    "type": "photo",
+                                                                    "media_url_https": media_url,
+                                                                    "ext_alt_text": alt,
+                                                                }
+                                                            ]
+                                                        }
+                                                    },
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        })
+
+    def test_backfills_missing_alt_without_touching_image_and_preserves_existing_alt_on_omission(self):
+        post_file, img_path = self.write_post("1001")
+        before_img_stat = img_path.stat()
+        calls = []
+
+        async def tweet_details_raw(twid):
+            calls.append(twid)
+            return self.details_response(str(twid), alt="Verified ALT description")
+
+        api = types.SimpleNamespace(tweet_details_raw=tweet_details_raw)
+        state = self.root / "alt-state.json"
+        summary = asyncio.run(alt_mod.backfill_account_alt(root=self.root, username="alice", api=api, state_file=state))
+        self.assertEqual(summary["status"], "complete")
+        self.assertEqual(summary["updatedPosts"], 1)
+        self.assertEqual(summary["updatedImages"], 1)
+        self.assertEqual(calls, [1001])
+
+        # Image file was never touched or re-downloaded
+        after_img_stat = img_path.stat()
+        self.assertEqual((before_img_stat.st_ino, before_img_stat.st_mtime_ns), (after_img_stat.st_ino, after_img_stat.st_mtime_ns))
+
+        saved = json.loads(post_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["event"]["media"][0]["altText"], "Verified ALT description")
+        self.assertEqual(saved["event"]["altBackfill"]["localVerified"], True)
+        self.assertEqual(saved["event"]["altBackfill"]["media"][0]["altText"], "Verified ALT description")
+        self.assertEqual(len(saved["event"]["altBackfill"]["media"][0]["sha256"]), 64)
+
+        # Force re-check where upstream omits ALT: must NEVER erase earlier valid ALT
+        async def omitted_details(twid):
+            return self.details_response(str(twid), alt=None)
+
+        summary2 = asyncio.run(
+            alt_mod.backfill_account_alt(
+                root=self.root,
+                username="alice",
+                api=types.SimpleNamespace(tweet_details_raw=omitted_details),
+                state_file=state,
+                force=True,
+            )
+        )
+        self.assertEqual(summary2["updatedPosts"], 0)
+        self.assertEqual(summary2["preservedExisting"], 1)
+        saved2 = json.loads(post_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved2["event"]["media"][0]["altText"], "Verified ALT description")
+        self.assertEqual(saved2["event"]["altBackfill"]["media"][0]["altText"], "Verified ALT description")
+
+    def test_rejects_corrupt_local_image_author_mismatch_and_media_layout_mismatch(self):
+        # 1. Corrupt local image magic bytes
+        f_bad_img, _ = self.write_post("2001", img_bytes=b"NOT A JPEG AT ALL!!!!")
+        # 2. Author mismatch on upstream
+        f_bad_author, _ = self.write_post("2002")
+        # 3. Media URL layout mismatch on upstream
+        f_bad_media, _ = self.write_post("2003")
+        # 4. Deleted / unavailable upstream
+        f_deleted, _ = self.write_post("2004")
+
+        orig = {p.name: p.read_text(encoding="utf-8") for p in [f_bad_img, f_bad_author, f_bad_media, f_deleted]}
+
+        async def tweet_details_raw(twid):
+            sid = str(twid)
+            if sid == "2002":
+                return self.details_response(sid, author="bob", alt="wrong author")
+            if sid == "2003":
+                return self.details_response(sid, media_url="https://pbs.twimg.com/media/different.jpg", alt="wrong media")
+            if sid == "2004":
+                return None
+            return self.details_response(sid)
+
+        summary = asyncio.run(
+            alt_mod.backfill_account_alt(
+                root=self.root,
+                username="alice",
+                api=types.SimpleNamespace(tweet_details_raw=tweet_details_raw),
+            )
+        )
+        self.assertEqual(summary["updatedPosts"], 0)
+        self.assertEqual(summary["skippedIntegrity"], 1)
+        self.assertEqual(summary["skippedMismatch"], 2)
+        self.assertEqual(summary["unavailable"], 1)
+        for p in [f_bad_img, f_bad_author, f_bad_media, f_deleted]:
+            self.assertEqual(p.read_text(encoding="utf-8"), orig[p.name])
+
+
+if __name__ == "__main__":
+    unittest.main()

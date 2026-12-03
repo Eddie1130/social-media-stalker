@@ -36,7 +36,7 @@ export function recoverableIssue(key, reason) {
   if (/SESSION_INVALID|RELOGIN|UNTRUSTED|CRITICAL_|GUARD_INVARIANT|HISTORY_|INVALID_MEDIA_STATE|MEDIA_STATE_|INVALID_PENDING_MEDIA|SETTINGS_INVALID|INVALID_CONFIG|NAS_INVALID_|CATALOG_INVALID_(HISTORY|PATH|CONFIG)|ENOSPC|EDQUOT|EACCES|EPERM|EROFS|ENOTDIR|NAS_ENOENT|NAS_EIO|(?:HTTP_|http=|TELEGRAM_(?:ERROR_|HTTP_)?)(401|403)(?:$|:)/.test(reason)) return false;
   const operation = key.replace(/^target:[^:]+:/, '');
   if (operation === 'target-runtime' && reason !== 'TARGET_RUNTIME_ERROR' && !/NETWORK|TIMEOUT|ECONN|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH/.test(reason)) return false;
-  return /^(fetch|target-runtime|skipped-media|missing-media:.*|media:.*|archive:.*|catalog-(fetch|archive|telegram|caption):.*|worker-telegram)$/.test(operation);
+  return /^(fetch|target-runtime|skipped-media|missing-media:.*|media:.*|archive:.*|catalog-(fetch|archive|telegram|caption):.*|catalog-avatar-history|worker-telegram)$/.test(operation);
 }
 export class Issues {
   constructor(file, outbox, target) {
@@ -124,6 +124,7 @@ export function eventIssue(row) {
   if (event === 'CATALOG_ARCHIVE_RETRY') return [`catalog-archive:${safe(row.key)}`, row.reason || 'CATALOG_ARCHIVE_FAILED'];
   if (event === 'CATALOG_TELEGRAM_RETRY') return [`catalog-telegram:${safe(row.key)}`, row.reason || 'CATALOG_TELEGRAM_FAILED'];
   if (event === 'CATALOG_CAPTION_RETRY') return [`catalog-caption:${safe(row.id)}`, row.reason || 'CATALOG_CAPTION_FAILED'];
+  if (event === 'CATALOG_AVATAR_HISTORY_RETRY') return ['catalog-avatar-history', row.reason || 'CATALOG_AVATAR_HISTORY_FAILED'];
   if (event === 'NAS_STORAGE_ERROR') return ['nas-storage', row.reason || 'NAS_STORAGE_FAILED'];
   if (event === 'STORY_ARCHIVE_RETRY') return [`archive:${safe(row.id)}`, row.reason || 'NAS_DOWNLOAD_FAILED'];
   if (event === 'STORY_ARCHIVE_RETIRED') return [`archive:${safe(row.id)}`, 'NAS_ABANDONED_AFTER_7_DAYS'];

@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Safe twscrape account-pool cookie import preserving per-endpoint cooldown locks."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import http.cookiejar
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import tempfile
+import uuid
+
+
+ACCOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+ALLOWED_COOKIE_DOMAINS = {"x.com", "twitter.com"}
+
+
+def _validate_path(path: Path | str, *, must_exist: bool = False) -> Path:
+    target = Path(path).expanduser().absolute()
+    if target.is_symlink():
+        raise ValueError("X_UNSAFE_PATH")
+    if must_exist and not target.is_file():
+        raise ValueError("X_COOKIE_FILE_MISSING")
+    return target
+
+
+def _validate_account_name(username: str) -> str:
+    if not isinstance(username, str) or not ACCOUNT_NAME_RE.fullmatch(username) or username in {".", ".."}:
+        raise ValueError("X_INVALID_POOL_ACCOUNT")
+    return username
+
+
+def parse_cookie_input(raw: str) -> dict[str, str]:
+    """Parse JSON dict, Netscape cookie jar, or Cookie header string safely."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("X_COOKIES_INVALID")
+    text = raw.strip()
+    values: dict[str, str] = {}
+
+    if text.startswith("{"):
+        try:
+            loaded = json.loads(text)
+        except ValueError as error:
+            raise ValueError("X_COOKIES_INVALID") from error
+        if not isinstance(loaded, dict):
+            raise ValueError("X_COOKIES_INVALID")
+        for key, value in loaded.items():
+            if isinstance(key, str) and isinstance(value, str) and key.strip() and value.strip():
+                values[key.strip()] = value.strip()
+    elif "\t" in text or text.startswith("# Netscape HTTP Cookie File") or text.startswith("# HTTP Cookie File"):
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as stream:
+                temp_path = Path(stream.name)
+                os.chmod(temp_path, 0o600)
+                if not text.startswith("#"):
+                    stream.write("# Netscape HTTP Cookie File\n")
+                stream.write(text)
+                if not text.endswith("\n"):
+                    stream.write("\n")
+            jar = http.cookiejar.MozillaCookieJar(str(temp_path))
+            jar.load(ignore_discard=True, ignore_expires=True)
+            for cookie in jar:
+                domain = cookie.domain.lstrip(".").lower()
+                if domain in ALLOWED_COOKIE_DOMAINS and cookie.name and cookie.value:
+                    values[cookie.name] = cookie.value
+        except Exception as error:
+            raise ValueError("X_COOKIES_INVALID") from error
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+    else:
+        for chunk in re.split(r"[;\r\n]+", text):
+            chunk = chunk.strip()
+            if not chunk or "=" not in chunk:
+                continue
+            key, value = chunk.split("=", 1)
+            key, value = key.strip(), value.strip()
+            if key and value:
+                values[key] = value
+
+    if not values.get("auth_token") or not values.get("ct0"):
+        raise ValueError("X_COOKIES_INVALID")
+    return values
+
+
+def _ensure_accounts_table(conn: sqlite3.Connection) -> set[str]:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS accounts (
+            username TEXT PRIMARY KEY NOT NULL COLLATE NOCASE,
+            password TEXT NOT NULL,
+            email TEXT NOT NULL,
+            email_password TEXT NOT NULL,
+            user_agent TEXT NOT NULL,
+            active BOOLEAN DEFAULT FALSE NOT NULL,
+            locks TEXT DEFAULT '{}' NOT NULL,
+            stats TEXT DEFAULT '{}' NOT NULL,
+            headers TEXT DEFAULT '{}' NOT NULL,
+            cookies TEXT DEFAULT '{}' NOT NULL,
+            proxy TEXT DEFAULT NULL,
+            mfa_code TEXT DEFAULT NULL,
+            inactive_reason TEXT DEFAULT NULL,
+            error_msg TEXT DEFAULT NULL,
+            last_used TEXT DEFAULT NULL,
+            _tx TEXT DEFAULT NULL
+        )
+        """
+    )
+    rows = conn.execute("PRAGMA table_info(accounts)").fetchall()
+    return {row[1] for row in rows}
+
+
+def _count_locks(locks_raw: str | None, now: datetime) -> tuple[int, int]:
+    if not locks_raw:
+        return 0, 0
+    locks = json.loads(locks_raw)
+    if not isinstance(locks, dict):
+        raise ValueError("X_ACCOUNTS_DB_INVALID")
+    total = len(locks)
+    active = 0
+    for value in locks.values():
+        until = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        if until > now:
+            active += 1
+    return total, active
+
+
+def upsert_account_cookies(
+    db_path: Path | str,
+    username: str,
+    cookies: dict[str, str] | str,
+    *,
+    reactivate: bool = True,
+    now: datetime | None = None,
+) -> dict:
+    """Update account cookies while explicitly preserving existing endpoint locks."""
+    account_name = _validate_account_name(username)
+    parsed = parse_cookie_input(cookies) if isinstance(cookies, str) else dict(cookies)
+    if not isinstance(parsed, dict) or not parsed.get("auth_token") or not parsed.get("ct0"):
+        raise ValueError("X_COOKIES_INVALID")
+    path = _validate_path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    now = now or datetime.now(timezone.utc)
+
+    conn = sqlite3.connect(path, timeout=10)
+    try:
+        conn.execute("PRAGMA busy_timeout=10000")
+        columns = _ensure_accounts_table(conn)
+        if not {"username", "active", "locks", "cookies"}.issubset(columns):
+            raise ValueError("X_ACCOUNTS_DB_INVALID")
+
+        existing = conn.execute(
+            "SELECT active, locks FROM accounts WHERE username = ? COLLATE NOCASE",
+            (account_name,),
+        ).fetchone()
+        serialized = json.dumps(parsed, sort_keys=True)
+
+        if existing is not None:
+            prev_active, locks_raw = existing
+            preserved_locks, active_locks = _count_locks(locks_raw, now)
+            updates = ["cookies = ?"]
+            params: list[object] = [serialized]
+            if "headers" in columns:
+                updates.append("headers = '{}'")
+            if reactivate:
+                updates.append("active = 1")
+            if "error_msg" in columns:
+                updates.append("error_msg = NULL")
+            if "inactive_reason" in columns and reactivate:
+                updates.append("inactive_reason = NULL")
+            params.append(account_name)
+            # Never touch `locks` or `stats`: persisted endpoint rate-limit cooldowns remain authoritative.
+            conn.execute(
+                f"UPDATE accounts SET {', '.join(updates)} WHERE username = ? COLLATE NOCASE",
+                params,
+            )
+            created = False
+            final_active = True if reactivate else bool(prev_active)
+        else:
+            preserved_locks, active_locks = 0, 0
+            insert_cols = ["username", "cookies", "active", "locks"]
+            insert_vals: list[object] = [account_name, serialized, 1 if reactivate else 0, "{}"]
+            defaults = {
+                "password": "_",
+                "email": "_",
+                "email_password": "_",
+                "user_agent": "@chrome",
+                "stats": "{}",
+                "headers": "{}",
+            }
+            for col, default in defaults.items():
+                if col in columns:
+                    insert_cols.append(col)
+                    insert_vals.append(default)
+            placeholders = ",".join("?" for _ in insert_cols)
+            conn.execute(
+                f"INSERT INTO accounts ({', '.join(insert_cols)}) VALUES ({placeholders})",
+                insert_vals,
+            )
+            created = True
+            final_active = bool(reactivate)
+
+        conn.commit()
+    except sqlite3.Error as error:
+        raise ValueError("X_ACCOUNTS_DB_INVALID") from error
+    finally:
+        conn.close()
+
+    with_mode = 0o600
+    try:
+        os.chmod(path, with_mode)
+    except OSError:
+        pass
+
+    return {
+        "status": "ok",
+        "created": created,
+        "active": final_active,
+        "preservedLocks": preserved_locks,
+        "activeLocks": active_locks,
+    }
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with tmp.open("x", encoding="utf-8") as stream:
+            os.chmod(tmp, 0o600)
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _select_sync_account(db_path: Path, explicit: str | None) -> str | None:
+    if explicit is not None:
+        return _validate_account_name(explicit)
+    if not db_path.exists():
+        return "primary"
+    conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=5)
+    try:
+        rows = [row[0] for row in conn.execute("SELECT username FROM accounts ORDER BY rowid").fetchall()]
+    except sqlite3.Error as error:
+        raise ValueError("X_ACCOUNTS_DB_INVALID") from error
+    finally:
+        conn.close()
+    if not rows or any(name.lower() == "primary" for name in rows):
+        return "primary"
+    if len(rows) == 1:
+        return rows[0]
+    return None
+
+
+def sync_cookie_file(
+    db_path: Path | str,
+    cookie_file: Path | str,
+    *,
+    username: str | None = None,
+    marker_path: Path | str | None = None,
+    now: datetime | None = None,
+) -> dict:
+    """Sync a cookie file into accounts.db only when explicitly updated.
+
+    Uses a SHA-256 fingerprint of (cookies, mtime_ns) so worker restarts never
+    reactivate an account that X previously marked inactive, while explicit
+    re-imports update cookies and preserve existing endpoint cooldown locks.
+    """
+    db = _validate_path(db_path)
+    source = _validate_path(cookie_file, must_exist=True)
+    parsed = parse_cookie_input(source.read_text(encoding="utf-8"))
+    target_account = _select_sync_account(db, username)
+    if target_account is None:
+        return {"status": "skipped", "reason": "multiple_accounts_require_explicit_name", "updated": False}
+
+    marker = _validate_path(marker_path) if marker_path else db.parent / f".cookie-{target_account}.sha256"
+    fingerprint = hashlib.sha256(
+        json.dumps([parsed, source.stat().st_mtime_ns], sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+    account_exists = False
+    if db.exists():
+        conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM accounts WHERE username = ? COLLATE NOCASE",
+                (target_account,),
+            ).fetchone()
+            account_exists = row is not None
+        except sqlite3.Error as error:
+            raise ValueError("X_ACCOUNTS_DB_INVALID") from error
+        finally:
+            conn.close()
+
+    if account_exists and marker.is_file() and marker.read_text(encoding="utf-8").strip() == fingerprint:
+        return {"status": "unchanged", "updated": False}
+
+    result = upsert_account_cookies(db, target_account, parsed, reactivate=True, now=now)
+    _atomic_write_text(marker, fingerprint)
+    return {**result, "updated": True}

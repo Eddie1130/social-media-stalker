@@ -76,6 +76,13 @@ flowchart TD
 - **引用貼文與圖片 ALT 保存**：
   - 引用貼文（Quote）會同時保留被引用原文作者、ID、時間與連結，於通知與手動下載一致呈現（格式見 [Telegram 內容通知格式總覽](../architecture/telegram-message-formats.md)）。
   - FxTwitter 與 `twscrape` 都會逐張保存圖片／GIF 的 `altText`（來自來源 `ext_alt_text`）於本機貼文 JSON；申請 ZIP 封存匯出時會自動整理為 `X-ALT.txt` 與 `export-manifest.json` 的 `mediaAlt` 欄位。
+  - **舊封存純補抓圖片 ALT（防倒退）**：針對歷史已封存但缺 `altText` 的舊貼文，可透過 `x_history_worker.py alt-backfill` 只補查 metadata、**不重新下載圖片**，並於寫回前核對貼文 ID、作者、URL 配置與本機圖片大小／檔頭簽章／SHA-256；若 API 重查省略 ALT，**絕不覆蓋先前已保存的有效 ALT**：
+    ```sh
+    ./igctl exec -T x-watch python3 /app/x_worker/x_history_worker.py alt-backfill \
+      --username alice --root /downloads --accounts-db /app/x-accounts/accounts.db \
+      --state /app/state/x/alt-backfill-alice.json --limit 100
+    ```
+    （支援 `--post-id <id>`、`--dry-run` 與 `--force`；遇帳號池限流時安全保留 checkpoint 並回傳 exit code `2`。）
 - **檔案上傳上限**：透過 `igctl` 內建 Local Bot API 時單檔上限為 **2,000 MB**（若改用雲端 Bot API 則為 50 MB）；超過上限的檔案保留於本機並於聊天室回報。單則超過 10 件媒體分組傳送，超長文案自動接續補發文字。
 - **多人與基準規則**：首次成功輪詢只建立基準並靜默封存，不補發既有貼文；新訂閱者加入已被監控的帳號也不重送舊內容。移除最後一位訂閱者才停止後續輪詢，已存檔案保留。
 
@@ -89,12 +96,15 @@ flowchart TD
 
 ```sh
 ./igctl stop x-watch
-./igctl run --rm --no-deps x-watch twscrape --db /app/x-accounts/accounts.db add_cookie archive01
+./igctl run --rm --no-deps x-watch python3 /app/x_worker/x_history_worker.py import-cookie \
+  --accounts-db /app/x-accounts/accounts.db --account archive01
 ./igctl run --rm --no-deps x-watch python3 /app/x_worker/x_history_worker.py status --accounts-db /app/x-accounts/accounts.db
 ./igctl up -d x-watch
 ```
 
-- `archive01` 為本機帳號池識別名稱；互動提示需輸入 `auth_token` 與 `ct0`，切勿放入命令列參數或 Git。
+- `archive01` 為本機帳號池識別名稱；互動提示（或 `--cookie-file` 支援 Netscape／JSON／Cookie header 格式）需提供 `auth_token` 與 `ct0`，切勿放入命令列參數或 Git。
+- **保留端點冷卻鎖**：重匯 Cookie（`import-cookie` 或 `X_COOKIE_FILE` 同步）與子程序重啟皆明確保留 `accounts.db` 既有的各端點 rate-limit `locks`，不解鎖冷卻中端點以避免立即再觸發 429；`X_COOKIE_FILE` 透過內容＋`mtime_ns` 雜湊標記防止子程序重啟誤將已失效 Cookie 重新啟用。
+- **過濾內嵌貼文避免污染分頁**：`x_archive.py` 透過 `PrimaryTweetAPI` 解析 `twscrape` 原始回應，僅將 `TimelineTweet` 主貼文 ID 納入搜尋結果與 `limit` 計數（若回應缺主貼文結構則 fail-closed 報錯），避免內嵌的 quote／parent 貼文誤算為該頁結果或觸發假分頁上限。
 - 帳號池計數每 30 秒唯讀更新。所有帳號限流或暫無可用帳號時，回補會保留 SQLite 進度安靜等待（`X_NO_ACCOUNT_AVAILABLE` 不消耗重試次數、不發暫停通知），帳號恢復後自動續跑。
 - 帳號池連續 3 次檢查無啟用帳號或讀取失敗時才通知 Bot 擁有者，恢復後自動刪除原告警訊息。
 

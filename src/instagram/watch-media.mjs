@@ -307,6 +307,10 @@ export function createTargetWatcher({ target, username, dir, root, interval, con
       };
     } : undefined,
     postsInterval: Number(env.IG_POSTS_INTERVAL_SECONDS || 900),
+    reelsEnabled: env.IG_REELS_ENABLED !== '0',
+    reelsInterval: Number(env.IG_REELS_INTERVAL_SECONDS || env.IG_POSTS_INTERVAL_SECONDS || 900),
+    avatarEnabled: env.IG_AVATAR_ENABLED !== '0',
+    avatarInterval: Number(env.IG_AVATAR_INTERVAL_SECONDS || 3600),
     fetcher: (plan, options) => fetchCatalog(plan, { ...options, env: { ...env, IG_TARGET_USERNAMES: '', IG_TARGET_USERNAME: username, IG_TARGET_USER_ID: target } }),
     highlightsInterval: Number(env.IG_HIGHLIGHTS_INTERVAL_SECONDS || 900),
   }) : null;

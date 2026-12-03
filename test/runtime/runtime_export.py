@@ -459,3 +459,63 @@ class ExportFalseMissingTest(unittest.TestCase):
                 self.assertEqual(stream.read(), b"image")
             (folder / "002.jpg").write_bytes(b"")
             self.assertTrue(Snapshot(root, state, "ig", "alice").collect()["missing"])
+
+    def test_instagram_avatar_reels_and_x_backfilled_alt_exports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "downloads"
+            state = Path(tmp) / "state"
+            state.mkdir()
+            avatar_dir = root / "instagram/alice/avatar"
+            avatar_dir.mkdir(parents=True)
+            (avatar_dir / "00001_20261203_220000_JST_777.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 16)
+            (avatar_dir / "history.json").write_text(json.dumps({"version": 1, "versions": []}), encoding="utf-8")
+            reel_dir = root / "instagram/alice/posts/00001_20261203_220000_JST"
+            reel_dir.mkdir(parents=True)
+            (reel_dir / "01.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 16)
+            atomic(state / "health.json", {"targets": [{"username": "alice", "target": "123"}]})
+            atomic(state / "catalog-123.json", {
+                "assets": {
+                    "post:501:501": {
+                        "archiveDone": True, "relativePath": "posts/00001_20261203_220000_JST/01.mp4",
+                        "kind": "post", "isReel": True, "parent": "501", "id": "501", "code": "REELCODE", "takenAt": 1792080000,
+                    },
+                    "avatar:123:777": {
+                        "archiveDone": True, "relativePath": "avatar/00001_20261203_220000_JST_777.jpg",
+                        "kind": "avatar", "parent": "123", "id": "777", "detectedAt": 1792080000000,
+                    },
+                },
+                "captions": {"501": {"text": "reel caption"}},
+            })
+            ig_snap = Snapshot(root, state, "ig", "alice").collect()
+            ig_paths = {f["path"] for f in ig_snap["files"]}
+            self.assertIn("instagram/alice/avatar/00001_20261203_220000_JST_777.jpg", ig_paths)
+            self.assertIn("instagram/alice/avatar/history.json", ig_paths)
+            self.assertIn("instagram/alice/posts/00001_20261203_220000_JST/01.mp4", ig_paths)
+            reel_rec = next(r for r in ig_snap["records"] if r["kind"] == "reel")
+            self.assertEqual(reel_rec["url"], "https://www.instagram.com/reel/REELCODE/")
+            avatar_rec = next(r for r in ig_snap["records"] if r["kind"] == "avatar")
+            self.assertEqual(avatar_rec["url"], "https://www.instagram.com/alice/")
+
+            x_posts = root / "x/alice/posts"
+            x_media = root / "x/alice/media"
+            x_posts.mkdir(parents=True)
+            x_media.mkdir(parents=True)
+            (x_media / "1001_01.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 16)
+            (x_posts / "1001.json").write_text(json.dumps({
+                "version": 1,
+                "event": {
+                    "targetUsername": "alice", "statusId": "1001", "authorUsername": "alice",
+                    "kind": "post", "text": "old post", "url": "https://x.com/alice/status/1001",
+                    "publishedAt": 1760544000000,
+                    "media": [{"url": "https://pbs.twimg.com/media/a.jpg?name=orig", "mediaType": 1, "sourceId": "1001", "index": 1, "altText": "Backfilled ALT"}],
+                    "raw": {"id": "1001"},
+                },
+                "result": {
+                    "username": "alice", "kind": "post", "contentId": "1001",
+                    "url": "https://x.com/alice/status/1001", "caption": "old post",
+                    "files": [{"relativePath": "x/alice/media/1001_01.jpg", "bytes": 20, "mediaType": 1}],
+                    "errors": [],
+                },
+            }), encoding="utf-8")
+            x_snap = Snapshot(root, state, "x", "alice").collect()
+            self.assertEqual(x_snap["records"][0]["mediaAlt"], [{"file": "x/alice/media/1001_01.jpg", "altText": "Backfilled ALT"}])

@@ -10,11 +10,14 @@ import argparse
 import asyncio
 import contextlib
 from datetime import datetime, timezone
+import getpass
 import json
 import os
 from pathlib import Path
 import sqlite3
 import sys
+
+import x_account_pool
 
 
 def pool_status(db_path: Path | str, *, now: datetime | None = None) -> dict:
@@ -64,6 +67,13 @@ def parser() -> argparse.ArgumentParser:
     commands = cli.add_subparsers(dest="command", required=True)
     status = commands.add_parser("status", help="Print credential-free account pool counts")
     status.add_argument("--accounts-db", required=True)
+    import_cookie = commands.add_parser(
+        "import-cookie",
+        help="Safely import or refresh account cookies while preserving endpoint cooldown locks",
+    )
+    import_cookie.add_argument("--accounts-db", required=True)
+    import_cookie.add_argument("--account", required=True, help="Local pool account identifier (e.g. archive01)")
+    import_cookie.add_argument("--cookie-file", help="Path to Netscape/JSON/header cookie file; reads stdin if omitted")
     history = commands.add_parser("history", help="Resume date-windowed historical metadata scraping")
     history.add_argument("--username", required=True)
     history.add_argument("--accounts-db", required=True)
@@ -71,7 +81,46 @@ def parser() -> argparse.ArgumentParser:
     history.add_argument("--progress", required=True)
     history.add_argument("--start")
     history.add_argument("--end", required=True, help="Exclusive UTC end date, fixed by the queue")
+    alt_backfill = commands.add_parser(
+        "alt-backfill",
+        help="Metadata-only image ALT backfill for archived X posts without re-downloading images",
+    )
+    alt_backfill.add_argument("--username", required=True)
+    alt_backfill.add_argument("--root", required=True, help="Archive root directory containing x/<username>/posts/")
+    alt_backfill.add_argument("--accounts-db", required=True)
+    alt_backfill.add_argument("--state", help="Optional checkpoint JSON file for resumable backfill")
+    alt_backfill.add_argument("--post-id", action="append", dest="post_ids", help="Restrict backfill to specific status ID(s)")
+    alt_backfill.add_argument("--limit", type=int, default=0, help="Maximum posts to check in this run (0 = unlimited)")
+    alt_backfill.add_argument("--force", action="store_true", help="Re-check posts even if ALT or checkpoint already exists (still non-regressive)")
+    alt_backfill.add_argument("--dry-run", action="store_true", help="Verify and lookup without writing post manifests")
     return cli
+
+
+def run_import_cookie(args) -> int:
+    try:
+        if args.cookie_file:
+            result = x_account_pool.sync_cookie_file(
+                args.accounts_db,
+                args.cookie_file,
+                username=args.account,
+            )
+            if not result.get("updated"):
+                # Explicit CLI import always refreshes cookies while preserving locks.
+                raw = Path(args.cookie_file).expanduser().read_text(encoding="utf-8")
+                result = x_account_pool.upsert_account_cookies(args.accounts_db, args.account, raw, reactivate=True)
+        else:
+            raw = (
+                getpass.getpass("cookies (auth_token=...; ct0=...): ")
+                if sys.stdin.isatty()
+                else sys.stdin.read()
+            )
+            result = x_account_pool.upsert_account_cookies(args.accounts_db, args.account, raw, reactivate=True)
+        print(json.dumps(result))
+        return 0
+    except (OSError, ValueError) as error:
+        reason = str(error) if isinstance(error, ValueError) and str(error).startswith("X_") else "X_COOKIE_IMPORT_FAILED"
+        print(json.dumps({"status": "failed", "reason": reason}))
+        return 1
 
 
 def run_history(args) -> int:
@@ -87,6 +136,13 @@ def run_history(args) -> int:
         cli_args.extend(["--start", args.start])
     archive_args = x_archive.make_parser().parse_args(cli_args)
     try:
+        cookie_file = os.environ.get("X_COOKIE_FILE")
+        if cookie_file:
+            x_account_pool.sync_cookie_file(
+                args.accounts_db,
+                cookie_file,
+                username=os.environ.get("X_COOKIE_ACCOUNT") or None,
+            )
         pool = pool_status(args.accounts_db)
         if not pool["active"]:
             raise ValueError("X_NO_ACCOUNT_AVAILABLE")
@@ -114,10 +170,52 @@ def run_history(args) -> int:
         return 1
 
 
+def run_alt_backfill(args) -> int:
+    os.environ["TWS_LOG_LEVEL"] = "CRITICAL"
+    os.environ["TWS_TELEMETRY"] = "0"
+    import x_alt_backfill
+    import x_archive
+
+    try:
+        cookie_file = os.environ.get("X_COOKIE_FILE")
+        if cookie_file:
+            x_account_pool.sync_cookie_file(
+                args.accounts_db,
+                cookie_file,
+                username=os.environ.get("X_COOKIE_ACCOUNT") or None,
+            )
+        pool = pool_status(args.accounts_db)
+        if not pool["active"]:
+            raise ValueError("X_NO_ACCOUNT_AVAILABLE")
+        with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+            result = asyncio.run(
+                x_alt_backfill.backfill_account_alt(
+                    root=args.root,
+                    username=args.username,
+                    accounts_db=args.accounts_db,
+                    state_file=args.state,
+                    post_ids=args.post_ids,
+                    limit=args.limit,
+                    force=args.force,
+                    dry_run=args.dry_run,
+                )
+            )
+        print(json.dumps(result))
+        return 2 if result.get("status") == "partial" else 0
+    except Exception as error:
+        reason = x_archive.failure_reason(error)
+        print(json.dumps({"status": "failed", "reason": reason}))
+        return 1
+
+
 def main() -> int:
     args = parser().parse_args()
     if args.command == "history":
         return run_history(args)
+    if args.command == "import-cookie":
+        return run_import_cookie(args)
+    if args.command == "alt-backfill":
+        return run_alt_backfill(args)
     try:
         print(json.dumps(pool_status(args.accounts_db)))
         return 0

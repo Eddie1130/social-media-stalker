@@ -122,6 +122,7 @@ async function main() {
           if (row.event === 'CATALOG_MEDIA_SAVED') accountIssues.resolve(`catalog-archive:${safe(row.key)}`);
           if (row.event === 'CATALOG_TELEGRAM_SENT') accountIssues.resolve(`catalog-telegram:${safe(row.key)}`);
           if (row.event === 'CATALOG_CAPTION_SAVED') accountIssues.resolve(`catalog-caption:${safe(row.id)}`);
+          if (row.event === 'CATALOG_AVATAR_HISTORY_SAVED') accountIssues.resolve('catalog-avatar-history');
         } else if (row.event === 'NAS_STORAGE_OK') {
           accountIssues.resolve('nas-storage'); health.workerDeadline = now + 150000;
         } else if (row.event === 'STORY_ARCHIVE_SAVED') {

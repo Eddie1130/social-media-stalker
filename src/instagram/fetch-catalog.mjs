@@ -15,7 +15,7 @@ const startedAt=Date.now();
 try {
   log('CATALOG_REQUEST_VERSION',{version:'HIGHLIGHTS_GRAPHQL_V1'});
   const plan=JSON.parse(process.env.IG_CATALOG_PLAN || '{}');
-  const config={target:process.env.IG_TARGET_USER_ID,username:process.env.IG_TARGET_USERNAME,postDoc:process.env.IG_POSTS_DOC_ID,pageDoc:process.env.IG_POSTS_PAGE_DOC_ID};
+  const config={target:process.env.IG_TARGET_USER_ID,username:process.env.IG_TARGET_USERNAME,postDoc:process.env.IG_POSTS_DOC_ID,pageDoc:process.env.IG_POSTS_PAGE_DOC_ID,reelsDoc:process.env.IG_REELS_DOC_ID,reelsPageDoc:process.env.IG_REELS_PAGE_DOC_ID,profileDoc:process.env.IG_PROFILE_DOC_ID};
   const relationship=plan.kind==='relationships';
   const spec=relationship ? relationshipRequest(plan,config.target) : makeRequest(plan,config);
   if(relationship && !/^[A-Za-z0-9_.]{1,30}$/.test(config.username)) throw Error('CATALOG_RELATIONSHIP_INVALID_USERNAME');
@@ -97,7 +97,7 @@ try {
       const form={__a:'1',__d:'www',__user:'0',__comet_req:'7',fb_api_caller_class:'RelayModern',server_timestamps:'true',lsd:tokens.lsd,fb_dtsg:tokens.fbDtsg,jazoest:'2'+[...tokens.fbDtsg].reduce((n,c)=>n+c.charCodeAt(0),0),fb_api_req_friendly_name:spec.friendly,doc_id:spec.doc,variables:JSON.stringify(spec.variables)};
       body=new URLSearchParams(form).toString();
     }else if(spec.form){headers['Content-Type']='application/x-www-form-urlencoded';body=new URLSearchParams(spec.form).toString();}
-    const response=await fetch(spec.path+(spec.search || ''),{method:spec.method,headers,body,credentials:'include',redirect:'error',signal:AbortSignal.timeout(timeout)});
+    const response=await fetch(spec.path+(spec.search || ''),{method:spec.method,headers,body,credentials:'include',redirect:'error',...(spec.referer?{referrer:spec.referer}:{}),signal:AbortSignal.timeout(timeout)});
     return {status:response.status,text:await response.text()};
   },{spec:query,tokens,timeout});
   let normalized, decoded;
@@ -140,6 +140,6 @@ try {
   }
   if(guard.blockedReadReceipt || !Number.isInteger(guard.allowedQuery) || guard.allowedQuery<(relationship ? normalized.pages.length : 1) || guard.allowedQuery>(relationship ? 3 : 1)) throw Error('CATALOG_GUARD_INVARIANT_FAILED');
   fs.writeFileSync(process.env.IG_CATALOG_RESULT_FILE,JSON.stringify({version:1,target:config.target,guard,...normalized}),{mode:0o600,flag:'wx'});
-  log('CATALOG_FETCH_SUCCESS',{kind:plan.kind,itemCount:(normalized.highlights||normalized.media||normalized.posts||[]).length,guard});
+  log('CATALOG_FETCH_SUCCESS',{kind:plan.kind,itemCount:(normalized.highlights||normalized.media||normalized.posts||normalized.reels||(normalized.post?[normalized.post]:normalized.avatar?[normalized.avatar]:[])).length,guard});
 }catch(e){log('CATALOG_FETCH_ERROR',{reason:/^CATALOG_[A-Z0-9_]+$/.test(e.message)?e.message:`CATALOG_${stage}_BROWSER_OR_NETWORK_ERROR`});process.exitCode=1;}
 finally{if(context)try{await context.close();}catch{if(!process.exitCode)log('CATALOG_FETCH_ERROR',{reason:'CATALOG_BROWSER_CLOSE_ERROR'});process.exitCode=1;}}

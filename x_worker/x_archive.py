@@ -39,10 +39,14 @@ from pathlib import Path
 from time import monotonic
 from typing import Any, AsyncIterator
 
+from urllib.parse import urlsplit
+
 try:
     from twscrape import API
+    from twscrape import models as twscrape_models
 except ImportError:
     API = None
+    twscrape_models = None
 
 
 def write_progress(path: Path | str | None, payload: dict) -> None:
@@ -661,6 +665,181 @@ def collect_media_urls(dest: set[str], media: dict):
             dest.add(gif["thumbnail_url"])
         if gif.get("video_url"):
             dest.add(gif["video_url"])
+
+
+def _url_path_key(value: Any) -> tuple[str, str] | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = urlsplit(value)
+        if parsed.netloc and parsed.path:
+            return parsed.netloc.lower(), parsed.path
+    except ValueError:
+        return None
+    return None
+
+
+def extract_primary_tweet_ids(payload: Any) -> set[str]:
+    """Collect only top-level TimelineTweet rest_ids, excluding embedded quotes/parents."""
+    ids: set[str] = set()
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            if value.get("itemType") == "TimelineTweet" or value.get("__typename") == "TimelineTweet":
+                tweet_results = value.get("tweet_results")
+                result = tweet_results.get("result") if isinstance(tweet_results, dict) else None
+                if isinstance(result, dict):
+                    inner = result.get("tweet")
+                    if isinstance(inner, dict):
+                        result = inner
+                    rest_id = result.get("rest_id")
+                    if rest_id is not None and str(rest_id).strip():
+                        ids.add(str(rest_id))
+            for child in value.values():
+                walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
+
+    walk(payload)
+    return ids
+
+
+def extract_photo_alts(payload: Any) -> dict[tuple[str, tuple[str, str]], str]:
+    """Extract per-media ext_alt_text keyed by (tweet_id, (host, path))."""
+    descriptions: dict[tuple[str, tuple[str, str]], str] = {}
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            legacy = value.get("legacy") or {}
+            rest_id = value.get("rest_id")
+            if isinstance(legacy, dict) and rest_id is not None and str(rest_id).strip():
+                post_id = str(rest_id)
+                entities = value.get("extended_entities") or legacy.get("extended_entities") or {}
+                media_list = entities.get("media", []) if isinstance(entities, dict) else []
+                if isinstance(media_list, list):
+                    for entry in media_list:
+                        if not isinstance(entry, dict):
+                            continue
+                        alt = entry.get("ext_alt_text")
+                        url = entry.get("media_url_https") or entry.get("media_url")
+                        key = _url_path_key(url)
+                        if key and isinstance(alt, str) and alt.strip():
+                            descriptions[(post_id, key)] = alt.replace("\x00", "\ufffd")
+            for child in value.values():
+                walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
+
+    walk(payload)
+    return descriptions
+
+
+def retain_photo_alt(payload: Any, tweets: list[Any]) -> list[Any]:
+    """Backfill missing photo altText on parsed tweets without overwriting valid existing values."""
+    descriptions = extract_photo_alts(payload)
+    if not descriptions:
+        return tweets
+    seen: set[int] = set()
+
+    def attach(tweet: Any) -> None:
+        if tweet is None or id(tweet) in seen:
+            return
+        seen.add(id(tweet))
+        post_id = str(getattr(tweet, "id", "") or "")
+        media = getattr(tweet, "media", None)
+        for group_name in ("photos", "videos", "animated"):
+            for item in getattr(media, group_name, []) or []:
+                existing = getattr(item, "altText", None)
+                if isinstance(existing, str) and existing.strip():
+                    continue
+                for attr in ("url", "thumbnailUrl", "videoUrl"):
+                    key = _url_path_key(getattr(item, attr, None))
+                    if key and (post_id, key) in descriptions:
+                        try:
+                            setattr(item, "altText", descriptions[(post_id, key)])
+                        except Exception:
+                            pass
+                        break
+        attach(getattr(tweet, "quotedTweet", None))
+        attach(getattr(tweet, "retweetedTweet", None))
+
+    for tweet in tweets:
+        attach(tweet)
+    return tweets
+
+
+def primary_tweets_from_response(response: Any, parse_tweets_fn=None) -> list[Any]:
+    """Return only TimelineTweet primary models so embedded quotes/parents never pollute pagination."""
+    payload = response.json()
+    ids = extract_primary_tweet_ids(payload)
+    parser = parse_tweets_fn
+    if parser is None:
+        if twscrape_models is None or not hasattr(twscrape_models, "parse_tweets"):
+            raise ImportError("X_TWSCRAPE_NOT_INSTALLED")
+        parser = twscrape_models.parse_tweets
+    tweets = list(parser(response))
+    if tweets and not ids:
+        raise ValueError("X_UNSUPPORTED_TIMELINE_SCHEMA")
+    primary = [tweet for tweet in tweets if str(getattr(tweet, "id", "")) in ids]
+    return retain_photo_alt(payload, primary)
+
+
+async def iter_primary_tweets(raw_stream: AsyncIterator, limit: int = -1, parse_tweets_fn=None) -> AsyncIterator:
+    """Iterate raw twscrape responses, counting only primary TimelineTweet models against limit."""
+    count = 0
+    async with aclosing(raw_stream) as pages:
+        async for response in pages:
+            for tweet in primary_tweets_from_response(response, parse_tweets_fn=parse_tweets_fn):
+                yield tweet
+                count += 1
+                if limit > 0 and count >= limit:
+                    return
+
+
+class PrimaryTweetAPI:
+    """Thin wrapper that filters timeline/search pages to primary TimelineTweet entries."""
+
+    def __init__(self, api: Any, parse_tweets_fn=None):
+        self._api = api
+        self._parse_tweets_fn = parse_tweets_fn
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._api, name)
+
+    def search(self, q: str, limit: int = -1, kv: Any = None):
+        if hasattr(self._api, "search_raw"):
+            return iter_primary_tweets(
+                self._api.search_raw(q, limit=-1, kv=kv),
+                limit=limit,
+                parse_tweets_fn=self._parse_tweets_fn,
+            )
+        return self._api.search(q, limit=limit, kv=kv) if kv is not None else self._api.search(q, limit=limit)
+
+    def user_tweets_and_replies(self, uid: int, limit: int = -1, kv: Any = None):
+        if hasattr(self._api, "user_tweets_and_replies_raw"):
+            return iter_primary_tweets(
+                self._api.user_tweets_and_replies_raw(uid, limit=-1, kv=kv),
+                limit=limit,
+                parse_tweets_fn=self._parse_tweets_fn,
+            )
+        return self._api.user_tweets_and_replies(uid, limit=limit, kv=kv) if kv is not None else self._api.user_tweets_and_replies(uid, limit=limit)
+
+    def user_media(self, uid: int, limit: int = -1, kv: Any = None):
+        if hasattr(self._api, "user_media_raw"):
+            return iter_primary_tweets(
+                self._api.user_media_raw(uid, limit=-1, kv=kv),
+                limit=limit,
+                parse_tweets_fn=self._parse_tweets_fn,
+            )
+        return self._api.user_media(uid, limit=limit, kv=kv) if kv is not None else self._api.user_media(uid, limit=limit)
+
+
+def wrap_primary_api(api: Any, parse_tweets_fn=None) -> Any:
+    if any(hasattr(api, name) for name in ("search_raw", "user_tweets_and_replies_raw", "user_media_raw")):
+        return PrimaryTweetAPI(api, parse_tweets_fn=parse_tweets_fn)
+    return api
 
 
 # ------------------------- Scraping -------------------------
@@ -1332,11 +1511,13 @@ async def async_main(args):
         # Bound pool waits so missing/locked sessions become observable failures.
         if API is None:
             raise ImportError("X_TWSCRAPE_NOT_INSTALLED")
-        api = API(
-            str(Path(args.accounts_db).expanduser()),
-            raise_when_no_account=True,
-            wait_timeout=30,
-            wait_interval=5.0,
+        api = wrap_primary_api(
+            API(
+                str(Path(args.accounts_db).expanduser()),
+                raise_when_no_account=True,
+                wait_timeout=30,
+                wait_interval=5.0,
+            )
         )
 
         print("\nResolving target account...")
