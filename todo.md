@@ -40,3 +40,15 @@
 - [ ] 對已有健康檢查的服務直接採用 Docker 健康狀態。對 Telegram Bot API、TikTok Browser Resolver 與啟用中的 `archive-tunnel`，先確認映像是否已有可用探測，再補上缺少的服務探測。
 - [ ] 由 NAS 的獨立通知檢查 `ig-watchdog` 本身與排程是否仍在運作。各服務與 Docker 繼續負責重試及重啟。
 - [ ] 驗證容器退出、持續 `unhealthy`、短暫重啟、故障恢復、維護暫停及選用服務未啟用時的告警行為。
+
+## Instagram 與 X 封存增強（2026-12-03）
+
+> 設計思路參考自公開專案架構評估，均須於本專案既有架構內**自行實作**（不引入未授權外部程式碼），並維持 fail-closed 解析與唯讀防護不變量。
+
+- [ ] **Instagram 獨立 Reels 分頁自動掃描**：補齊目前獨立 Reels 分頁不在自動掃描範圍的限制（見 [catalog-api.mjs](src/instagram/catalog-api.mjs) 與 [docs/operations/instagram.md](docs/operations/instagram.md)）。分離首頁與後續分頁查詢參數，納入嚴格 schema 驗證、cursor／media 去重、page budget 上限與 `network-guard.mjs` 唯讀允許清單檢查。
+- [ ] **Instagram 頭像版本追蹤與去重**：封存帳號高畫質頭像並記錄歷史變更。優先以 `profile_pic_id` 作為版本識別；若來源缺漏則改以 `uid` 與剝離輪換簽章參數後的 CDN 路徑雜湊值（SHA-256）去重，並驗證 `.cdninstagram.com`／`.fbcdn.net` 主機白名單。
+- [ ] **X／Twitter 過濾內嵌貼文避免污染分頁**：檢視 [x_archive.py](x_worker/x_archive.py) 解析 `twscrape` 回應的流程，僅將 `TimelineTweet` 主貼文 ID 納入搜尋結果與分頁邊界，避免內嵌的 quote／parent 貼文誤算為該頁結果。
+- [ ] **X／Twitter 舊封存純補抓圖片 ALT（防倒退）**：針對歷史已封存但缺 `altText` 的舊貼文提供僅補查 metadata、不重新下載圖片的補抓機制，核對貼文身分與本機檔案完整性後寫回；若 API 重查省略 ALT，絕不覆蓋先前已保存的有效 ALT。
+- [ ] **X／Twitter 重匯 Cookie／重啟保留端點冷卻**：檢視 [x_history_worker.py](x_worker/x_history_worker.py) 與帳號池管理流程，確認重新匯入 Cookie 或子程序重啟時，仍保留 `accounts.db` 既有的各端點 rate-limit 鎖，避免誤解鎖立即再觸發 429。
+
+> 暫緩不列待辦：**Instagram 跨重啟持久化請求限速窗口**目前暫不實作，待實際遇到頻繁 429 或 `checkpoint_required` 等風控問題時再評估導入。
