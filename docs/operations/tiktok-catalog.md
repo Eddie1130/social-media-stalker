@@ -129,7 +129,7 @@ flowchart TD
 - 判斷服務是否真正刷新，須核對各串流 `lastSuccess` 前進、`consecutiveFailures=0`、`pending` 消化與 `manualRequired=false`，不可只看容器心跳燈號。
 - 健康資料保存各帳號的 `officialCounts` 與各類內容 `ready`、`pending`、`unresolved` 計數。作品數及公開讚好數可對照 `post` 與 `like`，官方數字優先取自 `statsV2`。
 - 追蹤關係由既有登入瀏覽器開啟名單對話框，透過正常捲動取得唯讀分頁。碰到時間或頁數預算時保留部分結果與診斷，明確私密的方向七天後重查。核對 `downloads/relationships/tiktok.sqlite3` 的成員筆數、快照完整度與錯誤分類，確認正常出現非空名單。
-- 關係名單掃描會先強制乾淨載入目標個人頁並在該次查詢期間放行圖片與字型資源（仍維持嚴格唯讀防護，封鎖 `media`、所有非 GET 與非白名單 `/api/*`），點開彈窗前等待初始化 7 秒；捲動時透過最後一筆項目 `scrollIntoView`＋滑鼠滾輪事件觸發官方簽章分頁，冪等略過前端重複送出的同游標請求，並支援直接辨識 TikTok 隱私碼 `statusCode=10222` 與嵌套雙 `[role="dialog"]` 提示；完成或結束後一律 `park()` 並恢復預設靜態資源封鎖。`httpStatus` 與 `responseBytes` 可辨識收到 HTTP 200 空本文的情況；空本文或逾時會保留部分結果，該方向從 5 分鐘開始退避重試，上限 1 小時。
+- 關係名單掃描會先強制乾淨載入目標個人頁並在該次查詢期間放行圖片、字型與頁面預熱用的白名單唯讀 GET（`/api/post/item_list/` 與點擊前 `/api/user/list/`，使前端正常刷新 `X-Ms-Token`；進入對話框掃描後仍嚴格限定目標與方向，全程封鎖 `media`、所有非 GET 與非白名單 `/api/*`），點開彈窗前等待初始化 7 秒；捲動時透過最後一筆項目 `scrollIntoView`、1.2 秒節流與滑鼠滾輪事件觸發官方簽章分頁，冪等略過前端重複送出的同游標請求，區分官方刪除佔位項（`id=0` 記為 `unavailableRows`），並支援直接辨識 TikTok 隱私碼 `statusCode=10222` 與嵌套雙 `[role="dialog"]` 提示；完成或結束後一律 `park()` 並恢復預設防護。`httpStatus` 與 `responseBytes` 可辨識收到 HTTP 200 空本文的情況；空本文或逾時會保留部分結果，該方向從 5 分鐘開始退避重試，上限 1 小時。
 - noVNC 畫面看到 `Something went wrong` 可能是因為 catalog 為避免重複查詢而主動攔截網頁自身的清單請求，應以 catalog 自身送出的清單回應與各帳號 `lastSuccess` 為準。
 - 切換 VPN 出口重建容器後，請確認 `tiktok-catalog`、`tiktok-watch`、`tiktok-browser-resolver` 均指向新 VPN 容器 ID；若遇到舊 hostname 的 Chromium 鎖定，依 [NAS 執行環境：搬遷後瀏覽器無法啟動](nas.md#tiktok-catalog-搬遷後瀏覽器無法啟動) 清理失效 symlink。
 

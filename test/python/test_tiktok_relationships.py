@@ -305,6 +305,42 @@ class TikTokRelationshipTest(unittest.TestCase):
             self.assertEqual(transport.relationship_dialog_scan("following", "fixture", RelationshipScan("following")),
                              "privacy_restricted")
 
+    def test_preload_apis_allowed_only_for_relationship_warmup_and_unavailable_tombstones_tracked(self):
+        browser = RegularBrowserTransport.__new__(RegularBrowserTransport)
+        browser.allow_post_list = False
+        browser.post_list_token = None
+        browser.allow_relationship_assets = False
+        for path in ("/api/post/item_list/", "/api/user/list/"):
+            route = Mock(request=SimpleNamespace(url="https://www.tiktok.com" + path, method="GET", resource_type="fetch"))
+            browser.guard(route)
+            self.assertFalse(route.continue_.called)
+        browser.allow_relationship_assets = True
+        for path, method, expected in (
+            ("/api/post/item_list/", "GET", True),
+            ("/api/post/item_list/", "POST", False),
+            ("/api/user/list/", "GET", True),
+            ("/api/user/list/", "POST", False),
+        ):
+            route = Mock(request=SimpleNamespace(url="https://www.tiktok.com" + path, method=method, resource_type="fetch"))
+            browser.guard(route)
+            self.assertEqual(route.continue_.called, expected)
+        # Once inside relationship_scope, mismatched /api/user/list/ requests are still blocked.
+        browser.relationship_scope = ("fixture", "followers")
+        wrong_scene = browser_response({}, scene="21", sec_uid="fixture").request
+        wrong_scene.resource_type = "fetch"
+        route = Mock(request=wrong_scene)
+        browser.guard(route)
+        self.assertFalse(route.continue_.called)
+        # Unavailable placeholder (id="0", uniqueId="") is recorded without poisoning completion as invalid_member.
+        scan = RelationshipScan("followers")
+        tombstone = {"user": {"id": "0", "uniqueId": "", "nickname": ""}}
+        reason = scan.add_response({}, browser_response(page([member(1), tombstone, member(2)])))
+        result = scan.result("42", 3, reason)
+        self.assertEqual(result["scanStatus"], "exhausted")
+        self.assertEqual(result["rows"], {"1": "member1", "2": "member2"})
+        self.assertEqual(result["diagnostics"]["unavailableRows"], 1)
+        self.assertNotIn("rejectedRows", result["diagnostics"])
+
 
 if __name__ == "__main__":
     unittest.main()

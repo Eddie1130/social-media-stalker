@@ -81,6 +81,19 @@ def profile_fields(row, user):
     return profile
 
 
+def is_unavailable_member(row):
+    if not isinstance(row, dict):
+        return False
+    user = row.get("user", row)
+    if not isinstance(user, dict):
+        return False
+    raw_id = user.get("id")
+    if raw_id is None:
+        raw_id = user.get("uid")
+    username = user.get("uniqueId") or user.get("unique_id") or ""
+    return str(raw_id) == "0" and isinstance(username, str) and not username.strip()
+
+
 def relationship_member(row):
     if not isinstance(row, dict):
         return None
@@ -124,6 +137,7 @@ class RelationshipScan:
         self.profile_bytes = 0
         self.pages = self.raw_rows = self.duplicates = 0
         self.rejected_rows = 0
+        self.unavailable_rows = 0
         self.status_code = None
         self.http_status = None
         self.response_bytes = None
@@ -199,8 +213,13 @@ class RelationshipScan:
         if type(more) not in (bool, int) or more not in (0, 1) or not isinstance(items, list):
             return "invalid_response"
         page = {}
+        page_unavailable = 0
         self.raw_rows += len(items)
         for row in items:
+            if is_unavailable_member(row):
+                self.unavailable_rows += 1
+                page_unavailable += 1
+                continue
             entry = relationship_member(row)
             if entry is None:
                 self.rejected_rows += 1
@@ -219,7 +238,7 @@ class RelationshipScan:
             self.profile_bytes = size
             self.rows[uid] = profile["username"]
             self.profiles[uid] = profile
-        if items and not page:
+        if items and not page and not page_unavailable:
             return "invalid_member"
         if not more:
             return "end_of_list"
@@ -244,6 +263,8 @@ class RelationshipScan:
                        "duplicates": self.duplicates, "reason": reason}
         if self.rejected_rows:
             diagnostics["rejectedRows"] = self.rejected_rows
+        if self.unavailable_rows:
+            diagnostics["unavailableRows"] = self.unavailable_rows
         if self.status_code is not None:
             diagnostics["platformStatusCode"] = self.status_code
         if self.http_status is not None:

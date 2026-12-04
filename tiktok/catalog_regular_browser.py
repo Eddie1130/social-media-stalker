@@ -17,6 +17,7 @@ from catalog_profile import ProfileLease
 
 POST_LIST_HEADER = "x-local-catalog-post"
 RELATIONSHIP_HYDRATION_MS = 7000
+RELATIONSHIP_SCROLL_PAUSE_MS = 1200
 
 
 class RegularBrowserTransport(BrowserTransport):
@@ -27,6 +28,7 @@ class RegularBrowserTransport(BrowserTransport):
         self.anonymous = anonymous
         self.allow_post_list = allow_post_list
         self.allow_relationship_assets = allow_relationship_assets
+        self.relationship_scroll_pause_ms = RELATIONSHIP_SCROLL_PAUSE_MS
         self.post_list_token = None
         self.authenticated_context = self.anonymous_context = None
         super().__init__(name, cookies)
@@ -35,6 +37,11 @@ class RegularBrowserTransport(BrowserTransport):
         request = route.request
         if urlparse(request.url).path != "/api/post/item_list/":
             return super().guard(route)
+        if getattr(self, "allow_relationship_assets", False):
+            parsed = urlparse(request.url)
+            if request.method == "GET" and parsed.scheme == "https" and parsed.netloc == "www.tiktok.com":
+                return route.continue_()
+            return route.abort()
         if (
             not self.allow_post_list
             or request.method != "GET"

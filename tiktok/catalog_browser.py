@@ -164,7 +164,14 @@ class BrowserTransport:
         path = parsed.path
         if path == RELATIONSHIP_LIST[2]:
             scope = getattr(self, "relationship_scope", None)
-            if scope is None or not relationship_request_query(request, *scope):
+            if scope is not None:
+                if not relationship_request_query(request, *scope):
+                    return route.abort()
+            elif not (
+                getattr(self, "allow_relationship_assets", False)
+                and (parsed.scheme, parsed.netloc, path) == RELATIONSHIP_LIST
+                and request.method == "GET"
+            ):
                 return route.abort()
         api = path.startswith("/api/")
         allowed = (
@@ -288,6 +295,8 @@ class BrowserTransport:
                 if time.monotonic() >= deadline:
                     return "time_budget"
                 if not responses:
+                    if getattr(self, "relationship_scroll_pause_ms", 0) > 0:
+                        self.page.wait_for_timeout(self.relationship_scroll_pause_ms)
                     scroll_relationship_dialog(dialog, self.page)
             return "page_budget"
         except BrowserTimeout:
