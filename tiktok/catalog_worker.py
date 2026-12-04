@@ -18,7 +18,7 @@ import threading
 import time
 import traceback
 
-from catalog_relationships import DEFAULT_COOLDOWN_SECONDS, TikTokRelationships
+from catalog_relationships import DEFAULT_COOLDOWN_SECONDS, DEFAULT_MAX_DAILY_SCANS, TikTokRelationships
 from catalog_relationship_trace import RelationshipTrace
 from catalog_errors import classify_failure, safe_diagnostic, sqlite_busy
 from catalog_metrics import record, snapshot as metrics_snapshot
@@ -1399,7 +1399,12 @@ def main():
     )
 
     cooldown_seconds = int(os.getenv("TIKTOK_RELATIONSHIPS_COOLDOWN_SECONDS", str(DEFAULT_COOLDOWN_SECONDS)))
-    catalog.relationships = TikTokRelationships(cooldown_seconds=max(0, min(3600, cooldown_seconds)))
+    max_daily_scans = int(os.getenv("TIKTOK_RELATIONSHIP_MAX_DAILY_SCANS", str(DEFAULT_MAX_DAILY_SCANS)))
+    catalog.relationships = TikTokRelationships(
+        cooldown_seconds=max(0, min(3600, cooldown_seconds)),
+        max_daily_scans=max(0, min(24, max_daily_scans)),
+        jitter_ratio=0.15,
+    )
     catalog.coordinator = ArchiveCoordinator(catalog, STOP)
     session.pump = lambda: catalog.coordinator.pump(catalog.read_settings())
 

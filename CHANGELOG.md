@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-04｜修正 TikTok 追蹤關係持久化退避、每日掃描上限與隨機抖動（Issue #4）
+
+- **實地對照結論（Round A vs Round B）**：透過 `RelationshipTrace` 實測證實 `empty_response`（`HTTP 200 / 0 bytes`）與簽章、CAPTCHA（零驗證訊號）、Cookie TTL 或 Telemetry POST 阻斷無關，亦非單純瀏覽器複用劣化（複用第 6 次掃描仍完整跑完 39 頁，強制重開 `FRESH_BROWSER=1` 仍有 58.3% 空回應），屬 TikTok 邊緣／風控層的動態靜默限流（`x-janus-mini-api-forward` 標頭短路且無 `bd-tt-error-code`）。
+- **持久化退避與每日掃描上限**：於 `tiktok/catalog_relationships.py` 新增 `restore_stream_state()` 與 `TRANSIENT_BACKOFF_STEPS`（`5m → 15m → 1h → 3h → 6h → 12h`），於容器重啟時從 `downloads/relationships/tiktok.sqlite3` 唯讀恢復連續空回應／逾時退避、已完成串流之 24 小時冷卻、7 天私密重查與過去 24 小時掃描次數；於 `tiktok/catalog_worker.py`、`docker/compose.tiktok.yml`、`.env.example` 與 `.env.tiktok.example` 接入 `TIKTOK_RELATIONSHIP_MAX_DAILY_SCANS`（預設 `4`）與 0–15% 隨機抖動，避免重啟或連續空回應時每小時高頻撞擊風控，並維持部分／空快照不產生錯誤移除事件之保證。
+
 ## 2026-12-04｜新增 TikTok 追蹤關係去識別化網路與 DOM 追蹤及全新瀏覽器 A/B 開關
 
 - **新增去識別化關係掃描追蹤模組**：新增 `tiktok/catalog_relationship_trace.py`（`RelationshipTrace`），並接入 `catalog_browser.py`、`catalog_regular_browser.py`、`catalog_relationships.py` 與 `catalog_worker.py`，在不更動既有請求守衛放行／封鎖規則的前提下，於 `snapshot_diagnostics` 與 `TIKTOK_RELATIONSHIP_SNAPSHOT` 記錄 `freshBrowser`、`browserAgeS`、`scanIndex`、階段時間戳、`allowed`／`blocked` 請求摘要、`/api/user/list/` 標頭與參數鍵名（含 `verifySignal` 與 `requestfailed`）、關鍵 Cookie TTL 與 `msTokenChanged`，以及對話框 DOM 探針計數與文字類別；所有帳號、路徑 ID、query 值、Cookie 與回應本文皆經正規化與遮罩清理且強制上限 4,096 bytes。

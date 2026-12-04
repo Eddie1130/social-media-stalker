@@ -463,6 +463,88 @@ class TikTokRelationshipTest(unittest.TestCase):
         self.assertEqual(reason, "timeout")
         self.assertEqual(scan.rows, {"1": "member1"})
 
+    def test_persisted_backoff_daily_cap_and_empty_responses_never_create_removals(self):
+        from uuid import uuid4
+
+        def complete_scan():
+            scan = RelationshipScan("followers")
+            reason = scan.add_response({}, browser_response(page([member(1), member(2)])))
+            return scan.result("42", 2, reason)
+
+        def empty_scan():
+            scan = RelationshipScan("followers")
+            reason = scan.add_response({}, SimpleNamespace(status=200, headers={}, body=lambda: b""))
+            return scan.result("42", 2, reason)
+
+        def other_empty():
+            scan = RelationshipScan("following")
+            reason = other_empty_scan = RelationshipScan("following")
+            reason = other_empty_scan.add_response({}, SimpleNamespace(status=200, headers={}, body=lambda: b""))
+            return other_empty_scan.result("42", 5, reason)
+
+        with tempfile.TemporaryDirectory() as root:
+            # 1) Baseline complete snapshot followed by empty responses must produce zero changes/removals.
+            scheduler = TikTokRelationships(max_daily_scans=3, jitter_ratio=0.0)
+            results = [
+                complete_scan(),
+                other_empty(),
+                empty_scan(),
+                empty_scan(),
+            ]
+            # Make following stay quiet for the rest of the test via 7-day privacy or DAY:
+            priv_scan = RelationshipScan("following")
+            priv_reason = priv_scan.add_response({}, browser_response({"statusCode": 10222}, scene="21"))
+            results[1] = priv_scan.result("42", 5, priv_reason)
+
+            fetcher = Mock(side_effect=results)
+            self.assertTrue(scheduler.tick(["alice"], fetcher, root, 1000, Mock()))
+            self.assertTrue(scheduler.tick(["alice"], fetcher, root, 1000, Mock()))
+            # Wait DAY for followers, then hit 2 consecutive empty_responses (300s, then 900s).
+            t1 = 1000 + DAY
+            self.assertTrue(scheduler.tick(["alice"], fetcher, root, t1, Mock()))
+            self.assertEqual(scheduler.streams[("alice", "followers")][0], t1 + 300)
+            self.assertTrue(scheduler.tick(["alice"], fetcher, root, t1 + 300, Mock()))
+            # Now 3 scans occurred in 24h (t1, t1+300? wait: t1+300 is 3rd scan after t1 - only 2 in last 24h since first was at 1000).
+            # 2nd empty at t1+300 -> backoff 900s.
+            self.assertEqual(scheduler.streams[("alice", "followers")][0], t1 + 300 + 900)
+
+            # Verify changes table is completely empty (no false removals from empty snapshots).
+            path = (Path(root) / "relationships/tiktok.sqlite3").as_uri()
+            with closing(sqlite3.connect(path + "?mode=ro", uri=True)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM changes").fetchone()[0], 0)
+
+            # 2) Simulated restart: new TikTokRelationships restores streak=2 & waits remaining backoff.
+            restarted = TikTokRelationships(max_daily_scans=2, jitter_ratio=0.0)
+            fake_fetcher = Mock(return_value=empty_scan())
+            # wall clock inside SQLite is current time; simulate restart right after saving.
+            self.assertFalse(restarted.tick(["alice"], fake_fetcher, root, 5000, Mock()))
+            self.assertEqual(restarted.transient_attempts[("alice", "followers")], 2)
+            # With max_daily_scans=2 and 3 followers snapshots written at ~wall_now, cap blocks for ~DAY.
+            self.assertGreaterEqual(restarted.streams[("alice", "followers")][0], 5000 + DAY - 5)
+
+    def test_completed_stream_is_deferred_across_restart_and_jitter_applies(self):
+        scan = RelationshipScan("followers")
+        reason = scan.add_response({}, browser_response(page([member(1)])))
+        ok_result = scan.result("42", 1, reason)
+
+        priv_scan = RelationshipScan("following")
+        priv_reason = priv_scan.add_response({}, browser_response({"statusCode": 10222}, scene="21"))
+        priv_result = priv_scan.result("42", 1, priv_reason)
+
+        with tempfile.TemporaryDirectory() as root:
+            scheduler = TikTokRelationships(max_daily_scans=4, jitter_ratio=0.2)
+            with patch("tiktok.catalog_relationships.random.uniform", return_value=0.1):
+                self.assertTrue(scheduler.tick(["alice"], Mock(return_value=ok_result), root, 1000, Mock()))
+                self.assertTrue(scheduler.tick(["alice"], Mock(return_value=priv_result), root, 1000, Mock()))
+            self.assertEqual(scheduler.streams[("alice", "followers")][0], 1000 + int(DAY * 1.1))
+
+            # Restart: completed stream in sqlite3 must not re-run immediately.
+            restarted = TikTokRelationships(max_daily_scans=4, jitter_ratio=0.0)
+            fetcher = Mock()
+            self.assertFalse(restarted.tick(["alice"], fetcher, root, 2000, Mock()))
+            fetcher.assert_not_called()
+            self.assertGreaterEqual(restarted.streams[("alice", "followers")][0], 2000 + DAY - 5)
+
 
 if __name__ == "__main__":
     unittest.main()
