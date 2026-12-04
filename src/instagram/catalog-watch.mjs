@@ -3,6 +3,7 @@ import { AtomicStateStore } from '../shared/atomic-state-store.mjs';
 import { ArchiveProgress } from '../shared/archive-progress.mjs';
 import { record } from '../shared/performance-metrics.mjs';
 import { archiveBatch } from '../shared/archive-batch.mjs';
+import { mergeOfficialCounts } from '../shared/official-counts.mjs';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -91,12 +92,49 @@ export class CatalogWatcher {
     const file=path.resolve(this.root,relative);
     if(!file.startsWith(path.resolve(this.root)+path.sep))throw Error('CATALOG_INVALID_PATH');return file;
   }
-  persist(){atomic(this.file,this.state);this.asyncStore=null;if(!fs.existsSync(this.required))fs.writeFileSync(this.required,'required',{flag:'wx',mode:0o600});}
+  persist(){this.coverageCache=null;atomic(this.file,this.state);this.asyncStore=null;if(!fs.existsSync(this.required))fs.writeFileSync(this.required,'required',{flag:'wx',mode:0o600});}
   async persistAsync(){
+    this.coverageCache = null;
     this.asyncStore ||= new AtomicStateStore({file:this.file,initial:this.state});
     const snapshot=structuredClone(this.state),started=performance.now();
     await this.asyncStore.transact(()=>snapshot);
     record('settings_commit',performance.now()-started,{platform:'ig',outcome:'ok'});
+  }
+  async observeOfficialCounts(observation) {
+    const previous = this.state.officialCounts;
+    const merged = mergeOfficialCounts(previous, observation);
+    if (merged === previous) return;
+    this.asyncStore ||= new AtomicStateStore({ file: this.file, initial: this.state });
+    this.state.officialCounts = merged;
+    try { await this.persistAsync(); }
+    catch (error) {
+      this.state.officialCounts = previous;
+      this.coverageCache = null;
+      this.asyncStore = null;
+      throw error;
+    }
+  }
+  coverage() {
+    if (this.coverageCache) return this.coverageCache;
+    const { posts, highlights, avatar, assets, officialCounts } = this.state;
+    const coverage = { mainGridPosts: 0, reelsOnlyPosts: 0, unknownGridPosts: 0, highlightSets: 0, highlightMedia: 0, avatarVersions: 0 };
+    for (const [id, item] of Object.entries(posts.records)) {
+      const parts = Object.keys(item.parts || {});
+      if (!parts.length || !parts.every(part => assets[`post:${id}:${part}`]?.archiveDone)) continue;
+      if (item.mainGrid === true || (item.mainGrid == null && !item.isReel)) coverage.mainGridPosts++;
+      else if (item.mainGrid === false) coverage.reelsOnlyPosts++;
+      else coverage.unknownGridPosts++;
+    }
+    for (const [id, item] of Object.entries(highlights.records)) {
+      const parts = Object.keys(item.parts || {});
+      const ready = parts.filter(part => assets[`highlight:${id}:${part}`]?.archiveDone).length;
+      coverage.highlightMedia += ready;
+      if (ready && ready === parts.length) coverage.highlightSets++;
+    }
+    for (const id of Object.keys(avatar.records)) if (assets[`avatar:${this.target}:${id}`]?.archiveDone) coverage.avatarVersions++;
+    if (officialCounts) coverage.officialCounts = officialCounts;
+    this.coverageCache = coverage;
+    return this.coverageCache;
   }
   addAsset(kind,parent,part,record,title,code,quiet,{isReel=false}={}) {
     if(!idOK(part.id)||!validMediaUrl(part.mediaUrl)||![1,2].includes(part.mediaType))throw Error('CATALOG_INVALID_MEDIA');
@@ -112,19 +150,24 @@ export class CatalogWatcher {
     let record=posts.records[post.id];
     const existed=Boolean(record);
     if(!record){const index=posts.nextIndex++;record=posts.records[post.id]={index,folder:`posts/${sequence(index)}_${dateJST(post.takenAt)}`,parts:{},nextPart:1,...(isReel?{isReel:true}:{})};}
+    if (!isReel || !existed) record.mainGrid = !isReel;
     record.takenAt=post.takenAt;
     this.state.captions[post.id]={...this.state.captions[post.id],file:record.folder+'/caption.txt',text:post.caption,hash:hash(post.caption)};
     for(const part of post.media)this.addAsset('post',post.id,part,record,'',post.code,quiet,{isReel:existed?Boolean(record.isReel):isReel});
   }
   ingest(plan,result) {
     if(result.version!==1||result.target!==this.target||result.kind!==plan.kind||result.guard?.blockedReadReceipt!==0||result.guard?.allowedQuery!==1)throw Error('CATALOG_UNTRUSTED_RESULT');
+    this.coverageCache = null;
     const {posts,reels,avatar,highlights}=this.state;
     if(plan.kind==='posts') {
       if(!Array.isArray(result.posts)||typeof result.hasNext!=='boolean')throw Error('CATALOG_INVALID_POSTS_RESULT');
       if(result.hasNext && (typeof result.cursor!=='string'||!result.cursor||(!plan.latest&&posts.cursors.includes(result.cursor))))throw Error('CATALOG_PAGINATION_LOOP');
       for(const post of result.posts) {
         if(!idOK(post.id)||!Array.isArray(post.media)||!post.media.length||typeof post.caption!=='string')throw Error('CATALOG_INVALID_POST');
-        if (this.cutoff && post.takenAt*1000 < this.cutoff && !posts.backfill) continue;
+        if (this.cutoff && post.takenAt*1000 < this.cutoff && !posts.backfill) {
+          if (posts.records[post.id]) posts.records[post.id].mainGrid = true;
+          continue;
+        }
         this.ingestPostItem(post,{quiet:this.cutoff ? post.takenAt*1000 < this.cutoff : !posts.baseline});
       }
       if(plan.cursor===null)posts.latestScan={nextAt:Date.now()+this.postsInterval*1000,failures:0};
@@ -222,6 +265,8 @@ export class CatalogWatcher {
       avatar.baseline=true;
       avatar.failures=0;
       avatar.nextAt=now+this.avatarInterval*1000;
+      const counts = mergeOfficialCounts(this.state.officialCounts, result.officialCounts);
+      if (counts) this.state.officialCounts = counts;
     }else if(plan.kind==='tray'){
       if(!Array.isArray(result.highlights))throw Error('CATALOG_INVALID_TRAY_RESULT');
       highlights.lastTrayAt=Date.now();
@@ -260,11 +305,11 @@ export class CatalogWatcher {
       const hadHistoricalArchive = (this.state.historyAt || 0) > 0 || policy?.previouslyArchived === true || hasPreCutoffPosts;
       let migrated = false;
       if (hadHistoricalArchive) {
-        if (this.state.posts.historyCompleted === undefined && this.state.posts.baseline === true && !this.state.posts.backfill && !this.state.posts.cursor) {
+        if (this.state.posts.historyCompleted == null && this.state.posts.baseline === true && !this.state.posts.backfill && !this.state.posts.cursor) {
           this.state.posts.historyCompleted = true;
           migrated = true;
         }
-        if (this.state.highlights.historyCompleted === undefined && this.state.highlights.baseline === true && !this.state.highlights.backfill && !this.state.highlights.todo.length) {
+        if (this.state.highlights.historyCompleted == null && this.state.highlights.baseline === true && !this.state.highlights.backfill && !this.state.highlights.todo.length) {
           this.state.highlights.historyCompleted = true;
           migrated = true;
         }
@@ -438,7 +483,7 @@ export class CatalogWatcher {
     const pendingArchive=Object.values(this.state.assets).filter(a=>!a.archiveDone).length;
     const pendingTelegram=Object.values(this.state.assets).filter(a=>!a.telegramDone).length;
     const pendingCaptions=Object.values(this.state.captions).filter(c=>c.savedHash!==c.hash).length;
-    this.log('CATALOG_STATUS',{posts:Object.keys(this.state.posts.records).length,highlights:Object.keys(this.state.highlights.records).length,pendingArchive,pendingTelegram,pendingCaptions,postsBaselineComplete:this.state.posts.baseline,highlightsBaselineComplete:this.state.highlights.baseline,...(this.reelsEnabled?{reelsBaselineComplete:this.state.reels.baseline}:{}),...(this.avatarEnabled?{avatars:Object.keys(this.state.avatar.records).length,avatarBaselineComplete:this.state.avatar.baseline}:{})});
+    this.log('CATALOG_STATUS',{posts:Object.keys(this.state.posts.records).length,highlights:Object.keys(this.state.highlights.records).length,pendingArchive,pendingTelegram,pendingCaptions,postsBaselineComplete:this.state.posts.baseline,highlightsBaselineComplete:this.state.highlights.baseline,...(this.reelsEnabled?{reelsBaselineComplete:this.state.reels.baseline}:{}),...(this.avatarEnabled?{avatars:Object.keys(this.state.avatar.records).length,avatarBaselineComplete:this.state.avatar.baseline}:{}),coverage:this.coverage()});
     const reelsOk=!this.reelsEnabled||(!this.state.reels.failures&&!this.state.reels.latestScan.failures&&!this.state.reels.todo.some(r=>r.failures));
     const avatarOk=!this.avatarEnabled||!this.state.avatar.failures;
     return ok&&!pendingArchive&&!pendingTelegram&&!pendingCaptions&&!this.state.posts.failures&&!this.state.posts.latestScan.failures&&reelsOk&&avatarOk&&!this.state.highlights.failures&&!this.state.highlights.todo.some(h=>h.failures);

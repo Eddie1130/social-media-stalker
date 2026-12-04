@@ -56,7 +56,7 @@ def write_progress(path: Path | str | None, payload: dict) -> None:
     allowed = {"status", "stage", "username", "start", "end", "posts", "completedWindows",
                "partialWindows", "failedWindows", "reason", "at", "timelineFailures",
                "totalWindows", "remainingWindows", "passes", "currentPass",
-               "windowStart", "windowEnd", "lastWorkStage"}
+               "windowStart", "windowEnd", "lastWorkStage", "official_counts", "coverage_breakdown"}
     record = {key: value for key, value in payload.items() if key in allowed}
     record["at"] = int(time.time() * 1000)
     target = Path(path).expanduser().absolute()
@@ -73,6 +73,28 @@ def write_progress(path: Path | str | None, payload: dict) -> None:
         temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def profile_official_counts(target: Any, previous: dict) -> dict:
+    fields = {"posts": "statusesCount", "mediaPosts": "mediaCount", "followers": "followersCount",
+              "following": "friendsCount", "likes": "favouritesCount", "listed": "listedCount"}
+    values = {key: getattr(target, name, None) for key, name in fields.items()}
+    values = {key: value for key, value in values.items() if type(value) is int and 0 <= value <= 2**53 - 1}
+    if not values:
+        return previous
+
+    at = time.time_ns() // 1_000_000
+    result = {**previous, "source": "twscrape_profile", "observedAt": at}
+    field_times = dict(previous.get("fieldObservedAt", {}))
+    for key, value in values.items():
+        if key == "listed":
+            result["extra"] = {**previous.get("extra", {}), "listed": value}
+            field_times["extra.listed"] = at
+        else:
+            result[key] = value
+            field_times[key] = at
+    result["fieldObservedAt"] = field_times
+    return result
 
 
 def resolve_start(start: date | None, target: Any, end: date) -> date:
@@ -275,6 +297,9 @@ class ArchiveDB:
         self.failure = None
         self.job_scoped = False
         self._init_schema()
+        stored = self.conn.execute("SELECT value FROM meta WHERE key='official_counts'").fetchone()
+        self.official_counts = json.loads(stored[0]) if stored else {}
+        self.coverage_breakdown = None
 
     def _init_schema(self):
         self.conn.executescript(
@@ -534,6 +559,7 @@ class ArchiveDB:
         with_media = 0
         oldest = None
         newest = None
+        coverage = {}
 
         rows = self.conn.execute(
             """
@@ -598,12 +624,18 @@ class ArchiveDB:
 
                 total += 1
                 replies += int(bool(is_reply))
-                if (
-                    media.get("images")
-                    or media.get("videos")
-                    or media.get("animated_gifs")
-                ):
+                own_media = any(media.get(key) for key in ("images", "videos", "animated_gifs", "all", "ordered"))
+                if own_media:
                     with_media += 1
+                status_id = (retweeted.get("id") or tid) if retweeted else tid
+                # Imported manifests share one status ID with an account's self-repost.
+                if not retweeted:
+                    coverage[status_id] = (False, own_media)
+                elif retweeted.get("username") == username:
+                    original_media = retweeted.get("media") or {}
+                    coverage.setdefault(status_id, (False, any(original_media.get(key) for key in ("images", "videos", "animated_gifs", "all", "ordered"))))
+                else:
+                    coverage.setdefault(status_id, (True, False))
 
                 if dt:
                     oldest = dt if oldest is None else min(oldest, dt)
@@ -622,12 +654,19 @@ class ArchiveDB:
 
         status_counts = self.window_counts()
         unfinished_plan = self.search_plan is not None and search_progress(self, *self.search_plan)["remainingWindows"] > 0
+        reposts = sum(repost for repost, _ in coverage.values())
+        self.coverage_breakdown = {
+            "uniquePosts": len(coverage), "nonRepostPosts": len(coverage) - reposts,
+            "reposts": reposts, "ownMediaPosts": sum(own_media for _, own_media in coverage.values()),
+        }
 
         summary = {
             "username": username,
             "posts": total,
             "reply_posts": replies,
             "posts_with_own_media": with_media,
+            "official_counts": self.official_counts,
+            "coverage_breakdown": self.coverage_breakdown,
             "unique_media_urls_including_embedded_quotes_retweets": len(media_urls),
             "oldest_date": oldest,
             "newest_date": newest,
@@ -1474,6 +1513,7 @@ async def async_main(args):
             "username": username, "status": status, **db.progress_context, **snapshot,
             "start": display_start.isoformat() if display_start else None, "end": end.isoformat(),
             "posts": db.count(), "timelineFailures": len(db.timeline_failures), "reason": reason,
+            "official_counts": db.official_counts, "coverage_breakdown": db.coverage_breakdown,
         })
     db.progress = progress
     try:
@@ -1528,6 +1568,10 @@ async def async_main(args):
                 "twscrape account sessions."
             )
 
+        observed = profile_official_counts(target, db.official_counts)
+        if observed is not db.official_counts:
+            db.official_counts = observed
+            db.set_meta("official_counts", observed)
         args.start = resolve_start(args.start, target, end)
         db.search_plan = (args.start, end, args.mode, args.window_days, args.special_window_days)
         progress(stage="timeline_posts")

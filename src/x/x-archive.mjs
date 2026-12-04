@@ -5,7 +5,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { atomic } from '../shared/error-monitor.mjs';
 import { mediaExtension } from '../instagram/story-archive.mjs';
-import { validXUsername, xKinds } from './x-model.mjs';
+import { validXUsername, xArchiveCategory, xKinds } from './x-model.mjs';
 
 const validId = value => typeof value === 'string' && /^[1-9]\d{0,24}$/.test(value);
 const accountBase = (username, manual = false) => `x/${manual ? 'manual/' : ''}${username}`;
@@ -223,5 +223,38 @@ export class XArchive {
     try { fs.writeFileSync(temporary, [event.url, event.text].join('\n\n'), { flag: 'wx', mode: 0o600 }); fs.renameSync(temporary, textFile); }
     finally { fs.rmSync(temporary, { force: true }); }
     return result;
+  }
+  async *coverageEntries(username) {
+    if (!validXUsername(username)) throw Error('X_INVALID_USERNAME');
+    let directory;
+    try {
+      // Validate the ancestor chain with the same policy used by archive writes.
+      const probe = safePath(this.root, `${accountBase(username)}/posts/0.json`);
+      directory = await fs.promises.opendir(path.dirname(probe));
+    } catch (error) {
+      if (error.code === 'ENOENT') return;
+      throw error;
+    }
+    for await (const entry of directory) {
+      const id = entry.name.endsWith('.json') ? entry.name.slice(0, -5) : null;
+      if (!entry.isFile() || !validId(id)) continue;
+      const file = path.join(directory.path, entry.name);
+      let descriptor, category;
+      try {
+        descriptor = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+        const stat = await descriptor.stat();
+        if (!stat.isFile() || stat.size > 17_000_000) continue;
+        const manifest = JSON.parse(await descriptor.readFile('utf8'));
+        const { version, event, result } = manifest || {};
+        if (version !== 1 || event?.statusId !== id || event.targetUsername !== username ||
+            result?.contentId !== id || !Array.isArray(result.errors) || result.errors.length) continue;
+        category = xArchiveCategory(event);
+      } catch (error) {
+        if (!(error instanceof SyntaxError) && !['ENOENT', 'ELOOP', 'EISDIR'].includes(error.code)) throw error;
+      } finally {
+        await descriptor?.close();
+      }
+      if (category) yield [id, category];
+    }
   }
 }

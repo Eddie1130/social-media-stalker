@@ -4,6 +4,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { relationshipPage, relationshipRequest, relationshipProfileRequest, exactRelationshipCount, InstagramRelationships, fetchRelationshipBatch, relationshipObservation } from '../../src/instagram/ig-relationships.mjs';
+import { installCatalogGuard } from '../../src/instagram/catalog-api.mjs';
+import { fetchProfileEnrichmentBatch, InstagramProfileEnrichment, profileEnrichmentDetails, validateEnrichmentPlan } from '../../src/instagram/ig-profile-enrichment.mjs';
 
 test('Instagram uses the server cursor and preserves string account IDs', () => {
   const page = relationshipPage({ status: 'ok', users: [{ pk_id: '90071992547409999', username: 'name' }], next_max_id: 'a+/=' });
@@ -16,6 +18,15 @@ test('Instagram uses the server cursor and preserves string account IDs', () => 
 
 test('Instagram reports a limited list even when the server omits a cursor', () => {
   assert.equal(relationshipPage({ status: 'ok', users: [], should_limit_list_of_followers: true }).limited, true);
+});
+
+test('Instagram archives profiles directly from the relationship list when fields are present', () => {
+  const profile = 'https://example.cdninstagram.com/44884218_345707102882519_avatar.jpg';
+  const page = relationshipPage({ status: 'ok', users: [{ pk_id: '12', username: 'alice', full_name: 'Alice',
+    profile_pic_url: profile, is_verified: false, is_private: false },
+  { pk_id: '13', username: 'bob', profile_pic_url: 'https://example.com/avatar.jpg', is_private: true }] });
+  assert.deepEqual(page.items, [{ id: '12', username: 'alice', name: 'Alice', avatar: profile,
+    has_avatar: false, verified: false, is_private: false }, { id: '13', username: 'bob', is_private: true }]);
 });
 
 test('Instagram records a missing cursor separately when the platform says there are more users', async t => {
@@ -132,18 +143,20 @@ test('Instagram continues through a duplicate or empty page with a fresh continu
   assert.equal(saves[0].diagnostics.endPage.hasMore, false);
 });
 
-test('Instagram can supplement a small short list but never treats combined passes as complete', () => {
+test('Instagram supplements exhausted lists in either direction and refuses oversized unions', () => {
   const members = (start, end) => Object.fromEntries(Array.from({ length: end-start+1 },
     (_, i) => [String(start+i), 'member'+(start+i)]));
   const initial = { startedAt: 10, pages: 4, rawRows: 100, endReason: 'end_of_list',
     startExpected: 100, expected: 100, rows: members(1, 80) };
-  const first = relationshipObservation('followers', initial, 30);
+  const first = relationshipObservation('following', initial, 30);
   assert.equal(first.recheck.passes.length, 1);
+  assert.equal(first.scanStatus, 'exhausted');
 
   const second = relationshipObservation('followers',
     { ...initial, rows: members(21, 100), recheck: first.recheck }, 40);
   assert.equal(Object.keys(second.rows).length, 100);
-  assert.equal(second.complete, false);
+  assert.equal(second.complete, true);
+  assert.equal(second.scanStatus, 'exhausted');
   assert.equal(second.recheck, null);
   assert.equal(second.diagnostics.reason, 'combined_observations');
 
@@ -151,4 +164,137 @@ test('Instagram can supplement a small short list but never treats combined pass
     { ...initial, rows: members(21, 100), expected: 101, startExpected: 101, recheck: first.recheck }, 40);
   assert.equal(Object.keys(changed.rows).length, 80);
   assert.equal(changed.recheck, null);
+
+  const oversized = relationshipObservation('followers', { ...initial, rows: members(41, 120), recheck: first.recheck }, 40);
+  assert.equal(Object.keys(oversized.rows).length, 80);
+  assert.equal(oversized.scanStatus, 'partial');
+  assert.equal(oversized.recheck, null);
+  const empty = relationshipObservation('followers', { ...initial, rows: {}, expected: 1, startExpected: 1 }, 40);
+  assert.equal(empty.scanStatus, 'partial');
+  assert.equal(relationshipObservation('followers', initial, 30, 99).recheck, null);
+  assert.equal(new URLSearchParams(relationshipRequest({ direction: 'following', cursor: '', stableFollowingOrder: true }, '123').search)
+    .get('order'), 'date_followed_latest');
+});
+
+test('Instagram keeps the finished observation ID and member fields through a failed snapshot commit and restart', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ig-rel-id-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const saves = [];
+  const defaults = { target: '123', username: 'account', env: {}, root: dir, stateDir: dir, log() {},
+    control: { signal: new AbortController().signal },
+    saver: async row => { saves.push(row); if (saves.length === 1) throw Error('COMMIT_FAILED'); } };
+  const first = new InstagramRelationships({ ...defaults, fetcher: async () => ({ cursor: '', expected: 1,
+    items: [{ id: '12', username: 'alice', verified: false, is_private: false }] }) });
+  await first.tick();
+  const resumed = new InstagramRelationships({ ...defaults, fetcher: async () => assert.fail('finished scan must not refetch') });
+  await resumed.restore();
+  resumed.streams[0].due = 0;
+  resumed.streams[1].due = 1;
+  resumed.next = 0;
+  await resumed.tick();
+  assert.equal(saves.length, 2);
+  assert.match(saves[0].observation_id, /^[a-f0-9]{32}$/);
+  assert.deepEqual(saves[0], saves[1]);
+  assert.deepEqual(saves[1].profiles['12'], { username: 'alice', verified: false, is_private: false, detail_source: 'list' });
+});
+
+const candidate = id => ({ id, username: `member${id}`, is_private: false });
+const publicProfile = id => ({ pk: id, username: `member${id}`, biography: '', is_private: false,
+  follower_count: 0, following_count: 0, media_count: 0, is_verified: false });
+
+test('Instagram permits only requested public-profile reads and rejects replay and writes', async () => {
+  let handle;
+  const now = 1200000000000;
+  const plan = { candidates: [candidate('1'), candidate('2')], deadline: now + 50000, delayMs: 8000, structureErrors: 0 };
+  const [first, second] = validateEnrichmentPlan(plan, now);
+  assert.throws(() => validateEnrichmentPlan({ ...plan, candidates: [{ ...candidate('1'), is_private: true }] }, now));
+  const context = { route: async (_glob, fn) => { handle = fn; } };
+  const stats = await installCatalogGuard(context, first, { profileQueries: [second] });
+  const request = async (query, resource = 'fetch') => {
+    let allowed = false;
+    const { path, method, doc, friendly, variables } = query;
+    const body = new URLSearchParams({ doc_id: doc, fb_api_req_friendly_name: friendly, variables: JSON.stringify(variables) });
+    await handle({ request: () => ({ url: () => 'https://www.instagram.com' + path, method: () => method,
+      postData: () => String(body), resourceType: () => resource, isNavigationRequest: () => resource === 'document' }),
+    abort: async () => {}, continue: async () => { allowed = true; } });
+    return allowed;
+  };
+  assert.equal(await request(first), true);
+  assert.equal(await request(first), false);
+  assert.equal(await request(relationshipProfileRequest('3')), false);
+  assert.equal(await request(second), true);
+  assert.equal(await request({ ...first, method: 'POST', path: '/api/v1/friendships/create/1/' }), false);
+  assert.equal(await request({ method: 'GET', path: '/challenge/' }, 'document'), false);
+  assert.equal(stats.sessionRedirect, 'CATALOG_SESSION_INVALID_CHECKPOINT_REQUIRED');
+  assert.equal(stats.allowedQuery, 2);
+});
+
+test('Instagram enrichment keeps explicit zero counts, confirms visibility, and stops at a session error', async () => {
+  const now = 1200000000000;
+  const details = profileEnrichmentDetails(publicProfile('1'), candidate('1'), now);
+  assert.deepEqual(details, { username: 'member1', bio: '', has_bio: false, followers: 0, following: 0, posts: 0,
+    verified: false, is_private: false, detail_source: 'enrich', detail_updated_at: now / 1000 });
+  assert.deepEqual(profileEnrichmentDetails({ ...publicProfile('1'), is_private: true }, candidate('1')), { is_private: true });
+  for (const reason of ['CATALOG_HTTP_429', 'CATALOG_SESSION_INVALID_CHECKPOINT_REQUIRED', 'CATALOG_SESSION_INVALID']) {
+    const plan = { candidates: ['1', '2', '3'].map(candidate), deadline: now + 100000, delayMs: 8000, structureErrors: 0 };
+    const queries = validateEnrichmentPlan(plan, now);
+    let time = now;
+    const attempted = [];
+    const result = await fetchProfileEnrichmentBatch({ plan, queries, now: () => time, random: () => 0.5,
+      wait: async delay => { time += delay; }, requestProfile: async query => {
+        const id = query.variables.id;
+        attempted.push(id);
+        if (id === '2') throw Error(reason);
+        return publicProfile(id);
+      } });
+    assert.deepEqual(attempted, ['1', '2']);
+    assert.deepEqual(result.attempted, attempted);
+    assert.equal(result.tripReason, reason);
+    assert.equal(result.avgDelayMs, 8000);
+  }
+});
+
+test('Instagram enrichment carries structural failures across batches and stops on the third', async () => {
+  const now = 1200000000000;
+  const plan = { candidates: ['1', '2'].map(candidate), deadline: now + 50000, delayMs: 8000, structureErrors: 2 };
+  const queries = validateEnrichmentPlan(plan, now);
+  const result = await fetchProfileEnrichmentBatch({ plan, queries, now: () => now, requestProfile: async () => ({ unexpected: true }) });
+  assert.deepEqual(result.attempted, ['1']);
+  assert.equal(result.structureErrors, 3);
+  assert.equal(result.tripReason, 'CATALOG_PROFILE_ENRICH_STRUCTURE_ERRORS');
+});
+
+test('Instagram enrichment leaves foreground work alone and persists a privacy-safe cooldown across restart', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ig-profile-budget-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const now = 1780000000000;
+  const log = [];
+  let reads = 0;
+  let allowBackground = false;
+  const options = { root: dir, stateDir: dir, env: {}, control: { signal: new AbortController().signal },
+    now: () => now, pressure: () => ({ allowHistoricalDiscovery: allowBackground }),
+    log: (event, data) => log.push([event, data]), archive: async payload => {
+      assert.equal(payload.operation, 'enrichment_candidates');
+      reads++;
+      return [{ ...candidate('9'), is_private: true }, candidate('2'), candidate('2'), candidate('1')];
+    }, fetcher: async plan => {
+      assert.deepEqual(plan.candidates, [candidate('2'), candidate('1')]);
+      return { profiles: {}, attempted: ['2'], tripReason: 'CATALOG_HTTP_429', structureErrors: 0, avgDelayMs: 0 };
+    } };
+  const runner = new InstagramProfileEnrichment(options);
+  await runner.tick({ names: ['account'], until: now + 100000 });
+  assert.equal(reads, 0);
+  allowBackground = true;
+  await runner.tick({ names: ['account'], until: now + 10000 });
+  await runner.tick({ names: ['account'], until: now + 100000, yieldToManual: () => true });
+  assert.equal(reads, 0);
+  await runner.tick({ names: ['account'], until: now + 100000 });
+  assert.equal(reads, 1);
+  const state = JSON.parse(await fs.readFile(runner.file, 'utf8'));
+  assert.equal(state.attemptedToday, 1);
+  assert.equal(state.cooldownUntil, now + 360 * 60000);
+  await new InstagramProfileEnrichment(options).tick({ names: ['account'], until: now + 100000 });
+  assert.equal(reads, 1);
+  assert.deepEqual(log, [['IG_PROFILE_ENRICHMENT', { enrichedToday: 0, attemptedInSession: 1,
+    avgDelayMs: 0, tripReason: 'CATALOG_HTTP_429' }]]);
 });

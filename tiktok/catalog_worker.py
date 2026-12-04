@@ -189,6 +189,7 @@ class SessionProvider:
         from catalog_provider import fetch_page
 
         anonymous = kind == "post" and os.getenv("TIKTOK_CATALOG_ANONYMOUS_POSTS", "1") == "1"
+        relationship = kind in ("followers", "following")
         allow_post_list = kind == "post" and item_id is None
         session_cookies = {} if anonymous else cookies()
         try:
@@ -221,7 +222,10 @@ class SessionProvider:
             }
             if item_id:
                 request["itemId"] = item_id
-            return fetch_page(request, self.browser)
+            result = fetch_page(request, self.browser)
+            if relationship and result["diagnostics"]["reason"] == "captcha_required":
+                self.manual_required = True
+            return result
         except Exception as error:
             if str(error) == "TIKTOK_CAPTCHA_REQUIRED":
                 self.manual_required = True
@@ -252,7 +256,11 @@ class SessionProvider:
                     self.close()
                 else:
                     try:
-                        self.browser.pause()
+                        if relationship:
+                            self.browser.park()
+                            self.name = None
+                        else:
+                            self.browser.pause()
                     except Exception:
                         self.close()
                         raise RuntimeError("TIKTOK_BROWSER_TRANSPORT_FAILED") from None
@@ -398,6 +406,7 @@ class Catalog:
         self.db.executescript(
             """
           CREATE TABLE IF NOT EXISTS targets(id TEXT PRIMARY KEY, folder TEXT UNIQUE NOT NULL);
+          CREATE TABLE IF NOT EXISTS official_counts(target TEXT PRIMARY KEY REFERENCES targets(id), name TEXT NOT NULL, data TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS streams(name TEXT, kind TEXT, data TEXT NOT NULL, PRIMARY KEY(name,kind));
           CREATE TABLE IF NOT EXISTS items(target TEXT, kind TEXT, id TEXT, data TEXT NOT NULL, PRIMARY KEY(target,kind,id));
           CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -477,6 +486,43 @@ class Catalog:
             folder += "_" + uid
         self.db.execute("INSERT INTO targets VALUES(?,?)", (uid, folder))
         return folder
+
+    def save_official_counts(self, uid, name, observation):
+        if not isinstance(observation, dict) or observation.get("source") != "profile_query":
+            return
+
+        def valid(value):
+            return type(value) is int and 0 <= value <= 2**53 - 1
+
+        at = observation.get("observedAt")
+        if not valid(at):
+            return
+        values = {key: observation[key] for key in ("posts", "likes", "followers", "following")
+                  if valid(observation.get(key))}
+        extra = observation.get("extra")
+        extra = extra if isinstance(extra, dict) else {}
+        hearts = extra.get("hearts")
+        if not values and not valid(hearts):
+            return
+        row = self.db.execute("SELECT data FROM official_counts WHERE target=?", (uid,)).fetchone()
+        counts = json.loads(row[0]) if row else {}
+        field_times = counts.setdefault("fieldObservedAt", {})
+        for key, value in values.items():
+            if at >= field_times.get(key, 0):
+                counts[key] = value
+                field_times[key] = at
+                if key == "followers":
+                    counts.setdefault("extra", {})["approximateFollowers"] = extra.get("approximateFollowers") is True
+        if valid(hearts) and at >= field_times.get("extra.hearts", 0):
+            counts.setdefault("extra", {})["hearts"] = hearts
+            field_times["extra.hearts"] = at
+        if at >= counts.get("observedAt", 0):
+            counts.update(observedAt=at, source="profile_query")
+        self.db.execute(
+            """INSERT INTO official_counts(target,name,data) VALUES(?,?,?)
+               ON CONFLICT(target) DO UPDATE SET name=excluded.name,data=excluded.data""",
+            (uid, name, json.dumps(counts)),
+        )
 
     def notice(self, name, text, recipients, identity, notice_key=None, notice_kind=None):
         event = {
@@ -742,6 +788,9 @@ class Catalog:
                 ),
                 phase="監看中" if finished else "分頁封存中",
             )
+            if kind == "like" and type(result.get("publicLikes")) is bool:
+                state["publicLikes"] = result["publicLikes"]
+            self.save_official_counts(uid, name, result.get("officialCounts"))
             self.save_stream(name, kind, state)
             self.db.commit()
         except Exception as error:
@@ -1105,13 +1154,16 @@ class Catalog:
             report["queryAgeMs"] = max(0,self.clock()-stream["lastSuccess"]) if stream.get("lastSuccess") else None
             report["dueLagMs"] = max(0,self.clock()-stream.get("nextAt",0))
             report["backoffUntil"] = stream.get("nextAt") if stream["failures"] else None
+            report.update(ready=0, pending=0, unresolved=0)
+            if kind == "like" and "publicLikes" in stream:
+                report["publicLikes"] = stream["publicLikes"]
             if not stream.get("alerted") and stream["failures"] < 3:
                 report["failures"] = 0
                 report["reason"] = None
         pending = unresolved = 0
         for name, kind, status, count in self.db.execute(
             """SELECT json_extract(data,'$.username'),kind,json_extract(data,'$.status'),count(*)
-               FROM items WHERE json_extract(data,'$.status') IN ('pending','unresolved')
+               FROM items WHERE json_extract(data,'$.status') IN ('ready','pending','unresolved')
                GROUP BY json_extract(data,'$.status'),json_extract(data,'$.username'),kind"""
         ):
             if (
@@ -1121,19 +1173,19 @@ class Catalog:
                 continue
             if status == "pending":
                 pending += count
-                value = targets.setdefault(name, {}).setdefault(kind, {})
-                value["pending"] = count
-            if status == "unresolved":
+            elif status == "unresolved":
                 unresolved += count
-                value = targets.get(name, {}).get(kind)
-                if value is not None:
-                    value["unresolved"] = value.get("unresolved", 0) + count
+            value = targets.setdefault(name, {}).setdefault(kind, {"ready": 0, "pending": 0, "unresolved": 0})
+            value[status] = count
         for kinds in targets.values():
             for value in kinds.values():
-                if value.get("unresolved"):
+                if value.get("unresolved") and value.get("phase"):
                     value["phase"] += f"（{value['unresolved']} 筆待補查）"
         self.health_snapshot = {
             "targets": targets,
+            "officialCounts": {name: json.loads(data) for name, data in self.db.execute(
+                "SELECT name,data FROM official_counts"
+            ) if name in targets},
             "pending": pending,
             "unresolved": unresolved,
             "manualRequired": getattr(self.fetcher, "manual_required", False) is True,
@@ -1223,8 +1275,8 @@ class Catalog:
     def tick_relationships(self):
         if os.getenv("TIKTOK_RELATIONSHIPS_ENABLED") != "1" or STOP.is_set() or self.fetcher.manual_required:
             return
-        self.relationships.tick(self.active_names, self.fetcher, self.root,
-                                time.monotonic(), self.log_relationship)
+        return self.relationships.tick(self.active_names, self.fetcher, self.root,
+                                       time.monotonic(), self.log_relationship)
 
     def tick(self):
         settings = self.read_settings()
@@ -1235,8 +1287,10 @@ class Catalog:
                 self.coordinator.pump(settings)
                 self.manual_requests(settings)
                 selected=select_stream(self,settings,self.clock())
-                if selected:self.poll(*selected,settings)
-                self.tick_relationships()
+                if selected:
+                    self.poll(*selected,settings)
+                elif not self.coordinator.refresh:
+                    self.tick_relationships()
                 self.coordinator.refresh_one(settings)
                 self.repair(settings)
                 self.coordinator.pump(settings)

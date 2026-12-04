@@ -148,8 +148,8 @@ def run_history(args) -> int:
             raise ValueError("X_NO_ACCOUNT_AVAILABLE")
         with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
             summary = asyncio.run(x_archive.async_main(archive_args))
-        result = {"status": summary["status"], "posts": summary["posts"],
-                  "window_status_counts": summary["window_status_counts"]}
+        allowed = ("status", "posts", "window_status_counts", "official_counts", "coverage_breakdown")
+        result = {key: summary[key] for key in allowed if key in summary}
         print(json.dumps(result))
         return 2 if summary["status"] == "partial" else 0
     except KeyboardInterrupt:

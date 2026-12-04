@@ -10,6 +10,7 @@ import { accountArchiveRoot } from './archive-layout.mjs';
 import { pathToFileURL } from 'node:url';
 import { CatalogWatcher, fetchCatalog } from './catalog-watch.mjs';
 import { InstagramRelationships } from './ig-relationships.mjs';
+import { InstagramProfileEnrichment } from './ig-profile-enrichment.mjs';
 import { StoryArchive } from './story-archive.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -79,6 +80,8 @@ export async function main({ env = process.env, args = process.argv, dir = '/app
   }
   for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, stop);
   const manualJobs = managed ? new ManualJobs({ root: env.IG_ARCHIVE_DIR || '/downloads', stateDir: dir, settings: () => readSettings(settingsFile(env)), control, env, log: emit, fetcher: manualFetcher, downloader: manualDownloader }) : null;
+  const profileEnrichment = env.IG_ARCHIVE_DIR && env.IG_RELATIONSHIPS_ENABLED === '1' && env.IG_PROFILE_ENRICH_ENABLED === '1'
+    ? new InstagramProfileEnrichment({ root: env.IG_ARCHIVE_DIR, stateDir: dir, env: { ...env, IG_STATE_DIR: dir }, control, log: emit }) : null;
   const makeEntry = config => ({ config, watcher: null, failures: 0, runtimeFailures: 0, runtimeCritical: false, nextFetchAt: 0, nextCycleAt: 0, retryAt: 0, error: null,
     status() {
       const status = this.watcher ? { ...this.watcher.status(), username: this.config.username } : { target: this.target, username: this.config.username, failures: this.failures, nextFetchAt: this.nextFetchAt, telegramOk: true, archiveOk: true, catalogOk: true };
@@ -254,8 +257,17 @@ export async function main({ env = process.env, args = process.argv, dir = '/app
         process.exitCode = checkpointPaused || sessionBlocked || status.failures || !status.telegramOk || !status.archiveOk || !status.catalogOk ? 1 : 0;
         break;
       }
-      const delay = checkpointPaused ? 5000 : sessionBlocked ? (managed ? 5000 : 300000) : Math.max(1000, Math.min(managed ? 5000 : interval * 1000, ...entries.map(e => (e.error ? e.retryAt : e.nextCycleAt || e.nextFetchAt) - Date.now())));
-      emit('WATCH_WAIT', { seconds: Math.ceil(delay / 1000) }); await sleep(delay);
+      const nextForegroundAt = Math.min(...entries.map(entry => entry.error ? entry.retryAt : entry.nextCycleAt || entry.nextFetchAt));
+      let nextEnrichmentAt = Infinity;
+      if (profileEnrichment && !checkpointPaused && !sessionBlocked) {
+        const names = [...new Set(entries.flatMap(entry => entry.watcher ? [entry.watcher.status().username] : []))];
+        await profileEnrichment.tick({ names, until: nextForegroundAt, yieldToManual: () => !!manualJobs?.due() });
+        if (names.length && profileEnrichment.next > Date.now()) nextEnrichmentAt = profileEnrichment.next;
+      }
+      const delay = checkpointPaused ? 5000 : sessionBlocked ? (managed ? 5000 : 300000) : Math.max(1000,
+        Math.min(managed ? 5000 : interval * 1000, Math.min(nextForegroundAt, nextEnrichmentAt) - Date.now()));
+      emit('WATCH_WAIT', { seconds: Math.ceil(delay / 1000) });
+      await sleep(delay);
     }
   } finally {
     clearInterval(heartbeat);
@@ -316,10 +328,11 @@ export function createTargetWatcher({ target, username, dir, root, interval, con
     highlightsInterval: Number(env.IG_HIGHLIGHTS_INTERVAL_SECONDS || 900),
   }) : null;
   const relationships = root && env.IG_RELATIONSHIPS_ENABLED === '1'
-    ? new InstagramRelationships({ target, username, env, root: env.IG_ARCHIVE_DIR, stateDir: dir, control, log }) : null;
+    ? new InstagramRelationships({ target, username, env, root: env.IG_ARCHIVE_DIR, stateDir: dir, control, log,
+      observeOfficialCounts: counts => catalog?.observeOfficialCounts(counts) }) : null;
   let nextFetchAt = 0, telegramOk = true, archiveOk = true, catalogOk = true;
   return {
-    status: () => ({ target, username, failures: state.failures, telegramOk, archiveOk, catalogOk, nextFetchAt }),
+    status: () => ({ target, username, failures: state.failures, telegramOk, archiveOk, catalogOk, nextFetchAt, catalogCoverage: catalog?.coverage() }),
     async cycle({archiveOnly=false}={}) {
       log('WATCH_TARGET_STARTED');
       if (Date.now() >= nextFetchAt) {

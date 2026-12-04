@@ -58,7 +58,10 @@ class HistoryTests(unittest.TestCase):
         async def empty_search():
             if False:
                 yield
-        api = types.SimpleNamespace(user_by_login=AsyncMock(return_value=types.SimpleNamespace(id=123, username="alice", created=datetime(2012, 1, 1, tzinfo=timezone.utc))), search=lambda *_args, **_kwargs: empty_search())
+        target = types.SimpleNamespace(id=123, username="alice", created=datetime(2012, 1, 1, tzinfo=timezone.utc),
+                                       statusesCount=25, mediaCount=10, followersCount=0, friendsCount=5,
+                                       favouritesCount=None, listedCount=0)
+        api = types.SimpleNamespace(user_by_login=AsyncMock(return_value=target), search=lambda *_args, **_kwargs: empty_search())
         with patch.object(archive, "API", return_value=api) as api_factory, patch.object(archive, "run_timeline_passes", new=AsyncMock(return_value=[])):
             with contextlib.redirect_stdout(io.StringIO()):
                 summary = asyncio.run(archive.async_main(args))
@@ -70,6 +73,18 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(progress["start"], "2012-01-01")
         self.assertEqual((progress["completedWindows"], progress["totalWindows"]), (1, 1))
         self.assertEqual(progress["stage"], "export")
+        counts = summary["official_counts"]
+        self.assertEqual(counts["posts"], 25)
+        self.assertEqual(counts["followers"], 0)
+        self.assertEqual(counts["extra"]["listed"], 0)
+        self.assertNotIn("likes", counts)
+        self.assertEqual(progress["official_counts"], counts)
+        self.assertEqual(progress["coverage_breakdown"]["uniquePosts"], 0)
+        with contextlib.closing(sqlite3.connect((self.root / "alice_archive.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+            stored = json.loads(db.execute("SELECT value FROM meta WHERE key='official_counts'").fetchone()[0])
+        self.assertEqual(stored, counts)
+        self.assertEqual(json.loads((self.root / "alice_summary.json").read_text())["official_counts"], counts)
+        self.assertIs(archive.profile_official_counts(types.SimpleNamespace(statusesCount=True), counts), counts)
         self.assertTrue(api_factory.call_args.kwargs["raise_when_no_account"])
         self.assertLessEqual(api_factory.call_args.kwargs["wait_timeout"], 60)
 
@@ -90,6 +105,23 @@ class HistoryTests(unittest.TestCase):
                 summary = db.export(self.root, "alice")[3]
                 self.assertEqual(summary["status"], "partial")
                 db.close()
+
+    def test_summary_coverage_uses_the_manifest_status_id_and_own_media(self):
+        with contextlib.closing(archive.ArchiveDB(self.root / "archive.sqlite")) as db:
+            base = {"username": "alice", "date": "2026-01-01", "url": None, "text": "",
+                    "is_reply": False, "in_reply_to_tweet_id": None, "in_reply_to_username": None,
+                    "conversation_id": None, "media": {}, "quoted_tweet": None,
+                    "retweeted_tweet": None, "raw_twscrape": {}}
+            for row in (
+                {"id": "1", "media": {"images": ["https://pbs.twimg.com/photo.jpg"]}},
+                {"id": "2", "retweeted_tweet": {"id": "1", "username": "alice"}},
+                {"id": "3", "retweeted_tweet": {"id": "10", "username": "bob", "media": {"images": ["https://pbs.twimg.com/photo.jpg"]}}},
+                {"id": "4", "retweeted_tweet": {"id": "10", "username": "bob"}},
+                {"id": "5", "quoted_tweet": {"id": "12", "media": {"images": ["https://pbs.twimg.com/photo.jpg"]}}},
+            ):
+                db.upsert_tweet({**base, **row}, "test")
+            result = db.export(self.root, "alice")[3]
+        self.assertEqual(result["coverage_breakdown"], {"uniquePosts": 3, "nonRepostPosts": 2, "reposts": 1, "ownMediaPosts": 1})
 
     def test_new_job_status_excludes_failed_windows_from_unrelated_old_ranges(self):
         db = archive.ArchiveDB(self.root / "scope.sqlite")
@@ -203,9 +235,10 @@ class WorkerFlowTests(unittest.TestCase):
     def test_worker_success_and_partial_exit_codes(self):
         import x_history_worker as worker
         for status, code in [("complete", 0), ("partial", 2)]:
-            with patch.object(worker, "pool_status", return_value={"active": 1}), patch.object(archive, "async_main", new=AsyncMock(return_value={"status": status, "posts": 12, "window_status_counts": {"done": 1}})), contextlib.redirect_stdout(io.StringIO()) as output:
+            with patch.object(worker, "pool_status", return_value={"active": 1}), patch.object(archive, "async_main", new=AsyncMock(return_value={"status": status, "posts": 12, "window_status_counts": {"done": 1}, "official_counts": {"posts": 15}})), contextlib.redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(worker.run_history(self.args()), code)
             self.assertEqual(json.loads(output.getvalue())["status"], status)
+            self.assertEqual(json.loads(output.getvalue())["official_counts"], {"posts": 15})
 
     def test_worker_no_pool_writes_safe_failed_progress(self):
         import x_history_worker as worker

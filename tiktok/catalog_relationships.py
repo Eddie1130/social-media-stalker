@@ -1,59 +1,239 @@
-"""Collect one relationship page per scheduled turn using the catalog browser."""
+"""Collect, classify and archive read-only TikTok relationship observations."""
 
+from contextlib import closing
 import json
 from pathlib import Path
 import re
 import sqlite3
 import sys
-from urllib.parse import urlencode
+import time
+from urllib.parse import urlparse
+from uuid import uuid4
 
 for _candidate in (Path(__file__).resolve().parent.parent / "shared", Path("/app/shared")):
     if _candidate.is_dir() and str(_candidate) not in sys.path:
         sys.path.insert(0, str(_candidate))
 if __package__:
-    from .catalog_errors import safe_diagnostic
+    from .catalog_errors import classify_failure, safe_diagnostic
+    from .catalog_provider import ProviderError, media_url, official_counts, profile_stat_count
 else:
-    from catalog_errors import safe_diagnostic
-from relationship_archive import DAY, KINDS, Scan, account_id, save
+    from catalog_errors import classify_failure, safe_diagnostic
+    from catalog_provider import ProviderError, media_url, official_counts, profile_stat_count
+from relationship_archive import DAY, KINDS, account_id, save
 
 
-def fetch_relationship_page(read, profile, stats, kind, cursor):
-    if kind not in KINDS or not cursor.isascii() or not cursor.isdecimal() or len(cursor) > 30:
+PLATFORM_CAP = 5000
+PRIVACY_RECHECK = 7 * DAY
+MAX_PROFILE_BYTES = 4 * 1024 * 1024
+CURSOR = re.compile(r"[0-9]{1,30}\Z")
+PRIVATE_LIST = re.compile(
+    r"(?:this (?:user|account)(?:'s|’s) )?(?:the |this )?(?P<kind>followers?|following) list "
+    r"is (?:private|hidden|not public)(?: due to (?:the |this user's )?privacy settings)?[.!]?"
+    r"|this (?:user|account) has (?:set|made) (?:their |the )?"
+    r"(?P<owner_kind>followers?|following) list (?:to private|private)[.!]?",
+    re.IGNORECASE,
+)
+LOGIN_REQUIRED = re.compile(
+    r"(?:log in to tiktok|log in (?:or sign up )?to (?:continue|view (?:the |this )?(?:followers?|following) list))[.!]?",
+    re.IGNORECASE,
+)
+CAPTCHA_REQUIRED = re.compile(
+    r"(?:verify (?:to continue|you are human)|complete the puzzle|drag the slider)[.!]?",
+    re.IGNORECASE,
+)
+
+
+def stats_for(data, key):
+    for source in (data.get("statsV2"), data.get("stats")):
+        if isinstance(source, dict) and (value := profile_stat_count(source.get(key))) is not None and value < 10**15:
+            return value
+    return None
+
+
+def profile_fields(row, user):
+    profile = {"detail_source": "list"}
+    for key, alias, limit in (("name", "nickname", 200), ("bio", "signature", 2000)):
+        value = user.get(alias)
+        if isinstance(value, str) and value.strip():
+            profile[key] = value.strip()[:limit]
+    if isinstance(user.get("signature"), str):
+        profile["has_bio"] = "bio" in profile
+    for key, alias in (("verified", "verified"), ("is_private", "privateAccount")):
+        value = user.get(alias)
+        if isinstance(value, bool):
+            profile[key] = value
+    for key, alias in (("followers", "followerCount"), ("following", "followingCount"), ("posts", "videoCount")):
+        count = stats_for(row, alias)
+        if count is not None:
+            profile[key] = count
+    for key in ("avatarMedium", "avatarThumb", "avatarLarger"):
+        try:
+            avatar = media_url(user.get(key))
+        except (ProviderError, ValueError):
+            continue
+        if len(avatar) <= 2000:
+            profile.update(avatar=avatar, has_avatar="default_avatar" not in urlparse(avatar).path.lower())
+            break
+    else:
+        if any(user.get(key) == "" for key in ("avatarMedium", "avatarThumb", "avatarLarger")):
+            profile["has_avatar"] = False
+    return profile
+
+
+def response_cursors(data, query=False):
+    cursors = []
+    for key, alias in (("minCursor", "min_cursor"), ("maxCursor", "max_cursor")):
+        value = data.get(key, data.get(alias, ["0"] if query else "0"))
+        if query:
+            if not isinstance(value, list) or len(value) != 1:
+                return None
+            value = value[0]
+        value = str(value)
+        if not CURSOR.fullmatch(value):
+            return None
+        cursors.append(value)
+    return tuple(cursors)
+
+
+class RelationshipScan:
+    def __init__(self, kind):
+        self.kind = kind
+        self.rows = {}
+        self.profiles = {}
+        self.profile_bytes = 0
+        self.pages = self.raw_rows = self.duplicates = 0
+        self.previous_cursors = ("0", "0")
+        self.seen_cursors = set()
+        self.retry_after = 0
+
+    def dialog_reason(self, text, *, allow_privacy=True):
+        if not isinstance(text, str):
+            return None
+        for line in text.splitlines():
+            line = " ".join(line.split())
+            if CAPTCHA_REQUIRED.fullmatch(line):
+                return "captcha_required"
+            if LOGIN_REQUIRED.fullmatch(line):
+                return "login_required"
+            private = PRIVATE_LIST.fullmatch(line) if allow_privacy else None
+            if private:
+                kind = (private["kind"] or private["owner_kind"]).lower()
+                if (kind == "following") == (self.kind == "following"):
+                    return "privacy_restricted"
+        return None
+
+    def add_response(self, query, response):
+        self.pages += 1
+        if response.status == 429:
+            value = response.headers.get("retry-after", "60")
+            self.retry_after = max(1, min(PRIVACY_RECHECK, profile_stat_count(value) or 60))
+            return "rate_limited"
+        if response.status == 401:
+            return "login_required"
+        if response.status not in (200, 403):
+            return "http_rejected"
+        try:
+            text = response.text()
+            if not text.strip():
+                return "empty_response"
+            data = json.loads(text)
+        except (ValueError, TypeError):
+            return "invalid_response"
+        if not isinstance(data, dict):
+            return "invalid_response"
+        status = str(data.get("statusCode", data.get("status_code")))
+        if status == "10102":
+            return "login_required"
+        if status != "0" or response.status != 200:
+            message = data.get("statusMsg") or data.get("status_msg") or data.get("statusMessage")
+            return self.dialog_reason(message) or ("response_rejected" if response.status == 200 else "http_rejected")
+        requested = response_cursors(query, query=True)
+        if requested is None or (self.pages == 1 and requested != ("0", "0")):
+            return "cursor_mismatch"
+        if self.pages > 1 and not (set(requested) & (set(self.previous_cursors) - {"0"})):
+            return "cursor_mismatch"
+        more = data.get("hasMore", data.get("has_more"))
+        items = data.get("userList", data.get("user_list"))
+        if type(more) not in (bool, int) or more not in (0, 1) or not isinstance(items, list):
+            return "invalid_response"
+        page = {}
+        self.raw_rows += len(items)
+        for row in items:
+            user = row.get("user", row) if isinstance(row, dict) else None
+            if not isinstance(user, dict):
+                return "invalid_member"
+            try:
+                uid = account_id(user.get("id") or user.get("uid"))
+            except ValueError:
+                return "invalid_member"
+            name = user.get("uniqueId") or user.get("unique_id")
+            if not isinstance(name, str) or not re.fullmatch(r"[\w.]{1,100}", name):
+                return "invalid_member"
+            if uid in self.rows or uid in page:
+                self.duplicates += 1
+            page[uid] = {**self.profiles.get(uid, {}), **page.get(uid, {}), **profile_fields(row, user), "username": name}
+        for uid, profile in page.items():
+            old = self.profiles.get(uid)
+            size = self.profile_bytes + len(json.dumps((uid, profile)))
+            if old is not None:
+                size -= len(json.dumps((uid, old)))
+            if size > MAX_PROFILE_BYTES:
+                return "response_budget"
+            self.profile_bytes = size
+            self.rows[uid] = profile["username"]
+            self.profiles[uid] = profile
+        if not more:
+            return "end_of_list"
+        cursors = response_cursors(data)
+        if not items or cursors is None or cursors == ("0", "0") or cursors in self.seen_cursors:
+            return "cursor_stalled"
+        self.seen_cursors.add(cursors)
+        self.previous_cursors = cursors
+        return None
+
+    def result(self, target, expected, reason):
+        if reason == "end_of_list" and self.raw_rows == PLATFORM_CAP and len(self.rows) < expected:
+            reason = "platform_cap"
+        if reason == "end_of_list" and expected > 0 and not self.rows:
+            reason = "empty_list"
+        status = {"end_of_list": "exhausted", "platform_cap": "capped",
+                  "privacy_restricted": "privacy_restricted"}.get(reason, "partial")
+        return {"userId": target, "expected": expected, "rows": self.rows, "profiles": self.profiles,
+                "scanStatus": status, "observationId": uuid4().hex, "retryAfter": self.retry_after,
+                "diagnostics": {"pages": self.pages, "rawRows": self.raw_rows,
+                                "duplicates": self.duplicates, "reason": reason}}
+
+
+def fetch_relationship_scan(transport, profile, user_info, kind):
+    if kind not in KINDS:
         raise ValueError("TIKTOK_RELATIONSHIP_INVALID_REQUEST")
-    expected = stats.get("followerCount" if kind == "followers" else "followingCount")
-    if isinstance(expected, str) and expected.isascii() and expected.isdecimal():
-        expected = int(expected)
-    uid = account_id(profile["id"])
-    sec_uid = profile["secUid"]
-    query = urlencode({"aid": 1988, "count": 30, "minCursor": cursor, "maxCursor": 0, "secUid": sec_uid,
-                       "scene": 67 if kind == "followers" else 21})
-    try:
-        data = json.loads(read("https://www.tiktok.com/api/user/list/?" + query).text)
-    except Exception as error:
-        if str(error) != "TIKTOK_EMPTY_RESPONSE":
-            raise
-        return {"userId": uid, "expected": expected, "items": [], "cursor": "",
-                "hasMore": False, "limited": True, "reason": "TIKTOK_EMPTY_RESPONSE"}
-    code = data.get("statusCode", data.get("status_code"))
-    if str(code) == "10102":
-        raise ValueError("TIKTOK_RELATIONSHIP_LOGIN_REQUIRED")
-    if code is not None and str(code) != "0":
-        clean = str(code) if re.fullmatch(r"[0-9]{1,8}", str(code)) else "UNKNOWN"
-        raise ValueError("TIKTOK_RELATIONSHIP_STATUS_" + clean)
-    more = data.get("hasMore", data.get("has_more"))
-    rows = data.get("userList", data.get("user_list"))
-    if not isinstance(rows, list) or (code is None and not rows) or type(more) not in (bool, int) or more not in (0, 1):
-        raise ValueError("TIKTOK_RELATIONSHIP_INVALID_RESPONSE")
-    items = []
-    for row in rows:
-        user = row.get("user", row)
-        uid_value = user.get("id") or user.get("uid")
-        handle = user.get("uniqueId") or user.get("unique_id")
-        if not uid_value or not isinstance(handle, str) or not handle:
-            raise ValueError("TIKTOK_RELATIONSHIP_INVALID_USER")
-        items.append({"id": account_id(uid_value), "username": handle})
-    return {"userId": uid, "expected": expected, "items": items,
-            "cursor": str(data.get("minCursor") or ""), "hasMore": bool(more)}
+    counts = official_counts(user_info) or {}
+    expected = counts.get(kind)
+    if expected is None:
+        raise ValueError("TIKTOK_RELATIONSHIP_COUNT_UNKNOWN")
+    target = account_id(profile.get("id"))
+    scan = RelationshipScan(kind)
+    reason = transport.relationship_dialog_scan(kind, profile["secUid"], scan)
+    result = scan.result(target, expected, reason)
+    if kind == "followers" and counts.get("extra", {}).get("approximateFollowers"):
+        result["diagnostics"]["expectedApproximate"] = True
+    return result
+
+
+def restore_privacy_rechecks(root, keys, now):
+    path = Path(root) / "relationships" / "tiktok.sqlite3"
+    if not path.is_file():
+        return {}
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute("""
+            SELECT s.username, s.kind, s.observed_at FROM snapshots s
+            JOIN (SELECT MAX(id) AS id FROM snapshots GROUP BY username, kind) latest ON latest.id = s.id
+            JOIN snapshot_diagnostics d ON d.snapshot_id = s.id
+            WHERE json_extract(d.details, '$.reason') = 'privacy_restricted'
+        """).fetchall()
+    wall_now = time.time()
+    return {(name, kind): now + min(PRIVACY_RECHECK, max(0, observed + PRIVACY_RECHECK - wall_now))
+            for name, kind, observed in rows if (name, kind) in keys}
 
 
 class TikTokRelationships:
@@ -63,37 +243,44 @@ class TikTokRelationships:
     def tick(self, names, fetcher, root, now, log):
         keys = {(name, kind) for name in names for kind in KINDS}
         self.streams = {key: value for key, value in self.streams.items() if key in keys}
-        for key in keys:
-            self.streams.setdefault(key, (0, Scan()))
-        if not keys:
-            return
-        (name, kind), (due, scan) = min(self.streams.items(), key=lambda item: (item[1][0], item[0]))
-        if due > now:
-            return
-        retry = 0
-        reason = None
-        try:
-            page = fetcher(name, kind, scan.cursor)
-            status = scan.add(page)
-            reason = page.get("reason")
-        except Exception as error:
-            status = "partial"
-            retry = getattr(error, "retry_after", 0) or 0
-            reason = str(error) if re.fullmatch(r"TIKTOK_[A-Z0-9_]{1,64}", str(error)) else "TIKTOK_RELATIONSHIP_INVALID_PAGE"
-            diagnostic = getattr(error, "browser_diagnostic", None) or safe_diagnostic(error)
-            log("TIKTOK_RELATIONSHIP_FETCH_FAILED", name, kind, reason=reason,
-                exception=diagnostic.get("exception"), networkError=diagnostic.get("networkError"),
-                frames=diagnostic.get("frames", [])[-5:])
-        if status is None:
-            self.streams[name, kind] = (now + 5, scan)
-            return
-        self.streams[name, kind] = (now + max(DAY, retry), Scan())
-        if scan.target is not None:
+        new = keys - self.streams.keys()
+        if new:
             try:
-                complete = save(root, "tiktok", name, kind, scan.target, scan.expected,
-                                scan.rows, status == "complete")
-                log("TIKTOK_RELATIONSHIP_SNAPSHOT", name, kind, complete=complete,
-                    count=len(scan.rows), expected=scan.expected,
-                    **({"reason": reason} if reason else {}))
-            except (OSError, ValueError, sqlite3.Error):
-                log("TIKTOK_RELATIONSHIP_ARCHIVE_FAILED", name, kind)
+                backoffs = restore_privacy_rechecks(root, new, now)
+            except (OSError, sqlite3.Error, ValueError):
+                backoffs = {}
+                log("TIKTOK_RELATIONSHIP_BACKOFF_READ_FAILED", None, None)
+            self.streams.update({key: (backoffs.get(key, now), None) for key in new})
+        if not self.streams:
+            return False
+        key, (due, result) = min(self.streams.items(), key=lambda item: (item[1][0], item[0]))
+        if due > now:
+            return False
+        name, kind = key
+        if result is None:
+            try:
+                result = fetcher(name, kind)
+            except Exception as error:
+                failure = classify_failure(error)
+                diagnostic = getattr(error, "browser_diagnostic", None) or safe_diagnostic(error)
+                log("TIKTOK_RELATIONSHIP_FETCH_FAILED", name, kind, reason=failure.safe_code,
+                    exception=diagnostic.get("exception"), networkError=diagnostic.get("networkError"),
+                    frames=diagnostic.get("frames", [])[-5:])
+                self.streams[key] = (now + max(DAY, getattr(error, "retry_after", 0) or 0), None)
+                return True
+        diagnostics = result["diagnostics"]
+        try:
+            complete = save(root, "tiktok", name, kind, result["userId"], result["expected"],
+                            result["rows"], diagnostics=diagnostics, profiles=result["profiles"],
+                            observation_id=result["observationId"], scan_status=result["scanStatus"],
+                            near_complete_only=diagnostics.get("expectedApproximate", False))
+        except (OSError, ValueError, sqlite3.Error):
+            log("TIKTOK_RELATIONSHIP_ARCHIVE_FAILED", name, kind)
+            self.streams[key] = (now + 60, result)
+            return True
+        delay = PRIVACY_RECHECK if result["scanStatus"] == "privacy_restricted" else DAY
+        self.streams[key] = (now + max(delay, result["retryAfter"]), None)
+        log("TIKTOK_RELATIONSHIP_SNAPSHOT", name, kind, complete=complete,
+            count=len(result["rows"]), expected=result["expected"], scanStatus=result["scanStatus"],
+            **diagnostics)
+        return True

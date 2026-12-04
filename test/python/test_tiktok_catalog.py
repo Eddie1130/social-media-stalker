@@ -19,6 +19,7 @@ from catalog_provider import (
     media_url,
     normalize,
     normalize_page,
+    official_counts,
 )
 from catalog_worker import Catalog, download, SessionProvider, STOP
 from catalog_regular_browser import RegularBrowserTransport
@@ -284,6 +285,47 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(snapshot["pending"], 3)
         self.assertEqual(snapshot["targets"]["alice"]["post"]["pending"], 2)
         self.assertEqual(snapshot["targets"]["bob"]["post"]["pending"], 1)
+
+    def test_official_counts_prefer_precise_fields_and_fall_back_individually(self):
+        counts = official_counts({
+            "stats": {"followerCount": 12000, "videoCount": 9, "heartCount": 0, "diggCount": False},
+            "statsV2": {"followerCount": "12345", "videoCount": "unknown", "followingCount": "0"},
+        })
+        self.assertEqual(counts["posts"], 9)
+        self.assertEqual(counts["followers"], 12345)
+        self.assertEqual(counts["following"], 0)
+        self.assertEqual(counts["extra"], {"hearts": 0, "approximateFollowers": False})
+        self.assertNotIn("likes", counts)
+        self.assertIsNone(official_counts({"statsV2": {"videoCount": "1.2K", "followerCount": "9007199254740992"}}))
+        self.assertTrue(official_counts({"stats": {"followerCount": 12000}})["extra"]["approximateFollowers"])
+
+    def test_legacy_catalog_migrates_and_counts_ready_pending_unresolved_per_kind(self):
+        self.catalog.db.execute("DROP TABLE official_counts")
+        self.catalog.db.commit()
+        legacy = self.catalog
+        self.catalog = Catalog(legacy.root, legacy.state_dir, legacy.control, self.fetch, self.download, lambda: self.time)
+        self.addCleanup(self.catalog.db.close)
+        first = self.page()
+        first["officialCounts"] = {"source": "profile_query", "observedAt": 10, "posts": 72, "followers": 0}
+        self.fetch.return_value = first
+        self.catalog.poll("alice", "post", self.settings)
+        self.catalog.drain(self.settings)
+
+        self.time += 300001
+        self.fetch.return_value = {
+            **self.page(rows=[self.row("2"), {**self.row("3"), "unresolvedReason": "TIKTOK_NO_MEDIA"}]),
+            "officialCounts": {"source": "profile_query", "observedAt": 20, "posts": None, "following": 3},
+        }
+        self.catalog.poll("alice", "post", self.settings)
+        self.catalog.health()
+        snapshot = self.catalog.health_snapshot
+        counts = snapshot["officialCounts"]["alice"]
+        self.assertEqual((counts["posts"], counts["followers"], counts["following"]), (72, 0, 3))
+        self.assertEqual(counts["fieldObservedAt"], {"posts": 10, "followers": 10, "following": 20})
+        report = snapshot["targets"]["alice"]["post"]
+        self.assertEqual([report[key] for key in ("ready", "pending", "unresolved")], [1, 1, 1])
+        self.assertTrue(report["baseline"])
+        self.assertFalse(report["backfill"])
 
     def test_archived_payloads_are_not_loaded_for_idle_work_or_health(self):
         record = {"username": "alice", "kind": "post", "status": "ready", "raw": "x" * 10000}

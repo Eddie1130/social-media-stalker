@@ -1,0 +1,184 @@
+import asyncio
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "x_worker"))
+import x_relationships as relationships
+
+
+END = {"type": "TimelineTerminateTimeline", "direction": "Bottom"}
+
+
+class NoAccountError(Exception):
+    pass
+
+
+def user(uid, **profile):
+    return {"__typename": "TimelineUser", "user_results": {"result": {"rest_id": str(uid), **profile}}}
+
+
+def page(*members, cursor=None, end=False, errors=False):
+    instructions = [{"type": "TimelineAddEntries", "entries": list(members)}]
+    if cursor:
+        instructions.append({"cursorType": "Bottom", "value": cursor})
+    if end:
+        instructions.append(END)
+    return {"data": {"timeline": {"instructions": instructions}}, **({"errors": [{"code": 1}]} if errors else {})}
+
+
+class FakeAPI:
+    """Model the pinned client's filtered-page loop without an account or network."""
+
+    def __init__(self, pages, expected=1):
+        self.pages = pages
+        self.expected = expected
+        self.requests = []
+        self.frames = 0
+
+    async def user_by_login(self, name):
+        return SimpleNamespace(id=100, username=name, followersCount=self.expected, friendsCount=0)
+
+    def _gql_entries(self, response):
+        return response["data"]["timeline"]["instructions"][0]["entries"]
+
+    def _get_cursor(self, response):
+        return relationships.bottom_cursor(response)
+
+    def _is_end(self, response, queue, entries, cursor, count, limit):
+        return (response if entries else None), count + len(entries), cursor is not None
+
+    async def followers_raw(self, uid, kv=None):
+        self.requests.append(kv)
+        for response in self.pages:
+            if isinstance(response, Exception):
+                raise response
+            self.frames += 1
+            entries = self._gql_entries(response)
+            cursor = self._get_cursor(response)
+            response, _, active = self._is_end(response, "Followers", entries, cursor, 0, -1)
+            if response:
+                yield SimpleNamespace(json=lambda: response)
+            if not active:
+                return
+
+    async def following_raw(self, uid, kv=None):
+        self._gql_entries(page())
+        return
+        yield
+
+
+class XRelationshipTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name) / "downloads"
+        self.state = Path(folder.name) / "state"
+        self.database = self.root / "relationships/x.sqlite3"
+        self.checkpoint = self.state / "relationships/100-followers.json"
+        self.pending = self.state / "relationships/observation-watched-followers.json"
+
+    def collect(self, pages, expected=1, page_size=20):
+        api = relationships.observed_api(FakeAPI)(pages, expected)
+        result = asyncio.run(relationships.collect(api, self.root, "watched", state=self.state, page_size=page_size))
+        return result, api
+
+    def query(self, sql):
+        with closing(sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True)) as database:
+            return database.execute(sql).fetchall()
+
+    def test_explicit_end_stops_after_first_empty_page_and_archives_profile_fields(self):
+        modern = user(1, core={"screen_name": "alice", "name": "Alice", "created_at": "2022-01-05T12:34:56+08:00"},
+                      profile_bio={"description": "Example"}, avatar={"image_url": "https://pbs.twimg.com/profile_images/1/a.jpg"},
+                      verification={"verified": True}, privacy={"protected": False},
+                      public_metrics={"followers_count": 2, "following_count": 3, "tweet_count": 4, "listed_count": 5})
+        legacy = user(2, legacy={"screen_name": "bob", "name": "Bob", "created_at": "Wed Jan 05 12:34:56 +0000 2022",
+                    "description": " ", "profile_image_url_https": "https://abs.twimg.com/default_profile_images/default.jpg",
+                    "followers_count": 0, "friends_count": 0, "statuses_count": 0, "listed_count": 0,
+                    "verified": False, "protected": False})
+        success, api = self.collect([page(modern, cursor="next", end=True), page(legacy, cursor="tail"),
+                                     page(cursor="still-present"), page(cursor="never-read")], expected=2, page_size=100)
+        self.assertTrue(success)
+        self.assertEqual(api.frames, 3)
+        self.assertEqual(api.requests, [{"count": 100}])
+        row = self.query("SELECT completeness, details FROM snapshots JOIN snapshot_diagnostics ON id=snapshot_id "
+                         "WHERE kind='followers'")[0]
+        self.assertEqual(row[0], "exact")
+        self.assertEqual(json.loads(row[1])["wire"]["emptyTail"], 1)
+        self.assertEqual(json.loads(row[1])["reason"], "explicit_end")
+        modern_fields, legacy_fields = [json.loads(row[0]) for row in self.query("SELECT data FROM member_profiles ORDER BY account_id")]
+        self.assertEqual({key: modern_fields[key] for key in (
+            "username", "name", "bio", "avatar", "created_at", "followers", "following", "posts", "listed",
+            "verified", "is_private", "has_avatar", "has_bio")}, {
+            "username": "alice", "name": "Alice", "bio": "Example", "avatar": "https://pbs.twimg.com/profile_images/1/a.jpg",
+            "created_at": "2022-01-05T04:34:56+00:00", "followers": 2, "following": 3, "posts": 4, "listed": 5,
+            "verified": True, "is_private": False, "has_avatar": True, "has_bio": True,
+        })
+        self.assertEqual(legacy_fields["created_at"], "2022-01-05T12:34:56+00:00")
+        self.assertTrue(all(type(legacy_fields[field]) is int and legacy_fields[field] == 0
+                            for field in ("followers", "following", "posts", "listed")))
+        self.assertTrue(all(legacy_fields[field] is False for field in ("verified", "is_private", "has_avatar", "has_bio")))
+
+    def test_graphql_errors_remain_partial_after_resume_and_cursor_checkpoint_does_not_publish(self):
+        member = user(1, core={"screen_name": "alice", "name": "Alice"})
+        result, _ = self.collect([page(member, cursor="next", end=True, errors=True), NoAccountError()])
+        self.assertIs(result, relationships.POOL_EXHAUSTED)
+        self.assertEqual(self.query("SELECT kind FROM snapshots"), [("following",)])
+        saved = json.loads(self.checkpoint.read_text())
+        self.assertTrue(saved["hadErrors"])
+        self.assertEqual(saved["profiles"]["1"]["name"], "Alice")
+        result, api = self.collect([page(cursor="tail"), page(cursor="never-read")], page_size=100)
+        self.assertFalse(result)
+        self.assertEqual(api.requests, [{"count": 100, "cursor": "next"}])
+        self.assertEqual(api.frames, 1)
+        self.assertEqual(self.query("SELECT completeness FROM snapshots WHERE kind='followers'"), [("partial",)])
+        self.assertFalse(self.checkpoint.exists())
+
+    def test_failed_commit_replays_same_observation_after_commit_or_before_it(self):
+        member = user(1, core={"screen_name": "alice"})
+        pages = [page(member, end=True)]
+        actual_save = relationships.save
+        with patch.object(relationships, "save", side_effect=sqlite3.OperationalError("fixture")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.collect(pages)
+        observation = json.loads(self.pending.read_text())["observation"]
+        self.assertRegex(observation["id"], r"^[a-f0-9]{32}$")
+
+        def commit_with_interrupted_ack(*args, **kwargs):
+            self.assertEqual(kwargs["observation_id"], observation["id"])
+            actual_save(*args, **kwargs)
+            raise sqlite3.OperationalError("fixture")
+
+        with patch.object(relationships, "save", side_effect=commit_with_interrupted_ack):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.collect([])
+        self.assertTrue(self.pending.exists())
+        with patch.object(FakeAPI, "user_by_login", side_effect=NoAccountError):
+            with self.assertRaises(NoAccountError):
+                self.collect([])
+        self.assertFalse(self.pending.exists())
+        success, api = self.collect([])
+        self.assertTrue(success)
+        self.assertEqual(api.requests, [])
+        self.assertEqual(self.query("SELECT count(*) FROM snapshots WHERE kind='followers'"), [(1,)])
+
+    def test_checkpoint_expiration_uses_last_progress_and_keeps_pending_observation(self):
+        self.checkpoint.parent.mkdir(parents=True)
+        self.checkpoint.write_text(json.dumps({"cursor": "next", "lastProgressAt": 1}))
+        with patch.object(relationships.time, "time", return_value=relationships.CHECKPOINT_TTL + 2):
+            self.assertEqual(relationships.resume_checkpoint(self.checkpoint), {})
+            self.checkpoint.write_text(json.dumps({"observation": {"id": "fixture"}, "lastProgressAt": 1}))
+            self.assertIn("observation", relationships.resume_checkpoint(self.checkpoint))
+
+    def test_empty_transport_without_timeline_stays_partial_even_when_target_count_is_zero(self):
+        success, _ = self.collect([], expected=0)
+        self.assertFalse(success)
+        self.assertEqual(self.query("SELECT completeness FROM snapshots WHERE kind='followers'"), [("partial",)])

@@ -7,6 +7,12 @@
 - **補齊 Telegram 影片接受維度日誌**：擴充 `src/x/x-delivery.mjs` 的 `send()` 回呼並在 `src/tiktok/tiktok-delivery.mjs` 記錄 `TIKTOK_VIDEO_PROBE_FAILED`、`TIKTOK_VIDEO_PREVIEW_FAILED` 與 `TIKTOK_VIDEO_SENT`（記錄送出與 Telegram 回應實際接受的 `width`/`height`/`duration` 與縮圖尺寸，不含敏感資料）。
 - **測試與文件**：更新 `test/node/tiktok.test.mjs`、`test/node/video-attributes.test.mjs` 與 `docs/architecture/telegram-message-formats.md`。
 
+## 2026-12-04｜三平台官方計數與關係快照
+
+- Instagram、X 與 TikTok 保存既有平台查詢回傳的官方計數，Telegram 顯示同口徑封存數。回補完成仍由可及資料的處理結果判定。
+- 共用關係 SQLite 原地升級，支援成員詳情、分級完整度、退追防抖、冪等快照收據及唯讀 CSV 匯出。
+- TikTok 透過登入瀏覽器的名單對話框收集分頁並區分私密方向。X 修正終止判定及限流續跑。Instagram 擴充補掃及公開成員詳情補查，加入持久化冷卻。
+
 ## 2026-12-03｜Instagram 與 X 封存增強（Reels、頭像版本追蹤、內嵌過濾、ALT 補抓與端點冷卻保留）
 
 - **Instagram 獨立 Reels 分頁自動掃描**：

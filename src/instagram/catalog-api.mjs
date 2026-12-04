@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { validMediaUrl } from './story-media.mjs';
 import { checkpointResponse } from './targets.mjs';
 import { validMediaDimensions } from '../shared/video-attributes.mjs';
+import { isOfficialCount } from '../shared/official-counts.mjs';
 import { validateReadOnlyCatalogSpec } from './network-guard.mjs';
 export const POSTS_NAME = 'PolarisProfilePostsQuery';
 export const PAGE_NAME = 'PolarisProfilePostsTabContentQuery_connection';
@@ -20,6 +21,13 @@ export const avatarIdOK = value => typeof value === 'string' && /^(?:\d{1,30}|sh
 const numericId = value => typeof value === 'string' && /^\d{1,30}$/.test(value);
 const validShortcode = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,32}$/.test(value);
 const validReelsUsername = value => typeof value === 'string' && /^[A-Za-z0-9_.]{1,30}$/.test(value) && value !== '.' && value !== '..';
+
+export function instagramOfficialCounts(user, observedAt = Date.now()) {
+  const counts = Object.fromEntries([
+    ['posts', user?.media_count], ['followers', user?.follower_count], ['following', user?.following_count],
+  ].filter(([, value]) => isOfficialCount(value)));
+  return Object.keys(counts).length ? { ...counts, observedAt, source: 'profile_query' } : undefined;
+}
 
 export function validAvatarUrl(value) {
   try {
@@ -263,8 +271,10 @@ export function normalizeResponse(body,plan,target) {
     if (!chosen) throw Error('CATALOG_AVATAR_URL_MISSING');
     const { versionId, versionSource, pathHash } = avatarVersionId(uid, user.profile_pic_id, chosen.url);
     const width = Number(chosen.width), height = Number(chosen.height);
+    const officialCounts = instagramOfficialCounts(user);
     return {
       kind: 'avatar',
+      ...(officialCounts ? { officialCounts } : {}),
       avatar: {
         id: versionId,
         versionId,
@@ -313,10 +323,18 @@ function completeConnection(conn) {
 
 }
 // Permit each constructed read request once. Relationship continuations stay on the same list path.
-export async function installCatalogGuard(context,spec,{bootstrapPath='/accounts/edit/',additionalQuery=null,relationshipBatch=false}={}) {
+export async function installCatalogGuard(context,spec,{bootstrapPath='/accounts/edit/',additionalQuery=null,relationshipBatch=false,
+  profileQueries=[]}={}) {
   const stats={allowedQuery:0,blockedReadReceipt:0,blockedWrite:0};
-  const permitted = [spec, ...(additionalQuery ? [additionalQuery] : [])];
+  Object.defineProperty(stats, 'sessionRedirect', { writable: true, value: null });
+  const permitted = [spec, ...(additionalQuery ? [additionalQuery] : []), ...profileQueries];
   for (const query of permitted) validateReadOnlyCatalogSpec(query);
+  if (profileQueries.length && (permitted.length > 20 || additionalQuery || relationshipBatch ||
+      permitted.some(query => query.method !== 'POST' || query.path !== '/api/graphql' ||
+        query.friendly !== PROFILE_NAME || query.doc !== PROFILE_DOC || !numericId(query.variables.id)) ||
+      new Set(permitted.map(query => query.variables.id)).size !== permitted.length)) {
+    throw Error('CATALOG_PROFILE_ENRICH_GUARD_REJECTED');
+  }
   const used = new Set();
   let listQuery = spec;
   if (relationshipBatch && spec.method === 'GET' && /^\/api\/v1\/friendships\/\d+\/(followers|following)\/$/.test(spec.path)) {
@@ -357,7 +375,14 @@ export async function installCatalogGuard(context,spec,{bootstrapPath='/accounts
       }
       if(match){used.add(query);if(query!==additionalQuery) stats.allowedQuery++;return route.continue();}
     }
-    if(method==='GET' && r.isNavigationRequest() && url.pathname===bootstrapPath && !url.search) return route.continue();
+    if(method==='GET' && r.isNavigationRequest()) {
+      if (url.pathname===bootstrapPath && !url.search) return route.continue();
+      if (/^\/(?:checkpoint|challenge)(?:\/|$)/i.test(url.pathname)) {
+        stats.sessionRedirect = 'CATALOG_SESSION_INVALID_CHECKPOINT_REQUIRED';
+      } else if (/^\/accounts\/login(?:\/|$)/i.test(url.pathname)) {
+        stats.sessionRedirect = 'CATALOG_SESSION_INVALID';
+      }
+    }
     if(!['GET','HEAD'].includes(method)) stats.blockedWrite++;
     return route.abort('blockedbyclient');
   });

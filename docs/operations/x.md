@@ -117,9 +117,11 @@ flowchart TD
 - 使用者申請的回補會在**同一則通知**更新開始、進度（至少間隔 1 分鐘）與最終結果；進度頁顯示四輪搜尋完成數、日期視窗百分比與後續封存待處理**貼文篇數**（搜尋 100% 不等於媒體下載完畢）。限流或資料不足時 ETA 顯示「暫時無法估算」。
 - 網路／HTTP 暫時錯誤、搜尋逾時或子程序失敗最多重試 6 次，其餘錯誤 3 次（退避上限 1 小時）；自動缺口回補不發開始／成功通知，僅於最終失敗、部分完成或缺少建立日期時提醒。
 - 「搜尋完成」不保證 X 歷史完全無缺：搜尋不可見、已刪除、受保護帳號或 API 缺頁等可能導致部分區段無法補齊，系統會標示「部分完成」。
+- `x/health.json` 回報去重貼文、純轉發與自有媒體貼文數，並保存從既有查詢取得的官方計數。歷史作業也在 SQLite `meta` 與摘要 JSON 保存計數。官方 Posts 包含原創、回覆、引用與轉發，Telegram 用它作為覆蓋率參考。
 
 ### 每日追蹤關係封存
 - 啟用 `X_RELATIONSHIPS_ENABLED=1`（預設）時，`x_worker/x_relationships.py` 會透過 `twscrape` 帳號池為已訂閱帳號掃描 `followers` 與 `following`，並經 [`shared/relationship_archive.py`](../../shared/relationship_archive.py) 寫入 `downloads/relationships/x.sqlite3`，完成一輪後約 24 小時再掃描。
+- 終止訊號後遇到空尾頁即可結束。GraphQL 錯誤跨續跑保留，限流或暫時逾時時保留可用游標，由帳號池排程恢復。最終觀測經 SQLite 交易提交後才清除 checkpoint。`X_RELATIONSHIP_PAGE_SIZE` 可設 1–100，預設 20。調高前可用一輪實測比較各頁筆數與帳號池冷卻狀況。
 
 ### 錯誤退避與常見故障排除
 

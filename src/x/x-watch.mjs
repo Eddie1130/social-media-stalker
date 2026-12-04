@@ -1,5 +1,6 @@
 import { createHealthWriter } from '../shared/health-writer.mjs';
 import { archiveLimits } from '../shared/archive-pressure.mjs';
+import { mergeOfficialCounts } from '../shared/official-counts.mjs';
 import { simpleXHistory } from './x-status.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,7 +12,7 @@ import { atomic, load, log } from '../shared/error-monitor.mjs';
 import { readSettings, settingsFile } from '../telegram/telegram-settings.mjs';
 import { XArchive } from './x-archive.mjs';
 import { XPendingStore, syncDirectory } from './x-pending-store.mjs';
-import { normalizeFxTimeline, normalizeFxPost, normalizeHistory, parseXLink, quotedPost, validXUsername } from './x-model.mjs';
+import { fxOfficialCounts, normalizeFxTimeline, normalizeFxPost, normalizeHistory, parseXLink, quotedPost, validXUsername, xArchiveCategory } from './x-model.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const eventKey = event => `${event.kind}:${event.statusId}`;
@@ -33,6 +34,7 @@ export class XWatcher {
     Object.assign(this, { stateDir, root, settings, env, fetchImpl, historyRunner });
     this.dir = path.join(stateDir,'x'); this.file = path.join(this.dir,'worker.json');
     this.archive = archive || new XArchive({root,fetchImpl});
+    this.archiveCoverage = new Map();
     const interval = Number(env.X_CHECK_INTERVAL_SECONDS || 300);
     if (!Number.isInteger(interval) || interval < 60 || interval > 86400) throw Error('X_INVALID_INTERVAL');
     this.interval = interval * 1000;
@@ -90,6 +92,66 @@ export class XWatcher {
     if(!validXUsername(name))throw Error('X_INVALID_USERNAME');
     if(!Object.hasOwn(this.state.accounts,name))Object.defineProperty(this.state.accounts,name,{value:{baseline:false,seen:{},pending:{},generations:{},failures:0,nextAt:0,lastSuccess:0},enumerable:true,writable:true,configurable:true});
     return this.state.accounts[name];
+  }
+  coverageState(name) {
+    if (!this.archiveCoverage.has(name)) this.archiveCoverage.set(name, {
+      entries: new Map(), ready: typeof this.archive.coverageEntries !== 'function',
+      counts: { uniquePosts: 0, nonRepostPosts: 0, reposts: 0, ownMediaPosts: 0 },
+    });
+    return this.archiveCoverage.get(name);
+  }
+  setArchiveCategory(state, id, category) {
+    const previous = state.entries.get(id);
+    if (state.entries.has(id) && previous === category) return;
+    const adjust = (value, delta) => {
+      if (!value) return;
+      state.counts.uniquePosts += delta;
+      state.counts[value === 'reposts' ? 'reposts' : 'nonRepostPosts'] += delta;
+      if (value === 'ownMediaPosts') state.counts.ownMediaPosts += delta;
+    };
+    adjust(previous, -1);
+    adjust(category, 1);
+    state.entries.set(id, category);
+  }
+  async refreshArchiveCoverage(now = Date.now()) {
+    if (typeof this.archive.coverageEntries !== 'function') return;
+    const names = this.names();
+    for (const [name, state] of this.archiveCoverage) {
+      if (names.includes(name)) continue;
+      await state.scan?.return();
+      this.archiveCoverage.delete(name);
+    }
+    const name = names.find(username => {
+      const state = this.coverageState(username);
+      return !state.ready && now >= (state.retryAt || 0);
+    });
+    if (!name) return;
+    const state = this.coverageState(name);
+    state.scan ||= this.archive.coverageEntries(name);
+    let finished = false;
+    try {
+      // Backfill the index gradually to avoid reading an entire NAS archive in one cycle.
+      for (let index = 0; index < 128 && !this.stopping; index++) {
+        const { done, value } = await state.scan.next();
+        if (done) {
+          finished = true;
+          break;
+        }
+        const [id, category] = value;
+        if (!state.entries.has(id)) this.setArchiveCategory(state, id, category);
+      }
+    } catch (error) {
+      await state.scan?.return();
+      state.scan = null;
+      state.retryAt = now + 300000;
+      log('X_ARCHIVE_COVERAGE_RETRY', { reason: safeReason(error) });
+    }
+    if (finished) {
+      state.ready = true;
+      state.scan = null;
+      this.account(name).coverage = { ...state.counts };
+      this.persist();
+    }
   }
   emit(event,identity) {
     const id=hash(identity),dir=path.join(this.dir,'events');
@@ -194,6 +256,7 @@ export class XWatcher {
       const oldGenerations={...a.generations};
       // Use the unfiltered response size: normalization may remove unrelated rows.
       const rawRows=payload.results.flatMap(row=>row?.type==='thread'?row.statuses:[row]);
+      a.officialCounts = mergeOfficialCounts(a.officialCounts, fxOfficialCounts(rawRows, name, now));
       const shortTimeline=!fallback&&rows.length>0&&rawRows.length<100;
       const covers=anchor=>shortTimeline||!!(anchor&&rows.some(e=>eventKey(e)===anchor));
       if(fallback) {
@@ -291,6 +354,12 @@ export class XWatcher {
         try {
           const event=p.event||this.pendingStore.read(p.eventRef);
           const result=await this.archive.save(event);
+          const category = xArchiveCategory(event);
+          if (category && /^[1-9]\d{0,24}$/.test(event.statusId)) {
+            const coverage = this.coverageState(name);
+            this.setArchiveCategory(coverage, event.statusId, result.errors?.length ? null : category);
+            if (coverage.ready) a.coverage = { ...coverage.counts };
+          }
           if(result.errors?.length) throw Error('X_MEDIA_DOWNLOAD_INCOMPLETE');
           if(p.recipients.length) {
             const quote = event.kind === 'quote' ? quotedPost(event.raw) : undefined;
@@ -460,6 +529,8 @@ export class XWatcher {
       try {
         const result=await this.runHistory(job);
         if(job.cancelRequested||!this.historyAllowed(job))throw Error('X_HISTORY_CANCELLED');
+        const account = this.account(job.username);
+        account.officialCounts = mergeOfficialCounts(account.officialCounts, result.official_counts);
         if(result.status==='needs_start') {
           job.status='needs_start';job.reason='X_START_DATE_REQUIRED';job.fetchDone=true;return;
         }
@@ -535,7 +606,7 @@ export class XWatcher {
     const running=Object.values(this.state.history).find(j=>['working','importing'].includes(j.status));
     for(const job of Object.values(this.state.history)) if(active(job.status)||job.fetchDone&&!job.reported)this.writeJob(job,now);
     const data={at:now,enabled:true,phase:this.stopping?'stopped':'running',pool:this.state.pool,
-      targets:this.names().map(username=>{const a=this.account(username);return {username,failures:a.failures,reason:a.reason,pending:Object.keys(a.pending).length,saved:Object.keys(a.seen).length-Object.keys(a.pending).length,lastSuccess:a.lastSuccess};}),
+      targets:this.names().map(username=>{const a=this.account(username);return {username,failures:a.failures,reason:a.reason,pending:Object.keys(a.pending).length,saved:a.coverage?.uniquePosts,lastSuccess:a.lastSuccess,officialCounts:a.officialCounts,coverage:a.coverage};}),
       history:running?{username:running.username,status:running.status}:null,
       historyJobs:Object.values(this.state.history).sort((a,b)=>Number(active(b.status)||!!(b.fetchDone&&!b.reported))-Number(active(a.status)||!!(a.fetchDone&&!a.reported))||b.at-a.at).slice(0,50).map(job=>this.historyReport(job,now))};
     this.healthWriter ||= createHealthWriter(path.join(this.dir,'health.json'), {
@@ -544,7 +615,8 @@ export class XWatcher {
     this.healthWriter(data,{now});return data;
   }
   async refreshPool(now) {
-    if(this.stopping||this.env.X_HISTORY_ENABLED!=='1'||now<(this.state.poolNextAt||0))return;
+    if (this.stopping || (this.env.X_HISTORY_ENABLED !== '1' && this.env.X_RELATIONSHIPS_ENABLED !== '1') ||
+        now < (this.state.poolNextAt || 0)) return;
     let rescheduled=false;
     try {
       // Status reads use a separate handle so cancellation still targets the history job.
@@ -574,25 +646,55 @@ export class XWatcher {
     if(this.poolDirty||rescheduled||poolCheckpoint(this.state)!==this.persistedPoolCheckpoint){this.poolDirty=true;this.persist();}
   }
   pollRelationships(now) {
-    if (this.env.X_RELATIONSHIPS_ENABLED !== '1' || this.relationshipProcess || this.stopping ||
-        now < this.relationshipPoolRetryAt) return;
+    if (this.env.X_RELATIONSHIPS_ENABLED !== '1' || this.relationshipProcess || this.stopping) return;
+    const poolRetryAt = at => {
+      const until = this.state.pool?.nextAvailableAt;
+      return Number.isFinite(until) && until > at ? until + 1000 : null;
+    };
+    const wait = this.relationshipPoolWait;
+    if (wait && this.state.pool?.checkedAt > wait.checkedAt) {
+      wait.checkedAt = this.state.pool.checkedAt;
+      const unlock = poolRetryAt(now);
+      if (unlock) {
+        wait.knownUnlock = true;
+        this.relationshipPoolRetryAt = unlock;
+        this.relationshipDue.set(wait.name, unlock);
+      } else if (wait.knownUnlock && this.state.pool.available > 0) {
+        this.relationshipPoolRetryAt = now;
+        this.relationshipDue.set(wait.name, now);
+      }
+    }
+    if (now < this.relationshipPoolRetryAt) return;
+    this.relationshipPoolWait = null;
     const due = name => this.relationshipDue.get(name) ?? 0;
     const name = this.names().filter(name => now >= due(name)).sort((a, b) => due(a) - due(b))[0];
     if (!name) return;
     this.relationshipDue.set(name, now + 86400000);
     const child = this.spawnRelationship(name);
     this.relationshipProcess = child;
-    child.on('error', () => log('X_RELATIONSHIP_PROCESS_FAILED', { username: name }));
+    child.on('error', () => log('X_RELATIONSHIP_PROCESS_FAILED', {}));
     child.on('close', code => {
       this.relationshipProcess = null;
-      if (code === 3 || code === 4) {
-        const retryAt = Date.now() + 900000;
+      if (this.stopping) return;
+      const reason = { 3: 'timeout', 4: 'account_pool_unavailable', 5: 'checkpoint_commit_failed' }[code];
+      let retryAt;
+      if (reason) {
+        const finishedAt = Date.now();
+        const unlock = code === 4 ? poolRetryAt(finishedAt) : null;
+        retryAt = unlock ?? finishedAt + 900000;
         this.relationshipDue.set(name, retryAt);
-        if (code === 4) this.relationshipPoolRetryAt = retryAt;
+        if (code === 4) {
+          this.relationshipPoolRetryAt = retryAt;
+          this.relationshipPoolWait = { name, checkedAt: this.state.pool?.checkedAt ?? 0, knownUnlock: unlock !== null };
+          this.state.poolNextAt = 0;
+        }
+      } else if (code === 0 || code === 2) {
+        this.relationshipDue.set(name, Date.now() + 86400000);
       }
-      if (!this.stopping) log('X_RELATIONSHIP_SCAN', { username: name,
-        status: code === 0 ? 'complete' : code === 2 ? 'partial' : code === 3 || code === 4 ? 'deferred' : 'failed',
-        ...(code === 4 ? { reason: 'account_pool_unavailable' } : {}) });
+      log('X_RELATIONSHIP_SCAN', {
+        status: code === 0 ? 'complete' : code === 2 ? 'partial' : reason ? 'deferred' : 'failed',
+        ...(reason ? { reason, retryAt } : {}),
+      });
     });
   }
   spawnRelationship(name) {
@@ -606,6 +708,7 @@ export class XWatcher {
     await this.manualRequests(now);
     for(const name of this.names())await this.pollAccount(name,now);
     await this.archivePending(now);
+    await this.refreshArchiveCoverage(now);
     await this.finishHistories();
     await this.refreshPool(now);
     this.startNextHistory(now);
@@ -615,6 +718,7 @@ export class XWatcher {
   async stop() {
     this.stopping=true;this.childProcess?.kill('SIGTERM');this.poolProcess?.kill('SIGTERM');
     this.relationshipProcess?.kill('SIGTERM');
+    await Promise.all([...this.archiveCoverage.values()].map(state => state.scan?.return()));
     if(this.historyTask)await this.historyTask;
     this.health();
   }

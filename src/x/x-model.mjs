@@ -1,3 +1,5 @@
+import { isOfficialCount } from '../shared/official-counts.mjs';
+
 export const xKinds = ['post', 'repost', 'reply', 'quote'];
 export const validXUsername = name => typeof name === 'string' && /^[a-z0-9_]{1,15}$/.test(name);
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -111,6 +113,33 @@ export function normalizeFxTimeline(payload, targetUsername) {
     if (event && !seen.has(`${event.kind}:${event.statusId}`)) { output.push(event); seen.add(`${event.kind}:${event.statusId}`); }
   }
   return output;
+}
+
+export function fxOfficialCounts(rows, target, observedAt = Date.now()) {
+  const counts = {}, extra = {};
+  for (const row of rows) {
+    for (const author of [row?.author, row?.reposted_by]) {
+      if (!author || handle(author.screen_name) !== target) continue;
+      const candidates = {
+        posts: [author.tweets, author.statuses_count], mediaPosts: [author.media_count],
+        followers: [author.followers, author.followers_count],
+        following: [author.following, author.friends_count], likes: [author.likes, author.favourites_count],
+      };
+      for (const [key, values] of Object.entries(candidates)) {
+        const count = values.find(isOfficialCount);
+        if (count !== undefined) counts[key] ??= count;
+      }
+      if (isOfficialCount(author.listed_count)) extra.listed ??= author.listed_count;
+    }
+  }
+  if (!Object.keys(counts).length && !Object.keys(extra).length) return undefined;
+  return { ...counts, observedAt, source: 'fxtwitter_timeline', ...(Object.keys(extra).length ? { extra } : {}) };
+}
+
+export function xArchiveCategory(event) {
+  if (!xKinds.includes(event?.kind) || !Array.isArray(event.media)) return undefined;
+  if (event.kind === 'repost' && event.authorUsername !== event.targetUsername) return 'reposts';
+  return event.media.some(item => item?.sourceId === event.statusId) ? 'ownMediaPosts' : 'nonRepostPosts';
 }
 
 export function normalizeFxPost(payload, link) {

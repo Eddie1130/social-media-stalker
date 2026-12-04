@@ -22,6 +22,46 @@ test('posts: carousel video preserved, caption and pagination strictness',()=>{
  assert.throws(()=>decodeResponse({status:200,text:'<html>error</html>'}),/NON_JSON/);
  assert.equal(decodeResponse({status:200,text:'for (;;);{"status":"ok"}'}).status,'ok');
 });
+test('profile queries retain valid official counts and timestamp each changed field', async t => {
+ const { watch, args } = fixture(t);
+ const plan = { kind: 'avatar' };
+ const profile = values => ({ data: { user: { pk: '99', profile_pic_url: 'https://s.cdninstagram.com/a.jpg', ...values } } });
+ const first = normalizeResponse(profile({ media_count: 70, follower_count: 0, following_count: '7' }), plan, '99');
+ const at = first.officialCounts.observedAt;
+ assert.deepEqual(first.officialCounts, { posts: 70, followers: 0, observedAt: at, source: 'profile_query' });
+ assert.equal(normalizeResponse(profile({ media_count: null, follower_count: true }), plan, '99').officialCounts, undefined);
+ watch.ingest(plan, wrap(first));
+ await watch.observeOfficialCounts({ source: 'profile_query', observedAt: at + 100, followers: 3, posts: null });
+ const saved = new CatalogWatcher(args).coverage().officialCounts;
+ assert.deepEqual(saved.fieldObservedAt, { posts: at, followers: at + 100 });
+ assert.equal(saved.posts, 70);
+ assert.equal(saved.followers, 3);
+});
+
+test('coverage uses completed media and promotes a Reels post when the grid also contains it', t => {
+ const { watch } = fixture(t);
+ const plan = { kind: 'posts', cursor: null };
+ const rows = normalizeResponse(body([post('1'), post('2'), post('3'), post('4')]), plan, '99').posts;
+ watch.ingest(plan, wrap({ kind: 'posts', posts: [rows[0], rows[3]], hasNext: false }));
+ const reelsPlan = { kind: 'reels', cursor: null };
+ watch.ingest(reelsPlan, wrap({ kind: 'reels', reels: rows.slice(1, 3).map(row => ({ ...row, complete: true })), hasNext: false }));
+ delete watch.state.posts.records['3'].mainGrid; // legacy Reels-first row with unknown history of the main grid
+ for (const asset of Object.values(watch.state.assets)) asset.archiveDone = asset.parent !== '4';
+ assert.deepEqual(watch.coverage(), { mainGridPosts: 1, reelsOnlyPosts: 1, unknownGridPosts: 1, highlightSets: 0, highlightMedia: 0, avatarVersions: 0 });
+ watch.ingest(plan, wrap({ kind: 'posts', posts: [rows[1]], hasNext: false }));
+ assert.equal(watch.coverage().mainGridPosts, 2);
+ assert.equal(watch.coverage().reelsOnlyPosts, 0);
+});
+
+test('proven legacy IG history migrates null and missing completion without re-scanning', async t => {
+ const { watch, args } = fixture(t, { subscriptionPolicy: () => ({ previouslyArchived: true }) });
+ Object.assign(watch.state.posts, { baseline: true, historyCompleted: null });
+ watch.state.highlights.baseline = true;
+ await watch.check(new AbortController().signal, undefined, { shouldYield: () => true });
+ const restarted = new CatalogWatcher(args);
+ assert.equal(restarted.state.posts.historyCompleted, true);
+ assert.equal(restarted.state.highlights.historyCompleted, true);
+});
 test('highlight normalization requires requested ID and target owner',()=>{
  const plan={kind:'highlight',id:'77'};
  const r=normalizeResponse({data:{xdt_api__v1__feed__reels_media__connection:{edges:[{node:{id:'highlight:77',user:{pk:'99'},items:[img()]}}],page_info:{has_next_page:false,has_previous_page:false}}}},plan,'99');assert.equal(r.media.length,1);

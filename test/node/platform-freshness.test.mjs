@@ -26,11 +26,13 @@ test('Instagram archived status requires full Posts, Reels, Highlights, Avatar, 
     captions: { p: { hash: 'empty', savedHash: 'empty' } },
     ...overrides,
   });
-  let catalog = makeCatalog();
-  const read = f => f.endsWith('health.json') ? { at: now, targets: [{ username: 'alice', target: '123' }] } : catalog;
+  let catalog = makeCatalog({ officialCounts: { posts: 52 } });
+  const read = f => f.endsWith('health.json') ? { at: now, targets: [{ username: 'alice', target: '123', catalogCoverage: { mainGridPosts: 3 } }] } : catalog;
 
   // Truly complete archive
-  assert.equal(platformStatus(user, 'ig', '/state', read, now).archived.alice, true);
+  const complete = platformStatus(user, 'ig', '/state', read, now);
+  assert.equal(complete.archived.alice, true);
+  assert.match(complete.text, /封存／官方參考 主網格 3\/52/);
 
   // Incomplete cases must all report false
   const incompleteCases = [
@@ -47,6 +49,22 @@ test('Instagram archived status requires full Posts, Reels, Highlights, Avatar, 
     catalog = makeCatalog(item.patch);
     assert.equal(platformStatus(user, 'ig', '/state', read, now).archived.alice, false, item.name);
   }
+});
+
+test('TikTok official counts are reference-only and likes require an observed public list', () => {
+  const now = 1000000;
+  const user = { tiktokTargets: { alice: { notifications: { like: { enabled: true } } } } };
+  const ready = { baseline: true, backfill: false, ready: 2, pending: 0, unresolved: 0 };
+  const like = { ...ready, publicLikes: true };
+  const read = () => ({
+    at: now,
+    officialCounts: { alice: { posts: 22, likes: 27 } },
+    targets: { alice: { post: ready, repost: ready, story: ready, profile: ready, like } },
+  });
+  assert.equal(platformStatus(user, 'tt', '/state', read, now).archived.alice, true);
+  assert.match(platformStatus(user, 'tt', '/state', read, now).text, /作品 2\/22 · 讚好 2\/27/);
+  like.publicLikes = false;
+  assert.doesNotMatch(platformStatus(user, 'tt', '/state', read, now).text, /讚好 2\/27/);
 });
 
 test('legacy IG archivedHistory default cache does not hide the history button while Reels history is incomplete', () => {

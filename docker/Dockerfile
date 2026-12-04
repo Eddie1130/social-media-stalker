@@ -15,5 +15,6 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY src ./src
 COPY shared/relationship_archive.py ./shared/relationship_archive.py
+COPY shared/relationship_export.py ./shared/relationship_export.py
 
 CMD ["node", "/app/src/instagram/check-session.mjs"]

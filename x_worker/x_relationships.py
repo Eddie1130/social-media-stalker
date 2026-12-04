@@ -2,6 +2,8 @@
 
 import asyncio
 from contextlib import aclosing, closing, redirect_stdout, redirect_stderr
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import os
 from pathlib import Path
@@ -10,34 +12,91 @@ import sqlite3
 import sys
 import tempfile
 import time
+from uuid import uuid4
 
 for _candidate in (Path(__file__).resolve().parent.parent / "shared", Path("/app/shared")):
     if _candidate.is_dir() and str(_candidate) not in sys.path:
         sys.path.insert(0, str(_candidate))
-from relationship_archive import DAY, KINDS, account_id, save
+from relationship_archive import DAY, KINDS, account_id, normalize_profile, save
 
 MAX_EMPTY_TAIL_RESUMES = 3
+CHECKPOINT_TTL = 3 * DAY
+CHECKPOINT_INTERVAL = 120
 POOL_EXHAUSTED = object()
 
 
-def relationship_entries(node, entry_id=""):
+def mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
+def profile_created_at(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        try:
+            created = datetime.fromisoformat(value)
+        except ValueError:
+            created = parsedate_to_datetime(value)
+        return created.astimezone(timezone.utc).isoformat() if created.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def profile_fields(result, username):
+    core = mapping(result.get("core"))
+    legacy = mapping(result.get("legacy"))
+    metrics = mapping(result.get("public_metrics"))
+    bio = mapping(result.get("profile_bio")).get("description")
+    if not isinstance(bio, str):
+        bio = legacy.get("description")
+    avatar = mapping(result.get("avatar")).get("image_url") or legacy.get("profile_image_url_https")
+    protected = mapping(result.get("privacy")).get("protected")
+    if type(protected) is not bool:
+        protected = legacy.get("protected")
+    verification = (result.get("is_blue_verified"), mapping(result.get("verification")).get("verified"),
+                    legacy.get("verified"))
+    fields = {
+        "username": username,
+        "name": core.get("name") or legacy.get("name"),
+        "bio": bio if isinstance(bio, str) and bio.strip() else None,
+        "avatar": avatar if isinstance(avatar, str) and avatar.startswith("https://") else None,
+        "created_at": profile_created_at(core.get("created_at") or legacy.get("created_at")),
+        "verified": any(value is True for value in verification) if any(type(value) is bool for value in verification) else None,
+        "is_private": protected if type(protected) is bool else None,
+        "has_avatar": bool(avatar and "/default_profile_images/" not in avatar) if isinstance(avatar, str) else None,
+        "has_bio": bool(bio.strip()) if isinstance(bio, str) else None,
+        "detail_source": "list",
+    }
+    for field, legacy_key, metric_key in (
+        ("followers", "followers_count", "followers_count"), ("following", "friends_count", "following_count"),
+        ("posts", "statuses_count", "tweet_count"), ("listed", "listed_count", "listed_count"),
+    ):
+        values = (legacy.get(legacy_key), metrics.get(metric_key))
+        fields[field] = next((value for value in values if type(value) is int and 0 <= value < 10**15), None)
+    return normalize_profile(fields)
+
+
+def relationship_entries(node, entry_id="", profiles=None):
     """Extract handles and explicitly unavailable IDs from X timeline rows."""
     if isinstance(node, list):
         for item in node:
-            yield from relationship_entries(item, entry_id)
+            yield from relationship_entries(item, entry_id, profiles)
         return
     if not isinstance(node, dict):
         return
     entry_id = node.get("entryId", entry_id)
     if node.get("__typename", node.get("itemType")) != "TimelineUser":
         for item in node.values():
-            yield from relationship_entries(item, entry_id)
+            yield from relationship_entries(item, entry_id, profiles)
         return
-    result = (node.get("user_results") or {}).get("result") or {}
+    result = mapping(mapping(node.get("user_results")).get("result"))
     uid = result.get("rest_id")
-    name = (result.get("core") or {}).get("screen_name") or (result.get("legacy") or {}).get("screen_name")
-    if uid and name:
-        yield account_id(uid), name
+    name = mapping(result.get("core")).get("screen_name") or mapping(result.get("legacy")).get("screen_name")
+    if uid and isinstance(name, str) and name:
+        uid = account_id(uid)
+        if profiles is not None:
+            profiles.setdefault(uid, {}).update(profile_fields(result, name))
+        yield uid, name
     elif result.get("__typename") == "UserUnavailable" and isinstance(entry_id, str):
         match = re.fullmatch(r"user-([1-9][0-9]{0,29})", entry_id)
         if match:
@@ -68,26 +127,47 @@ def has_bottom_end(node):
     return any(has_bottom_end(child) for child in node)
 
 
+def has_timeline(node):
+    if isinstance(node, dict):
+        return isinstance(node.get("instructions"), list) or any(has_timeline(child) for child in node.values())
+    return isinstance(node, list) and any(has_timeline(child) for child in node)
+
+
 def observed_api(api_class):
     class ObservedAPI(api_class):
         relationship_wire = None
         relationship_cursor = None
+        relationship_seen = None
 
         def _gql_entries(self, response):
             # twscrape filters metadata-only pages before yielding them.
-            entries = super()._gql_entries(response)
             wire = self.relationship_wire
             if wire is not None:
-                data = response.get("data")
-                wire["responses"] += 1
-                self.relationship_cursor = self._get_cursor(response)
-                wire["lastHasCursor"] = self.relationship_cursor is not None
-                wire["lastHasData"] = bool(data)
                 wire["lastHasErrors"] = bool(response.get("errors"))
-                wire["emptyTail"] = 0 if entries else wire["emptyTail"] + 1
+                wire["hadErrors"] |= wire["lastHasErrors"]
+            entries = super()._gql_entries(response)
+            if wire is not None:
+                data = response.get("data")
+                members = {key for key, _ in relationship_entries(data)}
+                added = members - self.relationship_seen
+                self.relationship_seen.update(members)
+                wire["responses"] += 1
+                cursor = self._get_cursor(response)
+                self.relationship_cursor = cursor if cursor and len(cursor) <= 8192 else None
+                wire["lastHasCursor"] = bool(cursor)
+                wire["emptyTail"] = 0 if added else wire["emptyTail"] + 1
+                wire["filteredTail"] = 0 if entries else wire["filteredTail"] + 1
                 wire["earlierExplicitEnd"] |= wire["explicitEnd"]
                 wire["explicitEnd"] = has_bottom_end(data)
+                wire["lastHasTimeline"] = bool(members or cursor or wire["explicitEnd"] or has_timeline(data))
             return entries
+
+        def _is_end(self, response, queue, entries, cursor, count, limit):
+            result, total, active = super()._is_end(response, queue, entries, cursor, count, limit)
+            wire = self.relationship_wire
+            if wire is not None and explicit_end(wire):
+                active = False
+            return result, total, active
 
         def _is_stalled(self, queue, entries, cursor, seen):
             stalled = super()._is_stalled(queue, entries, cursor, seen)
@@ -98,16 +178,28 @@ def observed_api(api_class):
     return ObservedAPI
 
 
-def write_checkpoint(file, expected, cursor, rows, stats):
-    file.parent.mkdir(parents=True, exist_ok=True)
+def explicit_end(wire):
+    return wire["lastHasTimeline"] and (
+        (wire["earlierExplicitEnd"] or wire["explicitEnd"]) and wire["emptyTail"] > 0
+        or wire["explicitEnd"] and not wire["lastHasCursor"]
+    )
+
+
+def write_checkpoint(file, checkpoint):
+    file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=file.parent, delete=False) as stream:
             tmp = Path(stream.name)
-            json.dump({"expected": expected, "cursor": cursor, "rows": rows, "stats": stats}, stream)
+            json.dump(checkpoint, stream, ensure_ascii=False, separators=(",", ":"))
             stream.flush()
             os.fsync(stream.fileno())
         tmp.replace(file)
+        directory = os.open(file.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
@@ -115,12 +207,12 @@ def write_checkpoint(file, expected, cursor, rows, stats):
 
 def resume_checkpoint(file):
     if file is None or not file.exists():
-        return None, {}, {}
+        return {}
     data = json.loads(file.read_text())
-    if time.time() - file.stat().st_mtime > 86400:
+    if "observation" not in data and time.time() - data.get("lastProgressAt", file.stat().st_mtime) > CHECKPOINT_TTL:
         file.unlink()
-        return None, {}, {}
-    return data["cursor"], data["rows"], data.get("stats", {})
+        return {}
+    return data
 
 
 def recent_finished_directions(root, uid):
@@ -141,7 +233,157 @@ def recent_finished_directions(root, uid):
             if json.loads(details).get("reason") in ("explicit_end", "end_of_list")}
 
 
-async def collect(api, root, name, timeout=90, state=None):
+def commit_observation(root, name, kind, uid, checkpoint, *files):
+    pending = checkpoint["observation"]
+    complete = save(root, "x", name, kind, uid, checkpoint["expected"], checkpoint["rows"],
+                    diagnostics=pending["diagnostics"], profiles=checkpoint["profiles"],
+                    observation_id=pending["id"], scan_status=pending["scanStatus"],
+                    had_errors=checkpoint["hadErrors"])
+    for file in files:
+        if file:
+            file.unlink(missing_ok=True)
+    return complete
+
+
+async def scan_direction(api, root, name, kind, uid, expected, file, pending_file, checkpoint, timeout, page_size):
+    cursor = checkpoint.get("cursor")
+    rows = checkpoint.get("rows", {})
+    profiles = checkpoint.get("profiles", {})
+    diagnostics = {"pages": 0, "rawRows": len(rows), "startExpected": expected, **checkpoint.get("stats", {})}
+    had_errors = checkpoint.get("hadErrors", False)
+    end_seen = checkpoint.get("endSeen", False)
+    last_progress = checkpoint.get("lastProgressAt", time.time())
+    last_write = time.monotonic()
+    observation_id = checkpoint.get("observationId") or uuid4().hex
+    wire = {"responses": 0, "emptyTail": 0, "filteredTail": 0, "earlierExplicitEnd": end_seen,
+            "explicitEnd": False, "repeatedCursor": False, "hadErrors": had_errors,
+            "lastHasErrors": False, "lastHasCursor": False, "lastHasTimeline": False}
+    observed = hasattr(api, "relationship_wire")
+
+    def progress():
+        return {"expected": expected, "cursor": cursor, "rows": rows, "profiles": profiles,
+                "stats": diagnostics, "observationId": observation_id,
+                "endSeen": end_seen or wire["earlierExplicitEnd"] or wire["explicitEnd"],
+                "hadErrors": had_errors or wire["hadErrors"], "lastProgressAt": last_progress}
+
+    retry = None
+    finished = False
+    try:
+        if observed:
+            api.relationship_wire = wire
+            api.relationship_seen = set(rows)
+        fetch = getattr(api, kind + "_raw")
+        starts = {cursor}
+        for attempt in range(MAX_EMPTY_TAIL_RESUMES + 1):
+            kv = {"count": page_size} if page_size != 20 else {}
+            if cursor:
+                kv["cursor"] = cursor
+            pages = fetch(int(uid), kv=kv) if kv else fetch(int(uid))
+            empty_after_end = False
+            async with aclosing(pages):
+                while (page := await asyncio.wait_for(anext(pages, None), timeout=timeout)) is not None:
+                    payload = page.json()
+                    data = payload.get("data")
+                    had_errors |= bool(payload.get("errors"))
+                    wire["hadErrors"] |= had_errors
+                    members = list(relationship_entries(data, profiles=profiles))
+                    diagnostics["pages"] += 1
+                    diagnostics["rawRows"] += len(members)
+                    old_count = len(rows)
+                    for key, username in members:
+                        if username is not None or key not in rows:
+                            rows[key] = username
+                    next_cursor = api.relationship_cursor if wire["responses"] else bottom_cursor(data)
+                    if len(rows) > old_count or next_cursor and next_cursor != cursor:
+                        last_progress = time.time()
+                    cursor = next_cursor
+                    end_seen = end_seen or has_bottom_end(data)
+                    if file and cursor and time.monotonic() - last_write >= CHECKPOINT_INTERVAL:
+                        write_checkpoint(file, progress())
+                        last_write = time.monotonic()
+                    empty_after_end = end_seen and len(rows) == old_count and bool(members or cursor or has_timeline(data))
+                    if empty_after_end or end_seen and not cursor:
+                        # Handle duplicate pages even if the client yields their raw response.
+                        break
+            terminal = (explicit_end(wire) if wire["responses"] else empty_after_end or end_seen and not cursor)
+            if terminal or not observed or wire["filteredTail"] < 3 or wire["repeatedCursor"] or wire["lastHasErrors"]:
+                break
+            next_cursor = api.relationship_cursor
+            if attempt == MAX_EMPTY_TAIL_RESUMES or not next_cursor or next_cursor == cursor or next_cursor in starts:
+                break
+            # The library stops after three filtered pages even when X advances the cursor.
+            starts.add(next_cursor)
+            cursor = next_cursor
+            last_progress = time.time()
+            wire["emptyTailResumes"] = attempt + 1
+        if observed:
+            api.relationship_wire = None
+        refreshed = await asyncio.wait_for(api.user_by_login(name), timeout=60)
+        if refreshed and str(refreshed.id) == uid:
+            expected = refreshed.followersCount if kind == "followers" else refreshed.friendsCount
+            has_more = wire["lastHasCursor"] if wire["responses"] else bool(cursor)
+            valid_tail = not observed or wire["lastHasTimeline"]
+            finished = terminal or (diagnostics["pages"] > 0 and not has_more and valid_tail)
+            # An empty response paired with a known zero is meaningful only when its shape is valid.
+            finished = finished or (expected == 0 and not rows and not has_more and valid_tail)
+            reason = "explicit_end" if terminal else "end_of_list" if finished else "cursor_unconfirmed"
+            if not finished and wire["responses"]:
+                if wire["repeatedCursor"]:
+                    reason = "cursor_repeated"
+                elif wire["filteredTail"] >= 3 and has_more:
+                    reason = "empty_pages_with_cursor"
+                elif wire["filteredTail"] and not has_more:
+                    reason = "cursorless_filtered_response"
+        else:
+            reason = "profile_unconfirmed"
+    except Exception as error:
+        if type(error).__name__ == "NoAccountError":
+            retry = POOL_EXHAUSTED
+        elif isinstance(error, TimeoutError) or type(error).__name__ == "DeadlineExceeded":
+            retry = "timeout"
+        elif isinstance(error, (OSError, sqlite3.Error)):
+            raise
+        reason = "account_pool_unavailable" if retry is POOL_EXHAUSTED else retry or "fetch_failed"
+    finally:
+        if observed:
+            api.relationship_wire = None
+            api.relationship_cursor = None
+            api.relationship_seen = None
+
+    checkpoint = progress()
+    if retry and file and cursor:
+        write_checkpoint(file, checkpoint)
+    if retry and (not rows or file and cursor):
+        return None, retry
+    checkpoint["observation"] = {
+        "id": observation_id,
+        "scanStatus": "exhausted" if finished and not checkpoint["hadErrors"] else "partial",
+        "diagnostics": {
+            **diagnostics, "reason": reason, "duplicates": diagnostics["rawRows"] - len(rows),
+            "unavailable": sum(value is None for value in rows.values()),
+            **({"wire": wire} if wire["responses"] or checkpoint["hadErrors"] else {}),
+        },
+    }
+    if pending_file:
+        write_checkpoint(pending_file, {**checkpoint, "target": uid})
+    return commit_observation(root, name, kind, uid, checkpoint, file, pending_file), retry
+
+
+async def collect(api, root, name, timeout=90, state=None, page_size=20):
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", name):
+        raise ValueError("X_RELATIONSHIP_TARGET_INVALID")
+    directory = Path(state) / "relationships" if state else None
+    pending_files = {}
+    replayed = {}
+    if directory:
+        for kind in KINDS:
+            file = directory / f"observation-{name.lower()}-{kind}.json"
+            pending_files[kind] = file
+            checkpoint = resume_checkpoint(file)
+            if checkpoint:
+                uid = account_id(checkpoint["target"])
+                complete = commit_observation(root, name, kind, uid, checkpoint, directory / f"{uid}-{kind}.json", file)
+                replayed[kind] = (uid, complete)
     target = await asyncio.wait_for(api.user_by_login(name), timeout=60)
     if target is None or target.username.lower() != name.lower():
         raise ValueError("X_RELATIONSHIP_TARGET_UNAVAILABLE")
@@ -151,95 +393,24 @@ async def collect(api, root, name, timeout=90, state=None):
     pool_exhausted = False
     finished_today = recent_finished_directions(root, uid) if state else {}
     for kind in KINDS:
+        if kind in replayed and replayed[kind][0] == uid:
+            success = success and replayed[kind][1]
+            continue
         expected = target.followersCount if kind == "followers" else target.friendsCount
-        file = Path(state) / "relationships" / f"{uid}-{kind}.json" if state else None
-        cursor, rows, prior_stats = resume_checkpoint(file)
-        if not cursor and kind in finished_today:
+        file = directory / f"{uid}-{kind}.json" if directory else None
+        checkpoint = resume_checkpoint(file)
+        if "observation" in checkpoint:
+            complete = commit_observation(root, name, kind, uid, checkpoint, file)
+            success = success and complete
+            continue
+        if not checkpoint.get("cursor") and kind in finished_today:
             success = success and finished_today[kind]
             continue
-        diagnostics = {"pages": 0, "rawRows": len(rows), "startExpected": expected, **prior_stats}
-        end_seen = False
-        finished = False
-        retry = False
-        reason = "fetch_failed"
-        wire = None
-        try:
-            if hasattr(api, "relationship_wire"):
-                wire = {"responses": 0, "emptyTail": 0, "explicitEnd": False,
-                        "earlierExplicitEnd": False, "repeatedCursor": False}
-                api.relationship_wire = wire
-            fetch = getattr(api, kind + "_raw")
-            starts = {cursor}
-            for attempt in range(MAX_EMPTY_TAIL_RESUMES + 1):
-                pages = fetch(int(uid), kv={"cursor": cursor}) if cursor else fetch(int(uid))
-                async with aclosing(pages):
-                    while (page := await asyncio.wait_for(anext(pages, None), timeout=timeout)) is not None:
-                        data = page.json().get("data")
-                        members = list(relationship_entries(data))
-                        diagnostics["pages"] += 1
-                        diagnostics["rawRows"] += len(members)
-                        for key, username in members:
-                            if username is not None or key not in rows:
-                                rows[key] = username
-                        cursor = bottom_cursor(data)
-                        end_seen = has_bottom_end(data)
-                if (not wire or wire["emptyTail"] < 3 or wire["repeatedCursor"]
-                        or wire["lastHasErrors"] or attempt == MAX_EMPTY_TAIL_RESUMES):
-                    break
-                next_cursor = api.relationship_cursor
-                if not next_cursor or len(next_cursor) > 8192 or next_cursor == cursor or next_cursor in starts:
-                    break
-                # The library stops after three empty pages even when X advances the cursor.
-                starts.add(next_cursor)
-                cursor = next_cursor
-                wire["emptyTailResumes"] = attempt + 1
-            if wire and wire["responses"]:
-                # X can emit an end instruction while the cursor still leads to more members.
-                end_seen = wire["explicitEnd"] and not wire["lastHasCursor"]
-            else:
-                end_seen = end_seen and not cursor
-            if wire is not None:
-                api.relationship_wire = None
-            refreshed = await asyncio.wait_for(api.user_by_login(name), timeout=60)
-            if refreshed and str(refreshed.id) == uid:
-                expected = refreshed.followersCount if kind == "followers" else refreshed.friendsCount
-                has_more = bool(cursor or (wire and wire.get("lastHasCursor")))
-                finished = end_seen or (diagnostics["pages"] > 0 and not has_more)
-                # A real zero count and an empty iterator provide a valid zero observation.
-                finished = finished or (expected == 0 and not rows and not has_more)
-                reason = "explicit_end" if end_seen else "end_of_list" if finished else "cursor_unconfirmed"
-                if reason == "cursor_unconfirmed" and wire and wire["responses"]:
-                    if wire["repeatedCursor"]:
-                        reason = "cursor_repeated"
-                    elif wire["emptyTail"] >= 3 and wire["lastHasCursor"]:
-                        reason = "empty_pages_with_cursor"
-                    elif wire["emptyTail"] and not wire["lastHasCursor"]:
-                        reason = "cursorless_filtered_response"
-            else:
-                reason = "profile_unconfirmed"
-        except Exception as error:
-            limited = type(error).__name__ == "NoAccountError"
-            pool_exhausted = pool_exhausted or limited
-            retry = limited or isinstance(error, TimeoutError)
-            reason = "account_pool_unavailable" if limited else "timeout" if retry else "fetch_failed"
-        finally:
-            if wire is not None:
-                api.relationship_wire = None
-                api.relationship_cursor = None
-        if file and retry and cursor:
-            write_checkpoint(file, expected, cursor, rows, diagnostics)
-        elif file:
-            file.unlink(missing_ok=True)
-        if rows or not retry:
-            complete = save(root, "x", name, kind, uid, expected, rows, finished, {
-                **diagnostics, "reason": reason, "duplicates": diagnostics["rawRows"] - len(rows),
-                "unavailable": sum(value is None for value in rows.values()),
-                **({"wire": wire} if wire and wire["responses"] else {}),
-            })
-            success = success and complete
-        else:
-            success = False
-        deferred = deferred or retry
+        complete, retry = await scan_direction(api, root, name, kind, uid, expected, file,
+                                               pending_files.get(kind), checkpoint, timeout, page_size)
+        success = success and bool(complete)
+        deferred = deferred or retry is not None
+        pool_exhausted = pool_exhausted or retry is POOL_EXHAUSTED
     if deferred and state:
         return POOL_EXHAUSTED if pool_exhausted else None
     return success
@@ -253,15 +424,20 @@ def main():
     with open(os.devnull, "w") as quiet, redirect_stdout(quiet), redirect_stderr(quiet):
         from twscrape import API
         try:
+            page_size = int(os.environ.get("X_RELATIONSHIP_PAGE_SIZE", "20"))
+            if not 1 <= page_size <= 100:
+                return 1
             api = observed_api(API)(accounts, raise_when_no_account=True, wait_timeout=30, wait_interval=5)
-            result = asyncio.run(collect(api, root, name, state=state))
+            result = asyncio.run(collect(api, root, name, state=state, page_size=page_size))
             if result is POOL_EXHAUSTED:
                 return 4
             return 3 if result is None else 0 if result else 2
         except Exception as error:
             if type(error).__name__ == "NoAccountError":
                 return 4
-            return 3 if isinstance(error, TimeoutError) else 1
+            if isinstance(error, TimeoutError) or type(error).__name__ == "DeadlineExceeded":
+                return 3
+            return 5 if isinstance(error, (sqlite3.Error, OSError)) else 1
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { XWatcher } from '../../src/x/x-watch.mjs';
+import { XArchive } from '../../src/x/x-archive.mjs';
 
 const sub = generation => ({generation, joinedAt: 1, notifications: Object.fromEntries(['post','repost','reply','quote'].map(k => [k,{enabled:true,since:1}]))});
 const post = id => ({type:'status',id,author:{screen_name:'alice'},text:'hello',created_timestamp:1700000000,url:`https://x.com/alice/status/${id}`});
@@ -21,6 +22,41 @@ function fixture(t) {
   return {stateDir,root,settings,watcher,archive,env,fetchImpl,saves,set:v=>payload={code:200,results:v},fail:v=>fail=v};
 }
 const events = f => fs.existsSync(path.join(f.stateDir,'x/events')) ? fs.readdirSync(path.join(f.stateDir,'x/events')).map(n=>JSON.parse(fs.readFileSync(path.join(f.stateDir,'x/events',n)))) : [];
+
+test('X counts target-only Fx observations and ready manifests by unique status ID', async t => {
+  const f = fixture(t), { watcher } = f;
+  watcher.archive = new XArchive({ root: f.root });
+  const postsDir = path.join(f.root, 'x/alice/posts');
+  fs.mkdirSync(postsDir, { recursive: true });
+  const manifest = (statusId, kind, authorUsername, sourceId, errors = []) => fs.writeFileSync(path.join(postsDir, statusId + '.json'), JSON.stringify({
+    version: 1,
+    event: { targetUsername: 'alice', authorUsername, statusId, kind, media: [{ sourceId }] },
+    result: { contentId: statusId, errors },
+  }));
+  manifest('17', 'quote', 'alice', '99');
+  manifest('18', 'repost', 'alice', '18'); // self-repost still addresses the existing own-media manifest
+  manifest('23', 'repost', 'bob', '23');
+  manifest('24', 'post', 'alice', '24', [{}]);
+  fs.writeFileSync(path.join(postsDir, '25.json'), 'null');
+  Object.assign(watcher.account('alice').seen, { 'post:18': 1, 'repost:18': 1, 'repost:23': 1 });
+
+  const alice = post('1');
+  f.set([{ ...post('2'), author: { screen_name: 'bob', tweets: 500 } },
+    { ...alice, author: { ...alice.author, tweets: 120, followers: 0, media_count: 9 } }]);
+  await watcher.pollAccount('alice', 1000);
+  f.set([{ ...alice, author: { ...alice.author, tweets: null, followers: false, following: 3 } }]);
+  await watcher.pollAccount('alice', 62000);
+  await watcher.refreshArchiveCoverage(62000);
+
+  const { officialCounts: counts, coverage, saved } = watcher.health(62000).targets[0];
+  assert.deepEqual(coverage, { uniquePosts: 3, nonRepostPosts: 2, reposts: 1, ownMediaPosts: 1 });
+  assert.equal(saved, 3);
+  assert.equal(counts.posts, 120);
+  assert.equal(counts.followers, 0);
+  assert.equal(counts.following, 3);
+  assert.equal(counts.fieldObservedAt.posts, 1000);
+  assert.deepEqual(JSON.parse(fs.readFileSync(watcher.file, 'utf8')).accounts.alice.coverage, coverage);
+});
 
 test('X relationship scans give the next pool window to the account waiting longest', t => {
   const { watcher, env, settings } = fixture(t);
@@ -44,6 +80,30 @@ test('X relationship scans give the next pool window to the account waiting long
   assert.equal(watcher.relationshipPoolRetryAt, unlock);
   watcher.pollRelationships(unlock + 1);
   assert.deepEqual(starts, ['alice', 'bob', 'alice']);
+});
+test('X relationship cooldown follows a freshly reported pool unlock', t => {
+  const { watcher, env } = fixture(t);
+  env.X_RELATIONSHIPS_ENABLED = '1';
+  const attempts = [];
+  watcher.spawnRelationship = name => {
+    attempts.push(name);
+    return new EventEmitter();
+  };
+
+  const now = Date.now();
+  watcher.state.pool = { checkedAt: now, nextAvailableAt: now + 60000 };
+  watcher.pollRelationships(now);
+  watcher.relationshipProcess.emit('close', 4);
+  assert.equal(watcher.relationshipPoolRetryAt, now + 61000);
+  assert.equal(watcher.state.poolNextAt, 0);
+
+  watcher.state.pool = { checkedAt: now + 1000, nextAvailableAt: now + 120000 };
+  watcher.pollRelationships(now + 61000);
+  assert.deepEqual(attempts, ['alice']);
+  assert.equal(watcher.relationshipDue.get('alice'), now + 121000);
+  watcher.state.pool = { checkedAt: now + 62000, available: 1, nextAvailableAt: null };
+  watcher.pollRelationships(now + 62000);
+  assert.deepEqual(attempts, ['alice', 'alice']);
 });
 test('idle request synchronization never rewrites durable worker state',t=>{
   const f=fixture(t);let writes=0;

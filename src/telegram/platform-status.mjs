@@ -1,9 +1,16 @@
 import { xHistoryReports } from '../x/x-history-status.mjs';
 import { simpleXHistory } from '../x/x-status.mjs';
+import { isOfficialCount } from '../shared/official-counts.mjs';
 import path from 'node:path';
 import { platforms } from './platform-menu.mjs';
 const amount = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+const countFormatter = new Intl.NumberFormat('zh-TW');
 const phases = { idle: '未開播', offline: '未開播', waiting: '等待檢查', checking: '檢查中', live: '直播中', recording: '錄影中', downloading: '下載中', stopped: '已停止', error: '異常／重試中', failed: '異常／重試中', retry: '等待重試', ready: '正常', complete: '正常', ok: '正常', watching: '監看中', polling: '監看中' };
+function archiveCoverageText(metrics) {
+  const pairs = metrics.filter(([, archived, official]) => isOfficialCount(archived) && isOfficialCount(official));
+  if (!pairs.length) return undefined;
+  return `封存／官方參考 ${pairs.map(([label, archived, official]) => `${label} ${countFormatter.format(archived)}/${countFormatter.format(official)}`).join(' · ')}`;
+}
 export function archiveHistoryScope(platform, sub) {
   if (platform === 'ig') return 'ig:v2';
   if (platform === 'tt') return sub?.notifications?.like?.enabled ? 'likes' : 'default';
@@ -16,7 +23,7 @@ export function platformStatus(user, platform, stateDir, read, now = Date.now(),
   const fresh = h => h && Number.isFinite(h.at) && Math.abs(now - h.at) <= 120000 && !['stopped', 'fatal'].includes(h.phase);
   const history = platform === 'x' ? xHistoryReports(user, settings, id, stateDir, read, health) : [];
   const archived = Object.create(null);
-  const accounts = {}, backfills = {}, accountPending = {}, progress = {}; let pending = 0;
+  const accounts = {}, backfills = {}, accountPending = {}, progress = {}, coverage = Object.create(null); let pending = 0;
   for (const name of names) {
     const before = pending;
     let searching = false, scanKnown = false, scanBlocked = false, processing = false, routineScan = false;
@@ -30,6 +37,7 @@ export function platformStatus(user, platform, stateDir, read, now = Date.now(),
       const assets = Object.values(catalog?.assets || {}), remaining = assets.filter(a => !a?.archiveDone).length;
       pending += remaining;
       const posts = catalog?.posts, reels = catalog?.reels, highlights = catalog?.highlights, avatar = catalog?.avatar;
+      coverage[name] = archiveCoverageText([['主網格', target.catalogCoverage?.mainGridPosts, (catalog?.officialCounts || target.catalogCoverage?.officialCounts)?.posts]]);
       const historySynced = (catalog?.historyAt || 0) >= (sub?.historyAt || 0);
       const postsDone = posts?.baseline === true && posts.historyCompleted === true &&
         !posts.backfill && !posts.cursor && !posts.failures && !posts.latestScan?.failures;
@@ -55,6 +63,10 @@ export function platformStatus(user, platform, stateDir, read, now = Date.now(),
       }
     } else if (platform === 'x') pending += amount(target?.pending);
     if (platform === 'x') {
+      coverage[name] = archiveCoverageText([
+        ['貼文', target?.coverage?.uniquePosts, target?.officialCounts?.posts],
+        ['自有媒體貼文', target?.coverage?.ownMediaPosts, target?.officialCounts?.mediaPosts],
+      ]);
       scanKnown = Number.isFinite(target?.lastSuccess) && target.lastSuccess > 0;
       const incompleteHistory = (Array.isArray(health?.historyJobs) ? health.historyJobs : []).some(item => item?.username === name && item.status !== 'cancelled' && (['partial', 'failed', 'needs_start'].includes(item.status) || amount(item.progress?.partialWindows) > 0 || amount(item.progress?.failedWindows) > 0));
       scanBlocked = incompleteHistory;
@@ -71,6 +83,11 @@ export function platformStatus(user, platform, stateDir, read, now = Date.now(),
     }
     if (platform === 'tt') {
       const states = Object.values(target || {});
+      const officialCounts = Object.hasOwn(health?.officialCounts || {}, name) ? health.officialCounts[name] : undefined;
+      coverage[name] = archiveCoverageText([
+        ['作品', target?.post?.ready, officialCounts?.posts],
+        ...(sub.notifications?.like?.enabled && target?.like?.publicLikes === true ? [['讚好', target.like.ready, officialCounts?.likes]] : []),
+      ]);
       const kinds = ['post', 'repost', 'story', 'profile'];
       if (sub.notifications?.like?.enabled) kinds.push('like');
       archived[name] = kinds.every(kind => {
@@ -78,7 +95,7 @@ export function platformStatus(user, platform, stateDir, read, now = Date.now(),
         return stream?.baseline === true && stream.backfill === false &&
           (stream.historyAt > 0 || sub.monitorOnly !== true) && !stream.pending && !stream.unresolved;
       });
-      scanKnown = states.length > 0 && states.every(item => typeof item?.baseline === 'boolean');
+      scanKnown = states.some(item => typeof item?.baseline === 'boolean') && states.every(item => typeof item?.baseline === 'boolean' || !item?.pending);
       searching = states.some(item => item?.baseline === false || /分頁|搜尋/.test(item?.phase || ''));
       scanBlocked = states.some(item => item?.unresolved || item?.failures || item?.consecutiveFailures || item?.reason);
       pending += states.reduce((sum, state) => sum + amount(state?.pending), 0);
@@ -100,7 +117,7 @@ export function platformStatus(user, platform, stateDir, read, now = Date.now(),
     const muted = user.mediaNotifications === false || (sub?.notifications && !Object.values(sub.notifications).some(p => p.enabled));
     accounts[name] = `${icon} @${name} · ${state}${muted ? ' · 🔕' : ''}`;
   }
-  const text = [`${config.title}｜${names.length} 個帳號`, ...(names.length ? names.map(name => [accounts[name], progress[name], ...(accountPending[name] > 0 ? [`待下載：${accountPending[name]}`] : [])].join('\n')) : ['尚未新增帳號。']), ...(pending > 0 ? [`待下載總數：${pending}`] : [])].join('\n');
+  const text = [`${config.title}｜${names.length} 個帳號`, ...(names.length ? names.map(name => [accounts[name], progress[name], coverage[name], ...(accountPending[name] > 0 ? [`待下載：${accountPending[name]}`] : [])].filter(Boolean).join('\n')) : ['尚未新增帳號。']), ...(pending > 0 ? [`待下載總數：${pending}`] : [])].join('\n');
   if (platform === 'x') {
     for (const request of Object.values(settings.xRequests || {})) {
       if (request.type !== 'history' || request.start || request.end || !names.includes(request.username) ||
@@ -110,5 +127,5 @@ export function platformStatus(user, platform, stateDir, read, now = Date.now(),
         archived[request.username] = true;
     }
   }
-  return { archived, accounts, backfills, accountPending, progress, pending, text, history };
+  return { archived, accounts, backfills, accountPending, progress, coverage, pending, text, history };
 }

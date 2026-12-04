@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { writeSnapshot } from '../shared/atomic-state-store.mjs';
 import { fileURLToPath } from 'node:url';
 import { fetchCatalog } from './catalog-watch.mjs';
+import { validMediaUrl } from './story-media.mjs';
 
 export const relationshipKinds = ['followers', 'following'];
 const accountId = value => {
@@ -16,10 +18,11 @@ const accountId = value => {
 export function relationshipRequest(plan, target) {
   if (!relationshipKinds.includes(plan.direction) || !/^\d+$/.test(target) ||
       typeof plan.cursor !== 'string' || plan.cursor.length > 8192) throw Error('CATALOG_RELATIONSHIP_INVALID_PLAN');
-  const count = plan.direction === 'following' ? 200 : (plan.pageSize ?? 50);
+  const count = plan.pageSize ?? (plan.direction === 'following' ? 200 : 50);
   if (![12, 50, 200].includes(count)) throw Error('CATALOG_RELATIONSHIP_INVALID_PLAN');
   const params = new URLSearchParams({ count: String(count) });
   if (plan.direction === 'followers') params.set('search_surface', 'follow_list_page');
+  if (plan.direction === 'following' && plan.stableFollowingOrder === true) params.set('order', 'date_followed_latest');
   if (plan.cursor) params.set('max_id', plan.cursor);
   return {
     method: 'GET', path: `/api/v1/friendships/${target}/${plan.direction}/`,
@@ -42,12 +45,32 @@ export function relationshipProfileRequest(target) {
 
 export function exactRelationshipCount(user, target, username, direction) {
   if (!relationshipKinds.includes(direction)) throw Error('CATALOG_RELATIONSHIP_INVALID_PLAN');
-  if (String(user?.pk ?? user?.id ?? '') !== target || user?.username?.toLowerCase() !== username.toLowerCase()) {
-    throw Error('CATALOG_RELATIONSHIP_PROFILE_INVALID');
-  }
+  verifyProfileIdentity(user, target, username);
   const count = user[direction === 'followers' ? 'follower_count' : 'following_count'];
   if (!Number.isSafeInteger(count) || count < 0) throw Error('CATALOG_RELATIONSHIP_COUNT_UNKNOWN');
   return count;
+}
+
+export function verifyProfileIdentity(user, target, username) {
+  const returnedId = user?.pk ?? user?.id;
+  if ((typeof returnedId !== 'string' && !Number.isSafeInteger(returnedId)) || String(returnedId) !== target ||
+      typeof user?.username !== 'string' ||
+      user.username.toLowerCase() !== username.toLowerCase()) throw Error('CATALOG_RELATIONSHIP_PROFILE_INVALID');
+}
+
+export function relationshipMember(user) {
+  const profile = { username: user.username };
+  if (typeof user.full_name === 'string' && user.full_name.trim()) profile.name = user.full_name;
+  if (validMediaUrl(user.profile_pic_url)) {
+    profile.avatar = user.profile_pic_url;
+    const picture = new URL(profile.avatar).pathname;
+    profile.has_avatar = typeof user.has_anonymous_profile_picture === 'boolean'
+      ? !user.has_anonymous_profile_picture
+      : !/(?:default_profile|anonymous|\/44884218_345707102882519_)/i.test(picture);
+  } else if (user.has_anonymous_profile_picture === true) profile.has_avatar = false;
+  if (typeof user.is_verified === 'boolean') profile.verified = user.is_verified;
+  if (typeof user.is_private === 'boolean') profile.is_private = user.is_private;
+  return profile;
 }
 
 export function relationshipPage(body) {
@@ -62,8 +85,8 @@ export function relationshipPage(body) {
   };
   return {
     items: body.users.map(user => {
-      if (typeof user.username !== 'string' || !user.username) throw Error('CATALOG_RELATIONSHIP_INVALID_USER');
-      return { id: accountId(user.pk_id ?? user.pk ?? user.id), username: user.username };
+      if (!validRelationshipUsername(user?.username)) throw Error('CATALOG_RELATIONSHIP_INVALID_USER');
+      return { id: accountId(user.pk_id ?? user.pk ?? user.id), ...relationshipMember(user) };
     }),
     cursor: String(cursor || ''),
     limited: pagination.followersLimited || pagination.followingLimited,
@@ -107,40 +130,60 @@ export async function fetchRelationshipBatch({ plan, target, first, requestList,
 }
 
 const archiveScript = fileURLToPath(new URL('../../shared/relationship_archive.py', import.meta.url));
-function saveScan(data, signal) {
+export const validRelationshipUsername = name => typeof name === 'string' && /^[A-Za-z0-9_.]{1,30}$/.test(name);
+export function relationshipArchive(data, signal) {
   return new Promise((resolve, reject) => {
-    const child = spawn('python3', [archiveScript], { stdio: ['pipe', 'ignore', 'ignore'], signal });
+    const child = spawn('python3', [archiveScript], { stdio: ['pipe', 'pipe', 'ignore'], signal });
+    let stdout = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      stdout += chunk;
+      if (stdout.length > 65536) child.kill();
+    });
     child.stdin.on('error', reject);
     child.on('error', reject);
-    child.on('close', code => code === 0 ? resolve() : reject(Error('IG_RELATIONSHIP_ARCHIVE_FAILED')));
+    child.on('close', code => {
+      if (code !== 0) return reject(Error('IG_RELATIONSHIP_ARCHIVE_FAILED'));
+      try { resolve(stdout.trim() ? JSON.parse(stdout) : undefined); }
+      catch { reject(Error('IG_RELATIONSHIP_ARCHIVE_RESPONSE_INVALID')); }
+    });
     child.stdin.end(JSON.stringify(data));
   });
 }
 
 const DAY_MS = 86400000;
 const RETRY_MS = 900000;
-const initialScan = now => ({ startedAt: now, expected: null, startExpected: null, rows: {},
-  cursor: '', seen: [], pages: 0, rawRows: 0 });
+const initialScan = now => ({ id: randomUUID().replaceAll('-', ''), startedAt: now, expected: null,
+  startExpected: null, rows: {}, profiles: {}, cursor: '', seen: [], pages: 0, rawRows: 0 });
 
-const RECHECK_MAX_COUNT = 1000;
 const RECHECK_WINDOW_MS = 90 * 60000;
 const ACCEPTED_GAP = 10;
 const pageSizes = [50, 200, 12];
+const pageSizesByKind = { followers: pageSizes, following: [200, 50, 12] };
+export const boundedInt = (value, fallback, min, max) => {
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number >= min && number <= max ? number : fallback;
+};
 
-export function relationshipObservation(kind, scan, now) {
+export function relationshipObservation(kind, scan, now, recheckMaxCount = 3000) {
   const reason = scan.endReason;
   const count = Object.keys(scan.rows).length;
-  const complete = reason === 'end_of_list' && count === scan.expected;
+  const exhausted = reason === 'end_of_list' && scan.startExpected === scan.expected &&
+    count <= scan.expected && (count > 0 || scan.expected === 0);
+  const scanStatus = exhausted ? 'exhausted' : reason === 'platform_limit' ? 'capped' : 'partial';
+  const complete = exhausted && count === scan.expected;
   const current = { pages: scan.pages, rawRows: scan.rawRows, unique: count,
-    startExpected: scan.startExpected, expected: scan.expected };
+    startExpected: scan.startExpected, expected: scan.expected,
+    ...(scan.pageSize === undefined ? {} : { pageSize: scan.pageSize }),
+    ...(scan.stableFollowingOrder && kind === 'following' ? { order: 'date_followed_latest' } : {}) };
   const diagnostics = { reason, pages: scan.pages, rawRows: scan.rawRows,
     duplicates: scan.rawRows - count, startExpected: scan.startExpected,
     ...(scan.pageSize === undefined ? {} : { pageSize: scan.pageSize }),
+    ...(current.order ? { order: current.order } : {}),
     ...(scan.endPage ? { endPage: scan.endPage } : {}) };
-  const single = { rows: scan.rows, complete, diagnostics, recheck: null };
-  if (complete || kind !== 'followers' || reason !== 'end_of_list' ||
-      scan.expected > RECHECK_MAX_COUNT || !count || (!scan.recheck && count < scan.expected * 0.75) ||
-      scan.startExpected !== scan.expected || now - scan.startedAt > RECHECK_WINDOW_MS) return single;
+  const single = { rows: scan.rows, profiles: scan.profiles ?? {}, complete, scanStatus, diagnostics, recheck: null };
+  if (complete || !exhausted || scan.expected > recheckMaxCount || count === 0 ||
+      (!scan.recheck && (count < scan.expected * 0.75 || scan.rawRows <= count)) ||
+      now - scan.startedAt > RECHECK_WINDOW_MS) return single;
 
   const previous = scan.recheck;
   if (previous && previous.expected !== scan.expected) return single;
@@ -148,12 +191,15 @@ export function relationshipObservation(kind, scan, now) {
   const unique = Object.keys(rows).length;
   // A union spanning a membership change can exceed the authoritative count.
   // Keep the single scan in that case and do not use a union as a change baseline.
-  if (unique > scan.expected) return single;
+  if (unique > scan.expected) return { ...single, scanStatus: 'partial' };
+  const profiles = { ...previous?.profiles };
+  for (const [id, profile] of Object.entries(scan.profiles ?? {})) profiles[id] = { ...profiles[id], ...profile };
   const passes = [...(previous?.passes ?? []), current];
-  const recheck = scan.expected - unique > ACCEPTED_GAP && passes.length < pageSizes.length
-    ? { expected: scan.expected, rows, passes } : null;
+  const recheck = unique < scan.expected && (!previous || scan.expected - unique > ACCEPTED_GAP) &&
+    passes.length < pageSizesByKind[kind].length
+    ? { expected: scan.expected, rows, profiles, passes } : null;
   return {
-    rows, complete: false, recheck,
+    rows, profiles, complete: unique === scan.expected, scanStatus, recheck,
     diagnostics: previous ? { reason: 'combined_observations', passes,
       pages: passes.reduce((n, pass) => n + pass.pages, 0),
       rawRows: passes.reduce((n, pass) => n + pass.rawRows, 0),
@@ -163,8 +209,11 @@ export function relationshipObservation(kind, scan, now) {
 }
 
 export class InstagramRelationships {
-  constructor({ target, username, env, root, stateDir, control, log, fetcher = fetchCatalog, saver = saveScan }) {
-    Object.assign(this, { target, username, env, root, control, log, fetcher, saver });
+  constructor({ target, username, env, root, stateDir, control, log, fetcher = fetchCatalog,
+    saver = relationshipArchive, observeOfficialCounts = () => {} }) {
+    Object.assign(this, { target, username, env, root, control, log, fetcher, saver, observeOfficialCounts });
+    this.recheckMaxCount = boundedInt(env.IG_RELATIONSHIP_RECHECK_MAX_COUNT, 3000, 0, 10000);
+    this.recheckDelay = boundedInt(env.IG_RELATIONSHIP_RECHECK_DELAY_MS, 30000, 5000, 300000);
     this.file = path.join(stateDir, 'relationships', 'instagram-' + accountId(target) + '.json');
     this.next = 0;
     this.streams = relationshipKinds.map(kind => ({ kind, due: 0, scan: null }));
@@ -196,12 +245,8 @@ export class InstagramRelationships {
   }
 
   async checkpoint() {
-    try {
-      await fs.mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
-      await writeSnapshot(this.file, { target: this.target, streams: this.streams });
-    } catch {
-      this.log('IG_RELATIONSHIP_ARCHIVE_FAILED', { reason: 'IG_RELATIONSHIP_CHECKPOINT_WRITE_FAILED' });
-    }
+    await fs.mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
+    await writeSnapshot(this.file, { target: this.target, streams: this.streams });
   }
 
   async tick() {
@@ -210,26 +255,43 @@ export class InstagramRelationships {
     if (Date.now() < this.next || this.control.signal.aborted) return;
     const stream = this.streams.reduce((first, next) => first.due <= next.due ? first : next);
     const { kind } = stream;
-    if (!stream.scan || Date.now() - stream.scan.startedAt > DAY_MS * 3) stream.scan = initialScan(Date.now());
+    if (!stream.scan || (!stream.scan.endReason && Date.now() - stream.scan.startedAt > DAY_MS * 3)) {
+      stream.scan = initialScan(Date.now());
+    }
     const scan = stream.scan;
+    scan.id ??= randomUUID().replaceAll('-', '');
+    scan.profiles ??= {};
     const schedule = delay => {
       stream.due = Date.now() + delay;
       this.next = Math.max(Date.now() + 5000, Math.min(...this.streams.map(item => item.due)));
     };
+    const checkpointBestEffort = async () => {
+      try { await this.checkpoint(); }
+      catch { this.log('IG_RELATIONSHIP_ARCHIVE_FAILED', { reason: 'IG_RELATIONSHIP_CHECKPOINT_WRITE_FAILED' }); }
+    };
     if (!scan.endReason) {
       try {
+        scan.pageSize ??= pageSizesByKind[kind][scan.recheck?.passes.length ?? 0];
+        scan.stableFollowingOrder ??= !scan.cursor && this.env.IG_RELATIONSHIP_FOLLOWING_ORDER_ENABLED === '1';
         const page = await this.fetcher({ kind: 'relationships', direction: kind, cursor: scan.cursor, cachedExpected: scan.expected, batchPages: true,
-          pageSize: scan.pageSize ?? pageSizes[scan.recheck?.passes.length ?? 0] }, {
+          pageSize: scan.pageSize, stableFollowingOrder: scan.stableFollowingOrder }, {
           signal: this.control.signal, onChild: this.control.onChild,
           env: { ...this.env, IG_TARGET_USER_ID: this.target, IG_TARGET_USERNAME: this.username },
         });
+        if (page.officialCounts) {
+          try { await this.observeOfficialCounts(page.officialCounts); }
+          catch { this.log('IG_RELATIONSHIP_ARCHIVE_FAILED', { reason: 'IG_RELATIONSHIP_PROFILE_COUNT_WRITE_FAILED' }); }
+        }
         scan.expected = page.expected;
         scan.startExpected ??= page.expected;
         const pageBefore = scan.pages;
         for (const item of page.pages ?? [page]) {
           scan.pages++;
           scan.rawRows += item.items.length;
-          for (const row of item.items) scan.rows[row.id] = row.username;
+          for (const { id, ...profile } of item.items) {
+            scan.rows[id] = profile.username;
+            scan.profiles[id] = { ...scan.profiles[id], ...profile, detail_source: 'list' };
+          }
           if (item.limited || !item.cursor || emptyWithoutContinuation(item) ||
               item.cursor === scan.cursor || scan.seen.includes(item.cursor)) {
             scan.endReason = item.limited ? 'platform_limit' : item.cursor ? 'cursor_stalled'
@@ -246,7 +308,7 @@ export class InstagramRelationships {
           if (page.retryReason) this.log('IG_RELATIONSHIP_FETCH_FAILED', { kind, reason: page.retryReason });
           schedule(page.retryReason ? RETRY_MS : 5000);
           if (page.retryReason || pageBefore === 0 || Math.floor(pageBefore / 10) < Math.floor(scan.pages / 10)) {
-            await this.checkpoint();
+            await checkpointBestEffort();
           }
           return;
         }
@@ -254,24 +316,27 @@ export class InstagramRelationships {
         const code = /^CATALOG_[A-Z0-9_]+$/.test(error.message) ? error.message : 'IG_RELATIONSHIP_FETCH_FAILED';
         this.log('IG_RELATIONSHIP_FETCH_FAILED', { kind, reason: code });
         schedule(RETRY_MS);
-        await this.checkpoint();
+        await checkpointBestEffort();
         if (/SESSION_INVALID/.test(code)) throw error;
         return;
       }
     }
-    const observation = relationshipObservation(kind, scan, Date.now());
-    const { rows, complete, diagnostics, recheck } = observation;
+    scan.observation ??= relationshipObservation(kind, scan, Date.now(), this.recheckMaxCount);
+    const { rows, profiles, complete, scanStatus, diagnostics, recheck } = scan.observation;
     try {
-      await this.saver({ root: this.root, platform: 'instagram', name: this.username, kind,
-        target: this.target, expected: scan.expected, rows, complete, diagnostics }, this.control.signal);
-      this.log('IG_RELATIONSHIP_SNAPSHOT', { kind, complete, count: Object.keys(rows).length,
+      await this.checkpoint();
+      const saved = await this.saver({ root: this.root, platform: 'instagram', name: this.username, kind,
+        target: this.target, expected: scan.expected, rows, profiles, complete, diagnostics,
+        scan_status: scanStatus, observation_id: scan.id,
+        ...(diagnostics.reason === 'combined_observations' ? { near_complete_only: true } : {}) }, this.control.signal);
+      this.log('IG_RELATIONSHIP_SNAPSHOT', { kind, complete: saved?.complete ?? complete, scanStatus, count: Object.keys(rows).length,
         expected: scan.expected, ...diagnostics });
       stream.scan = recheck ? { ...initialScan(scan.startedAt), recheck } : null;
-      schedule(recheck ? 5000 : DAY_MS);
+      schedule(recheck ? this.recheckDelay : DAY_MS);
     } catch {
       this.log('IG_RELATIONSHIP_ARCHIVE_FAILED', { kind });
       schedule(RETRY_MS);
     }
-    await this.checkpoint();
+    await checkpointBestEffort();
   }
 }

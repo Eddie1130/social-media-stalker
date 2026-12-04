@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import sys
+import time
 from types import SimpleNamespace
 from urllib.parse import urlparse
 
@@ -16,6 +17,36 @@ POST_REQUEST_GAP_MS = max(0, int(os.getenv("TIKTOK_CATALOG_POST_REQUEST_GAP_SECO
 
 class ProviderError(RuntimeError):
     pass
+
+
+def profile_stat_count(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,16}", value):
+        value = int(value)
+    return value if type(value) is int and 0 <= value <= 2**53 - 1 else None
+
+
+def official_counts(user_info):
+    legacy = user_info.get("stats")
+    precise = user_info.get("statsV2")
+    legacy = legacy if isinstance(legacy, dict) else {}
+    precise = precise if isinstance(precise, dict) else {}
+    counts = {}
+    for source, target in (("videoCount", "posts"), ("diggCount", "likes"),
+                           ("followerCount", "followers"), ("followingCount", "following"),
+                           ("heartCount", "hearts")):
+        exact = profile_stat_count(precise.get(source))
+        value = exact if exact is not None else profile_stat_count(legacy.get(source))
+        if value is None:
+            continue
+        if target == "hearts":
+            counts.setdefault("extra", {})["hearts"] = value
+        else:
+            counts[target] = value
+        if target == "followers":
+            counts.setdefault("extra", {})["approximateFollowers"] = exact is None and value >= 10_000
+    if counts:
+        return {**counts, "observedAt": time.time_ns() // 1_000_000, "source": "profile_query"}
+    return None
 
 
 def identifier(value):
@@ -233,7 +264,6 @@ def fetch_page(request, transport=None):
                 "/api/repost/item_list/",
                 "/api/story/item_list/",
                 "/api/favorite/item_list/",
-                "/api/user/list/",
             )
         ):
             raise ProviderError("TIKTOK_READ_GUARD_REJECTED")
@@ -246,11 +276,6 @@ def fetch_page(request, transport=None):
         response = (
             transport.request(url) if transport else original(url, *args, **kwargs)
         )
-        if (transport and parsed.path == "/api/user/list/" and response.status_code == 200
-                and not response.text.strip()):
-            dialog = transport.relationship_dialog_response(url)
-            if dialog is not None:
-                response = dialog
         if response.status_code == 429:
             error=ProviderError("TIKTOK_RATE_LIMITED")
             try:error.retry_after=max(1,min(604800,int(float(getattr(response,"headers",{}).get("Retry-After") or 60))))
@@ -279,7 +304,8 @@ def fetch_page(request, transport=None):
             raise ProviderError("TIKTOK_ITEM_IDENTITY_INVALID")
         return {"version": 1, "items": [item]}
     detail = ex._extract_rehydration_data_user(f"https://www.tiktok.com/@{name}")
-    profile = detail["userInfo"]["user"]
+    user_info = detail["userInfo"]
+    profile = user_info["user"]
     uid = identifier(profile.get("id"))
     sec_uid = profile.get("secUid")
     if not isinstance(sec_uid, str) or not sec_uid:
@@ -294,13 +320,19 @@ def fetch_page(request, transport=None):
         "hasMore": False,
     }
     if kind in ("followers", "following"):
-        from catalog_relationships import fetch_relationship_page
+        if __package__:
+            from .catalog_relationships import fetch_relationship_scan
+        else:
+            from catalog_relationships import fetch_relationship_scan
         if not transport:
             raise ProviderError("TIKTOK_RELATIONSHIP_BROWSER_REQUIRED")
         if str(profile.get("uniqueId", "")).lower() != name:
             raise ProviderError("TIKTOK_RELATIONSHIP_TARGET_CHANGED")
-        stats = detail["userInfo"].get("stats") or detail["userInfo"].get("statsV2") or {}
-        return fetch_relationship_page(readonly, profile, stats, kind, request.get("cursor", "0"))
+        return fetch_relationship_scan(transport, profile, detail["userInfo"], kind)
+    if kind in ("profile", "post", "like") and str(profile.get("uniqueId", "")).lower() == name:
+        observed = official_counts(user_info)
+        if observed:
+            result["officialCounts"] = observed
     if kind == "profile":
         avatar = media_url(
             profile.get("avatarLarger")
@@ -339,6 +371,11 @@ def fetch_page(request, transport=None):
     data, _ = req._request_data(ex, cursor, query)
     rows, next_cursor, more = checked_page(data, kind, raw_cursor)
     result.update(items=normalize_page(rows, ex), cursor=next_cursor, hasMore=more)
+    if kind == "like":
+        if type(profile.get("openFavorite")) is bool:
+            result["publicLikes"] = profile["openFavorite"]
+        elif rows:
+            result["publicLikes"] = True
     return result
 
 

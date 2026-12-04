@@ -6,7 +6,6 @@ import sqlite3
 import sys
 import tempfile
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlsplit
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,7 +15,7 @@ for _dir in (ROOT / "shared", ROOT / "x_worker", ROOT):
 
 from relationship_archive import Scan, save
 from x_relationships import POOL_EXHAUSTED, bottom_cursor, collect, observed_api, relationship_entries
-from tiktok.catalog_relationships import fetch_relationship_page
+from tiktok.catalog_relationships import RelationshipScan, fetch_relationship_scan
 
 
 class RelationshipsTest(unittest.TestCase):
@@ -75,18 +74,19 @@ class RelationshipsTest(unittest.TestCase):
             self.assertEqual(rows, [("followers", 0, "90071992547409999"), ("following", 1, "90071992547409999")])
 
     def test_tiktok_uses_direction_and_platform_cursor(self):
-        def read(url):
-            query = parse_qs(urlsplit(url).query)
-            self.assertEqual(query["scene"], ["21"])
-            self.assertEqual(query["minCursor"], ["1700000000"])
-            return SimpleNamespace(text=json.dumps({"statusCode": 0, "hasMore": True,
-                "minCursor": 1600000000, "userList": [{"user": {"id": "100", "uniqueId": "first"}}]}))
+        def scan_dialog(kind, sec_uid, scan):
+            self.assertEqual((kind, sec_uid), ("following", "secure"))
+            for request, cursor, more, user_id in (("0", "17", True, "100"), ("17", "0", False, "101")):
+                reason = scan.add_response({"minCursor": [request]}, SimpleNamespace(status=200,
+                    text=lambda: json.dumps({"statusCode": 0, "hasMore": more, "minCursor": cursor,
+                        "userList": [{"user": {"id": user_id, "uniqueId": "member" + user_id}}]})))
+            return reason
 
         profile = {"id": "999", "secUid": "secure"}
-        page = fetch_relationship_page(read, profile, {"followingCount": "20"}, "following", "1700000000")
-        self.assertEqual(page["expected"], 20)
-        self.assertEqual(page["cursor"], "1600000000")
-        self.assertEqual(page["items"], [{"id": "100", "username": "first"}])
+        result = fetch_relationship_scan(SimpleNamespace(relationship_dialog_scan=scan_dialog), profile,
+                                         {"stats": {"followingCount": "20"}}, "following")
+        self.assertEqual(result["expected"], 20)
+        self.assertEqual(result["rows"], {"100": "member100", "101": "member101"})
 
     def test_x_retains_verified_unavailable_ids(self):
         node = {"entryId": "user-123",
@@ -142,15 +142,12 @@ class RelationshipsTest(unittest.TestCase):
 
 
     def test_tiktok_empty_response_preserves_expected_count_as_partial(self):
-        def read(_):
-            raise RuntimeError("TIKTOK_EMPTY_RESPONSE")
-
-        profile = {"id": "999", "secUid": "secure"}
-        page = fetch_relationship_page(read, profile, {"followerCount": 120}, "followers", "0")
-        scan = Scan()
-        self.assertEqual(scan.add(page), "partial")
-        self.assertEqual(scan.expected, 120)
-        self.assertEqual(page["reason"], "TIKTOK_EMPTY_RESPONSE")
+        scan = RelationshipScan("followers")
+        reason = scan.add_response({}, SimpleNamespace(status=200, text=lambda: ""))
+        result = scan.result("999", 120, reason)
+        self.assertEqual(result["scanStatus"], "partial")
+        self.assertEqual(result["expected"], 120)
+        self.assertEqual(result["diagnostics"]["reason"], "empty_response")
 
     def test_x_does_not_treat_end_instruction_with_live_cursor_as_final(self):
         class Client:
@@ -195,6 +192,7 @@ class RelationshipsTest(unittest.TestCase):
                 self._gql_entries({"data": {"type": "TimelineTerminateTimeline", "direction": "Bottom"}})
 
             async def following_raw(self, uid):
+                self._gql_entries({"data": {"instructions": []}})
                 return
                 yield
 
@@ -226,8 +224,7 @@ class RelationshipsTest(unittest.TestCase):
                 member = {"__typename": "TimelineUser", "user_results": {
                     "result": {"rest_id": "1", "core": {"screen_name": "member"}}}}
                 cursor = {"cursorType": "Bottom", "value": "continue"}
-                first_frame = {"data": [member, cursor,
-                                        {"type": "TimelineTerminateTimeline", "direction": "Bottom"}]}
+                first_frame = {"data": [member, cursor]}
                 self._gql_entries(first_frame)
                 yield SimpleNamespace(json=lambda: first_frame)
                 frame = {"data": {} if self.stopped == "cursorless_filtered_response" else cursor}
@@ -249,7 +246,7 @@ class RelationshipsTest(unittest.TestCase):
                 self.assertEqual(complete, 0)
                 diagnostic = json.loads(details)
                 self.assertEqual(diagnostic["reason"], reason)
-                self.assertTrue(diagnostic["wire"]["earlierExplicitEnd"])
+                self.assertFalse(diagnostic["wire"]["earlierExplicitEnd"])
                 self.assertFalse(diagnostic["wire"]["explicitEnd"])
                 self.assertNotIn("continue", details)
 
@@ -281,6 +278,7 @@ class RelationshipsTest(unittest.TestCase):
                         self._gql_entries({"data": {"cursorType": "Bottom", "value": value}})
 
             async def following_raw(self, uid):
+                self._gql_entries({"data": {"instructions": []}})
                 return
                 yield
 
