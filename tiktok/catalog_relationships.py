@@ -80,6 +80,22 @@ def profile_fields(row, user):
     return profile
 
 
+def relationship_member(row):
+    if not isinstance(row, dict):
+        return None
+    user = row.get("user", row)
+    if not isinstance(user, dict):
+        return None
+    try:
+        uid = account_id(user.get("id") or user.get("uid"))
+    except ValueError:
+        return None
+    username = user.get("uniqueId") or user.get("unique_id")
+    if not isinstance(username, str) or not re.fullmatch(r"[\w.]{1,100}", username):
+        return None
+    return uid, {**profile_fields(row, user), "username": username}
+
+
 def response_cursors(data, query=False):
     cursors = []
     for key, alias in (("minCursor", "min_cursor"), ("maxCursor", "max_cursor")):
@@ -102,6 +118,8 @@ class RelationshipScan:
         self.profiles = {}
         self.profile_bytes = 0
         self.pages = self.raw_rows = self.duplicates = 0
+        self.rejected_rows = 0
+        self.status_code = None
         self.previous_cursors = ("0", "0")
         self.seen_cursors = set()
         self.retry_after = 0
@@ -145,6 +163,8 @@ class RelationshipScan:
         if status == "10102":
             return "login_required"
         if status != "0" or response.status != 200:
+            if re.fullmatch(r"[0-9]{1,6}", status):
+                self.status_code = int(status)
             message = data.get("statusMsg") or data.get("status_msg") or data.get("statusMessage")
             return self.dialog_reason(message) or ("response_rejected" if response.status == 200 else "http_rejected")
         requested = response_cursors(query, query=True)
@@ -159,19 +179,14 @@ class RelationshipScan:
         page = {}
         self.raw_rows += len(items)
         for row in items:
-            user = row.get("user", row) if isinstance(row, dict) else None
-            if not isinstance(user, dict):
-                return "invalid_member"
-            try:
-                uid = account_id(user.get("id") or user.get("uid"))
-            except ValueError:
-                return "invalid_member"
-            name = user.get("uniqueId") or user.get("unique_id")
-            if not isinstance(name, str) or not re.fullmatch(r"[\w.]{1,100}", name):
-                return "invalid_member"
+            entry = relationship_member(row)
+            if entry is None:
+                self.rejected_rows += 1
+                continue
+            uid, profile = entry
             if uid in self.rows or uid in page:
                 self.duplicates += 1
-            page[uid] = {**self.profiles.get(uid, {}), **page.get(uid, {}), **profile_fields(row, user), "username": name}
+            page[uid] = {**self.profiles.get(uid, {}), **page.get(uid, {}), **profile}
         for uid, profile in page.items():
             old = self.profiles.get(uid)
             size = self.profile_bytes + len(json.dumps((uid, profile)))
@@ -182,6 +197,8 @@ class RelationshipScan:
             self.profile_bytes = size
             self.rows[uid] = profile["username"]
             self.profiles[uid] = profile
+        if items and not page:
+            return "invalid_member"
         if not more:
             return "end_of_list"
         cursors = response_cursors(data)
@@ -192,16 +209,23 @@ class RelationshipScan:
         return None
 
     def result(self, target, expected, reason):
+        if reason == "end_of_list" and self.rejected_rows:
+            reason = "invalid_member"
         if reason == "end_of_list" and self.raw_rows == PLATFORM_CAP and len(self.rows) < expected:
             reason = "platform_cap"
         if reason == "end_of_list" and expected > 0 and not self.rows:
             reason = "empty_list"
         status = {"end_of_list": "exhausted", "platform_cap": "capped",
                   "privacy_restricted": "privacy_restricted"}.get(reason, "partial")
+        diagnostics = {"pages": self.pages, "rawRows": self.raw_rows,
+                       "duplicates": self.duplicates, "reason": reason}
+        if self.rejected_rows:
+            diagnostics["rejectedRows"] = self.rejected_rows
+        if self.status_code is not None:
+            diagnostics["platformStatusCode"] = self.status_code
         return {"userId": target, "expected": expected, "rows": self.rows, "profiles": self.profiles,
                 "scanStatus": status, "observationId": uuid4().hex, "retryAfter": self.retry_after,
-                "diagnostics": {"pages": self.pages, "rawRows": self.raw_rows,
-                                "duplicates": self.duplicates, "reason": reason}}
+                "diagnostics": diagnostics}
 
 
 def fetch_relationship_scan(transport, profile, user_info, kind):

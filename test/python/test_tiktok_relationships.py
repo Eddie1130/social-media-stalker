@@ -83,6 +83,23 @@ class TikTokRelationshipTest(unittest.TestCase):
             transport.request("https://www.tiktok.com/api/user/list/?scene=67")
         transport.page.evaluate.assert_not_called()
 
+    def test_browser_uses_explicit_dialog_privacy_for_unknown_rejection(self):
+        refused = browser_response({"statusCode": 10222}, scene="21")
+        transport = BrowserTransport.__new__(BrowserTransport)
+        dialog, count = Mock(), Mock()
+        dialog.count.side_effect = [0, 1, 1]
+        dialog.inner_text.return_value = "This user's following list is private."
+        transport.page = Mock()
+        transport.page.locator.side_effect = [dialog, count]
+        count.first.click.side_effect = lambda **_: transport.page.on.call_args.args[1](
+            SimpleNamespace(url=refused.url, response=lambda: refused))
+        playwright = ModuleType("playwright")
+        playwright.sync_api = ModuleType("playwright.sync_api")
+        playwright.sync_api.TimeoutError = TimeoutError
+        with patch.dict(sys.modules, {"playwright": playwright, "playwright.sync_api": playwright.sync_api}):
+            self.assertEqual(transport.relationship_dialog_scan("following", "fixture", RelationshipScan("following")),
+                             "privacy_restricted")
+
     def test_extracts_legacy_and_precise_stats_without_losing_zero_or_false(self):
         row = member(1, nickname=" Member ", signature=" Line 1\nLine 2 ", verified=False,
                      privateAccount=False, avatarMedium="https://media.tiktokcdn.com/member.jpg")
@@ -95,6 +112,26 @@ class TikTokRelationshipTest(unittest.TestCase):
             "avatar": "https://media.tiktokcdn.com/member.jpg", "has_avatar": True,
             "has_bio": True, "is_private": False, "verified": False, "followers": 10023,
             "following": 0, "posts": 3, "detail_source": "list"})
+
+    def test_mixed_member_page_preserves_valid_rows_without_certifying_completion(self):
+        scan = RelationshipScan("followers")
+        first = browser_response(page([
+            member(1), {"user": {"id": "99", "nickname": "Unavailable"}}, member(2),
+        ], True, "20"))
+        self.assertIsNone(scan.add_response({}, first))
+        reason = scan.add_response({"minCursor": ["20"]}, browser_response(page([member(3)])))
+        result = scan.result("42", 4, reason)
+        self.assertEqual(result["rows"], {"1": "member1", "2": "member2", "3": "member3"})
+        self.assertEqual(result["scanStatus"], "partial")
+        self.assertEqual(result["diagnostics"]["rejectedRows"], 1)
+
+    def test_unknown_platform_status_remains_partial_and_keeps_only_the_code(self):
+        scan = RelationshipScan("following")
+        reason = scan.add_response({}, browser_response({"statusCode": 999, "statusMsg": "Unavailable"}))
+        result = scan.result("42", 3, reason)
+        self.assertEqual(result["scanStatus"], "partial")
+        self.assertEqual(result["diagnostics"]["platformStatusCode"], 999)
+        self.assertNotIn("Unavailable", json.dumps(result))
 
     def test_differentiates_privacy_login_and_an_unknown_error(self):
         text = "This user's following list is private."

@@ -246,6 +246,8 @@ class BrowserTransport:
                 query, response = responses.popleft()
                 reason = scan.add_response(query, response)
                 if reason:
+                    if reason in ("response_rejected", "http_rejected", "empty_response"):
+                        return dialog_reason() or reason
                     return reason
                 if time.monotonic() >= deadline:
                     return "time_budget"
