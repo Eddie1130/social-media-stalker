@@ -16,9 +16,11 @@ for _candidate in (Path(__file__).resolve().parent.parent / "shared", Path("/app
 if __package__:
     from .catalog_errors import classify_failure, safe_diagnostic
     from .catalog_provider import ProviderError, media_url, official_counts, profile_stat_count
+    from .catalog_relationship_trace import is_relationship_trace
 else:
     from catalog_errors import classify_failure, safe_diagnostic
     from catalog_provider import ProviderError, media_url, official_counts, profile_stat_count
+    from catalog_relationship_trace import is_relationship_trace
 from relationship_archive import DAY, KINDS, account_id, save
 
 
@@ -179,6 +181,9 @@ class RelationshipScan:
         try:
             body = response.body()
             self.response_bytes = len(body)
+            trace = getattr(self, "trace", None)
+            if is_relationship_trace(trace):
+                trace.set_bytes(self.response_bytes)
             if not body.strip():
                 return "empty_response"
             if self.response_bytes > MAX_PROFILE_BYTES:
@@ -287,10 +292,16 @@ def fetch_relationship_scan(transport, profile, user_info, kind):
         raise ValueError("TIKTOK_RELATIONSHIP_COUNT_UNKNOWN")
     target = account_id(profile.get("id"))
     scan = RelationshipScan(kind)
+    trace = getattr(transport, "relationship_trace", None)
+    if is_relationship_trace(trace):
+        scan.trace = trace
     reason = transport.relationship_dialog_scan(kind, profile["secUid"], scan)
     result = scan.result(target, expected, reason)
     if kind == "followers" and counts.get("extra", {}).get("approximateFollowers"):
         result["diagnostics"]["expectedApproximate"] = True
+    if is_relationship_trace(trace):
+        trace.mark("end")
+        result["diagnostics"]["trace"] = trace.summary()
     return result
 
 

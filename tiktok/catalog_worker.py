@@ -19,6 +19,7 @@ import time
 import traceback
 
 from catalog_relationships import DEFAULT_COOLDOWN_SECONDS, TikTokRelationships
+from catalog_relationship_trace import RelationshipTrace
 from catalog_errors import classify_failure, safe_diagnostic, sqlite_busy
 from catalog_metrics import record, snapshot as metrics_snapshot
 from catalog_provider import POST_REQUEST_GAP_MS, identifier, media_url
@@ -192,20 +193,41 @@ class SessionProvider:
         relationship = kind in ("followers", "following")
         allow_post_list = kind == "post" and item_id is None
         session_cookies = {} if anonymous else cookies()
+        trace_enabled = relationship and os.getenv("TIKTOK_RELATIONSHIP_TRACE", "1") == "1"
+        fresh_mode = relationship and os.getenv("TIKTOK_RELATIONSHIP_FRESH_BROWSER", "0") == "1"
         try:
+            if fresh_mode and self.browser is not None:
+                self.close()
             if self.browser and self.max_age and time.monotonic() - self.opened_at >= self.max_age:
                 self.close()
             if self.browser is None:
                 extra = {"allow_relationship_assets": True} if relationship else {}
+                if trace_enabled:
+                    extra["relationship_trace"] = RelationshipTrace(
+                        fresh_browser=True, browser_age_s=0, scan_index=1
+                    )
                 self.browser = RegularBrowserTransport(
                     name, session_cookies, anonymous=anonymous, allow_post_list=allow_post_list,
                     **extra,
                 )
+                if relationship:
+                    self.browser.relationship_scans = 1
                 self.name = name
                 self.opened_at = time.monotonic()
             else:
                 self.browser.allow_post_list = allow_post_list
                 self.browser.allow_relationship_assets = relationship
+                if trace_enabled:
+                    opened_mono = getattr(self.browser, "opened_monotonic", None)
+                    if not isinstance(opened_mono, (int, float)):
+                        opened_mono = self.opened_at if isinstance(self.opened_at, (int, float)) else time.monotonic()
+                    age_s = max(0, int(time.monotonic() - opened_mono))
+                    prev_scans = getattr(self.browser, "relationship_scans", 0)
+                    scan_index = (prev_scans if isinstance(prev_scans, int) else 0) + 1
+                    self.browser.relationship_scans = scan_index
+                    self.browser.relationship_trace = RelationshipTrace(
+                        fresh_browser=False, browser_age_s=age_s, scan_index=scan_index
+                    )
                 self.browser.resume()
                 switched = self.browser.select_anonymous(anonymous)
                 if switched and not anonymous:
@@ -263,6 +285,7 @@ class SessionProvider:
                 else:
                     try:
                         self.browser.allow_relationship_assets = False
+                        self.browser.relationship_trace = None
                         if relationship:
                             self.browser.park()
                             self.name = None

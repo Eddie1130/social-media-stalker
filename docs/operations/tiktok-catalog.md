@@ -48,6 +48,8 @@ flowchart TB
 | `TIKTOK_CATALOG_POST_REQUEST_GAP_SECONDS` | `0` | 全帳號兩次排程貼文查詢最短間隔（例如設 `120` 放慢查詢） |
 | `TIKTOK_CATALOG_POST_POLL_TEST_SECONDS` | `0` | 單帳號貼文輪詢測試間隔（`0` 沿用預設 300 秒） |
 | `TIKTOK_RELATIONSHIPS_ENABLED` | `1` | 每日追蹤關係收集開關 |
+| `TIKTOK_RELATIONSHIP_TRACE` | `1` | 關係掃描期間於診斷記錄去識別化網路／DOM 追蹤摘要（`1` 啟用、`0` 停用） |
+| `TIKTOK_RELATIONSHIP_FRESH_BROWSER` | `0` | 每次關係掃描前強制關閉重開全新 Chromium（`0` 沿用工作階段、`1` 強制重建；診斷對照用） |
 
 ---
 
@@ -132,6 +134,22 @@ flowchart TD
 - 關係名單掃描會先 `park()` 開啟乾淨分頁再載入目標個人頁，並在該次查詢期間放行圖片、字型與頁面預熱用的白名單唯讀 GET（`/api/post/item_list/` 與點擊前 `/api/user/list/`，使前端正常刷新 `X-Ms-Token`；進入對話框掃描後仍嚴格限定目標與方向，全程封鎖 `media`、所有非 GET 與非白名單 `/api/*`），點開彈窗前等待初始化 7 秒；捲動時透過最後一筆項目 `scrollIntoView`、1.2 秒節流與滑鼠滾輪事件觸發官方簽章分頁（單頁等候上限 20 秒、點擊上限 20 秒、單次掃描時間預算 420 秒／查詢子程序上限 510 秒），冪等略過前端重複送出的同游標請求，區分官方刪除佔位項（`id=0` 記為 `unavailableRows`），支援直接辨識 TikTok 隱私碼 `statusCode=10222` 與嵌套雙 `[role="dialog"]` 提示；當完整翻完到底（`end_of_list`、零異常成員）且覆蓋率達 95% 以上時評定為 `near_complete` 以啟用後續異動比對；完成或結束後一律 `park()` 並恢復預設防護。跨帳號／方向間預設設有全域冷卻間隔（`TIKTOK_RELATIONSHIPS_COOLDOWN_SECONDS`，預設 180 秒；多頁掃描或遇空本文／逾時後冷卻 180 秒，單頁明確私密則冷卻 30 秒），避免背靠背掃描觸發 TikTok 軟限流；空本文或逾時會保留部分結果，該方向從 5 分鐘開始退避重試，上限 1 小時。
 - noVNC 畫面看到 `Something went wrong` 可能是因為 catalog 為避免重複查詢而主動攔截網頁自身的清單請求，應以 catalog 自身送出的清單回應與各帳號 `lastSuccess` 為準。
 - 切換 VPN 出口重建容器後，請確認 `tiktok-catalog`、`tiktok-watch`、`tiktok-browser-resolver` 均指向新 VPN 容器 ID；若遇到舊 hostname 的 Chromium 鎖定，依 [NAS 執行環境：搬遷後瀏覽器無法啟動](nas.md#tiktok-catalog-搬遷後瀏覽器無法啟動) 清理失效 symlink。
+
+### 3.3 追蹤關係掃描網路與 DOM 追蹤（De-identified Trace）
+
+`tiktok/catalog_relationship_trace.py` 會在關係掃描啟用 `TIKTOK_RELATIONSHIP_TRACE=1` 時，將單次掃描的去識別化診斷附加於 `snapshot_diagnostics.details` 與 `TIKTOK_RELATIONSHIP_SNAPSHOT` 日誌的 `trace` 欄位（總序列化大小硬上限 **4,096 bytes**）：
+
+- **環境變數**：
+  - `TIKTOK_RELATIONSHIP_TRACE`（預設 `1`）：啟用／停用關係掃描追蹤收集，不改變既有請求守衛放行／封鎖規則。
+  - `TIKTOK_RELATIONSHIP_FRESH_BROWSER`（預設 `0`）：設為 `1` 時，每次關係掃描前先關閉既有瀏覽器再啟動全新 Chromium（釋放 Profile 鎖並重置狀態），用於排查工作階段複用與空回應關聯。
+- **追蹤欄位摘要**：
+  - `freshBrowser`、`browserAgeS`、`scanIndex`：本次掃描是否新建瀏覽器、瀏覽器存活秒數與累計關係掃描序號。
+  - `marks`：關鍵時間里程碑（毫秒：`navigated`、`hydrated`、`clicked`、`end`）。
+  - `allowed`／`blocked`／`blockedOtherKeys`：守衛放行計數（`{METHOD} {host}`）與封鎖計數（`{reason} {METHOD} {host} {path}`，最多 30 組、超額計入 `blockedOtherKeys`）。
+  - `userList`／`userListDropped`／`failed`：`/api/user/list/` 回應（最多保留前 6 筆＋後 6 筆）之狀態碼、`scene`、`contentLength`、`contentType`、`server`、回應標頭名稱、query 參數**鍵名**、`x-*` 請求標頭名稱、`verifySignal`（是否出現 `bdturing`／`verify` 標頭）、實際讀取位元組 `bytes` 與網路失敗碼。
+  - `cookies`：僅記錄 `msToken`、`ttwid`、`s_v_web_id`、`_waftokenid`、`bm_s`、`bm_lso`、`odin_tt` 的存在與剩餘 TTL 秒數、`sessionid` 僅記錄是否存在，以及 `msTokenChanged`（記憶體雜湊比對布林值）。
+  - `dom`：點擊後檢查可見 `[role="dialog"]` 數、成員連結數、CAPTCHA／登入彈窗旗標與錯誤文字分類（僅類別標籤）。
+- **去識別化保證**：路徑中的 `/@username`、長數字 ID 與 24+ 字元權杖分別正規化為 `/@{user}`、`{n}`、`{x}`；非 TikTok／ByteDance／Akamai 白名單網域一律歸為 `other`；全程**不保留** query 值、帳號名、`secUid`、Cookie 值、雜湊字串或回應本文，並在輸出前執行最終字串清理檢查。
 
 ---
 

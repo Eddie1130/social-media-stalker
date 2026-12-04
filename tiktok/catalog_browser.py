@@ -11,6 +11,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
+if __package__:
+    from .catalog_relationship_trace import classify_dialog_text, is_relationship_trace
+else:
+    from catalog_relationship_trace import classify_dialog_text, is_relationship_trace
+
 
 RELATIONSHIP_SCENES = {"followers": "67", "following": "21"}
 RELATIONSHIP_LIST = ("https", "www.tiktok.com", "/api/user/list/")
@@ -163,24 +168,43 @@ class BrowserTransport:
             self.context.on("page", lambda page: page.close() if self.page is not None and page != self.page else None)
             self._reader_contexts.add(self.context)
 
+    def _trace(self):
+        trace = getattr(self, "relationship_trace", None)
+        return trace if is_relationship_trace(trace) else None
+
+    def _abort(self, route, reason):
+        trace = self._trace()
+        if trace is not None:
+            with suppress(Exception):
+                trace.blocked(route.request, reason)
+        return route.abort()
+
+    def _continue(self, route, **kwargs):
+        trace = self._trace()
+        if trace is not None:
+            with suppress(Exception):
+                trace.allowed(route.request)
+        return route.continue_(**kwargs)
+
     def guard(self, route):
         request = route.request
         blocked_resources = ("media",) if getattr(self, "allow_relationship_assets", False) else ("image", "media", "font")
-        if getattr(request, "resource_type", None) in blocked_resources:
-            return route.abort()
+        resource_type = getattr(request, "resource_type", None)
+        if resource_type in blocked_resources:
+            return self._abort(route, f"resource:{resource_type}")
         parsed = urlparse(request.url)
         path = parsed.path
         if path == RELATIONSHIP_LIST[2]:
             scope = getattr(self, "relationship_scope", None)
             if scope is not None:
                 if not relationship_request_query(request, *scope):
-                    return route.abort()
+                    return self._abort(route, "user_list_scope")
             elif not (
                 getattr(self, "allow_relationship_assets", False)
                 and (parsed.scheme, parsed.netloc, path) == RELATIONSHIP_LIST
                 and request.method == "GET"
             ):
-                return route.abort()
+                return self._abort(route, "user_list")
         api = path.startswith("/api/")
         allowed = (
             "/api/post/item_list/",
@@ -190,14 +214,16 @@ class BrowserTransport:
             "/api/user/detail/",
             "/api/user/list/",
         )
-        if request.method != "GET" or api and path not in allowed:
-            return route.abort()
+        if request.method != "GET":
+            return self._abort(route, "method")
+        if api and path not in allowed:
+            return self._abort(route, "api")
         if any(
             word in path.lower()
             for word in ("/seen", "/view/", "/mark_read", "/digg", "/follow/")
         ):
-            return route.abort()
-        return route.continue_()
+            return self._abort(route, "word")
+        return self._continue(route)
 
     def request(self, url):
         if url == self.profile_url:
@@ -260,6 +286,7 @@ class BrowserTransport:
             if dialog.count():
                 return dialog_reason(allow_privacy=False) or "dialog_busy"
 
+        trace = self._trace()
         responses = deque(maxlen=16)
         saw_unmatched = False
 
@@ -271,17 +298,31 @@ class BrowserTransport:
             if response is None:
                 return
             query = relationship_response_query(response, sec_uid, kind)
+            if trace is not None:
+                with suppress(Exception):
+                    trace.user_list(response, matched=query is not None)
             if query is None:
                 saw_unmatched = True
             else:
                 responses.append((query, response))
 
+        def observe_failed(request):
+            if trace is not None:
+                with suppress(Exception):
+                    trace.failed(request)
+
         deadline = time.monotonic() + timeout
         self.page.on("requestfinished", observe)
+        if trace is not None:
+            self.page.on("requestfailed", observe_failed)
+            with suppress(Exception):
+                trace.cookies(self.context.cookies("https://www.tiktok.com/"), "start")
         self.relationship_scope = (sec_uid, kind)
         try:
             selector = self.page.locator(f'[data-e2e="{kind}-count"]').first
             selector.click(timeout=20000)
+            if trace is not None:
+                trace.mark("clicked")
             pages_collected = 0
             while pages_collected < max_pages:
                 page_started = time.monotonic()
@@ -327,6 +368,37 @@ class BrowserTransport:
         finally:
             self.relationship_scope = None
             self.page.remove_listener("requestfinished", observe)
+            if trace is not None:
+                with suppress(Exception):
+                    self.page.remove_listener("requestfailed", observe_failed)
+                with suppress(Exception):
+                    probe = self.page.evaluate("""() => {
+                      const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter(
+                        el => el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0
+                      );
+                      let links = 0;
+                      for (const d of dialogs) {
+                        links += d.querySelectorAll('a[href^="/@"],a[href^="https://www.tiktok.com/@"]').length;
+                      }
+                      const captcha = !!document.querySelector('[id*="captcha" i],[class*="captcha" i],iframe[src*="captcha"],iframe[src*="verify"]');
+                      const login = !!document.querySelector('[data-e2e="login-modal"],[id*="login-modal" i]');
+                      return {dialogs: dialogs.length, links, captcha, login};
+                    }""")
+                    if isinstance(probe, dict):
+                        categories = []
+                        if dialog.count() > 0:
+                            with suppress(BrowserTimeout):
+                                text = dialog.first.inner_text(timeout=1000)
+                                categories = classify_dialog_text(text)
+                        trace.dom = {
+                            "dialogs": int(probe.get("dialogs", 0)),
+                            "links": int(probe.get("links", 0)),
+                            "captcha": bool(probe.get("captcha", False)),
+                            "login": bool(probe.get("login", False)),
+                            "textCategories": categories,
+                        }
+                with suppress(Exception):
+                    trace.cookies(self.context.cookies("https://www.tiktok.com/"), "end")
             if dialog.count():
                 self.page.keyboard.press("Escape")
 

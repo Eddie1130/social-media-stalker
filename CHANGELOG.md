@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-04｜新增 TikTok 追蹤關係去識別化網路與 DOM 追蹤及全新瀏覽器 A/B 開關
+
+- **新增去識別化關係掃描追蹤模組**：新增 `tiktok/catalog_relationship_trace.py`（`RelationshipTrace`），並接入 `catalog_browser.py`、`catalog_regular_browser.py`、`catalog_relationships.py` 與 `catalog_worker.py`，在不更動既有請求守衛放行／封鎖規則的前提下，於 `snapshot_diagnostics` 與 `TIKTOK_RELATIONSHIP_SNAPSHOT` 記錄 `freshBrowser`、`browserAgeS`、`scanIndex`、階段時間戳、`allowed`／`blocked` 請求摘要、`/api/user/list/` 標頭與參數鍵名（含 `verifySignal` 與 `requestfailed`）、關鍵 Cookie TTL 與 `msTokenChanged`，以及對話框 DOM 探針計數與文字類別；所有帳號、路徑 ID、query 值、Cookie 與回應本文皆經正規化與遮罩清理且強制上限 4,096 bytes。
+- **新增全新瀏覽器診斷切換開關**：新增環境變數 `TIKTOK_RELATIONSHIP_TRACE`（預設 `1`）與 `TIKTOK_RELATIONSHIP_FRESH_BROWSER`（預設 `0`，設 `1` 時於每次關係掃描前關閉並重建 Chromium 以驗證工作階段複用與 `empty_response` 的關聯），同步更新 `docker/Dockerfile.tiktok-catalog`、`docker/compose.tiktok.yml`、`.env.example`、`.env.tiktok.example`、`docs/operations/tiktok-catalog.md` 與 `test/python/test_tiktok_relationship_trace.py`。
+
 ## 2026-12-04｜修正 IG 公開帳號詳情補查守衛誤判、階段錯誤分類與監控隔離
 
 - **修正 `profile-enrich` 守衛誤判背景遙測 POST 導致每次必敗**：於 `src/instagram/fetch-catalog.mjs` 移除 `profile-enrich` 獨有的 `guard.blockedWrite` 失敗判定（與其他 `catalog` 查詢及 `fetch-story.mjs` 一致），解決載入 `/accounts/edit/` 時 Instagram 內嵌腳本固定發出 `POST /ajax/qm/` 雖已遭 `installCatalogGuard` 正常攔截卻被誤判為 `CATALOG_GUARD_INVARIANT_FAILED` 的問題；所有未白名單化的非 GET／HEAD 請求仍由 `installCatalogGuard` 嚴格 `abort` 並持續計入 `guard.blockedWrite`，`blockedReadReceipt` 與 `allowedQuery` 範圍不變量維持 fail-closed。

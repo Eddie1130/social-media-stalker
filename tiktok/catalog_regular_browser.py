@@ -14,6 +14,7 @@ from contextlib import suppress
 
 from catalog_browser import BrowserTransport
 from catalog_profile import ProfileLease
+from catalog_relationship_trace import is_relationship_trace
 
 POST_LIST_HEADER = "x-local-catalog-post"
 RELATIONSHIP_HYDRATION_MS = 7000
@@ -21,7 +22,7 @@ RELATIONSHIP_SCROLL_PAUSE_MS = 1200
 
 
 class RegularBrowserTransport(BrowserTransport):
-    def __init__(self, name, cookies, anonymous=False, *, allow_post_list=True, allow_relationship_assets=False):
+    def __init__(self, name, cookies, anonymous=False, *, allow_post_list=True, allow_relationship_assets=False, relationship_trace=None):
         self.chrome = self.display = self.remote = self.lifecycle = self.cache = None
         self.lease = None
         self.owned_singletons = {}
@@ -29,6 +30,9 @@ class RegularBrowserTransport(BrowserTransport):
         self.allow_post_list = allow_post_list
         self.allow_relationship_assets = allow_relationship_assets
         self.relationship_scroll_pause_ms = RELATIONSHIP_SCROLL_PAUSE_MS
+        self.relationship_trace = relationship_trace
+        self.opened_monotonic = time.monotonic()
+        self.relationship_scans = 0
         self.post_list_token = None
         self.authenticated_context = self.anonymous_context = None
         super().__init__(name, cookies)
@@ -40,21 +44,21 @@ class RegularBrowserTransport(BrowserTransport):
         if getattr(self, "allow_relationship_assets", False):
             parsed = urlparse(request.url)
             if request.method == "GET" and parsed.scheme == "https" and parsed.netloc == "www.tiktok.com":
-                return route.continue_()
-            return route.abort()
+                return self._continue(route)
+            return self._abort(route, "post_list")
         if (
             not self.allow_post_list
             or request.method != "GET"
             or not self.post_list_token
             or request.headers.get(POST_LIST_HEADER) != self.post_list_token
         ):
-            return route.abort()
+            return self._abort(route, "post_list")
         # The marker distinguishes our explicit fetch from the page's own preload.
         # Forward the request without the marker, and allow it only once.
         self.post_list_token = None
         headers = request.all_headers()
         headers.pop(POST_LIST_HEADER, None)
-        return route.continue_(headers=headers)
+        return self._continue(route, headers=headers)
 
     def post_response(self, url):
         self.post_list_token = uuid.uuid4().hex
@@ -67,6 +71,9 @@ class RegularBrowserTransport(BrowserTransport):
         if not self.anonymous:
             # The profile count becomes clickable before TikTok finishes initialising its list UI.
             self.page.wait_for_timeout(RELATIONSHIP_HYDRATION_MS)
+            trace = self._trace()
+            if trace is not None:
+                trace.mark("hydrated")
         return super().relationship_dialog_scan(kind, sec_uid, scan, **limits)
 
     def open(self, name, cookies, manual=False):
@@ -212,6 +219,9 @@ class RegularBrowserTransport(BrowserTransport):
             self.profile_url, wait_until="domcontentloaded", timeout=120000
         )
         self.page.wait_for_timeout(2000)
+        trace = self._trace()
+        if trace is not None:
+            trace.mark("navigated")
 
     def pause(self):
         if os.getenv("TIKTOK_CATALOG_FREEZE_IDLE", "1") == "1":
