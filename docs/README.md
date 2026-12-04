@@ -27,7 +27,7 @@ flowchart LR
 | --- | --- |
 | [專案架構與完整細節圖表](architecture/overview.md) | 全專案運作原理全景圖、Compose 疊加、容器網路與儲存拓撲、Telegram IPC 隔離配送、各平台模組管線與 CI 結構 |
 | [全平台 Telegram 內容通知格式總覽](architecture/telegram-message-formats.md) | Instagram、X、TikTok 自動與手動下載 Telegram 通知格式、長文補發與媒體顯示比例規範 |
-| [封存、追蹤關係與網頁檢視器](architecture/archive-viewer.md) | 三平台官方計數對比、關係快照與變動規則、唯讀 CSV 與檢視器原型 |
+| [封存、追蹤關係與網頁檢視器](architecture/archive-viewer.md) | 三平台封存與關係快照、監控狀態、Viewer v2 API 與 NAS 部署 |
 
 ## 平台整合與日常維運（`docs/operations/`）
 

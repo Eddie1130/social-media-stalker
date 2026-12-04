@@ -2,13 +2,18 @@
 
 [返回 README](../../README.md) · [文件索引](../README.md)
 
-Instagram、X 與 TikTok 的工作程序將媒體、貼文資訊與追蹤關係保存到 `downloads/`。本輪提供共用的唯讀關係查詢與 CSV 匯出。網頁檢視器原型保留於 `wip/archive-viewer-v1`，待後續整合。
+Instagram、X 與 TikTok 的工作程序將媒體、貼文資訊與追蹤關係保存到 `downloads/`。Archive Viewer v2 以唯讀方式呈現三平台封存、關係快照、CSV 匯出與監控狀態。
 
 ```mermaid
 flowchart LR
     Workers["Instagram、X、TikTok 工作程序"] --> Media["內容封存 downloads"]
     Workers --> Relations["關係 SQLite"]
     Relations -->|"唯讀查詢"| Csv["關係 CSV 與觀測摘要"]
+    Workers --> State["監控健康檔與進度"]
+    Media --> Viewer["Archive Viewer v2"]
+    Relations --> Viewer
+    State --> Viewer
+    Viewer --> Cache["限定容量的頭像快取"]
 ```
 
 ## 官方計數與封存狀態
@@ -46,6 +51,54 @@ flowchart LR
 python3 shared/relationship_export.py downloads/relationships/x.sqlite3 alice --output ./exports
 ```
 
-## 網頁檢視器原型
+## Archive Viewer v2
 
-`wip/archive-viewer-v1` 的 `demo/` 有貼文瀏覽與 Instagram／X 關係頁的原型。後續整合將使用本文件的三平台唯讀查詢與 CSV 模組，並驗證 Cloudflare Access 授權、媒體索引、頭像按需更新和快取流程。
+首頁提供 Instagram、X、TikTok 與監控狀態四個入口。選定平台後可依帳號瀏覽封存，貼文篩選條件與網址同步，日期以 JST 解讀。桌機採側欄導覽，手機採底部導覽與篩選抽屜。關係頁的 Viewed 標記保存在目前瀏覽器。
+
+| 路徑 | 資料 |
+| --- | --- |
+| `/health` | 無需登入的程序和索引就緒狀態，包含最近成功時間與快取摘要。 |
+| `/api/status` | 各服務的心跳、帳號串流進度、官方計數、歷史回補和直播狀態。缺少來源資料時呈現未知。 |
+| `/api/accounts`、`/api/posts`、`/api/posts/{id}` | 平台與帳號摘要、可篩選的貼文索引與詳情。 |
+| `/media/{hash}` | 封存媒體，支援 HEAD 與 Range。 |
+| `/api/relationships/{targets,members,changes,export.csv}` | 關係目標、成員、變動及 UTF-8 BOM CSV。 |
+| `/api/profiles`、`/api/avatar/{platform}/{id}` | 限於所選關係快照成員的詳情補查，以及經驗證的頭像代理。 |
+
+檢視器以唯讀掛載讀取 `downloads/`、`data/watch/`、`data/control/`、`data/watchdog/` 與匯出服務狀態。SQLite 一律用 `mode=ro` 開啟。索引刷新失敗時保留上一份有效索引。頭像透過平台 CDN 白名單下載，會檢查大小與圖片格式，並寫入 `/cache/avatars`（主機 `data/viewer/avatars/`）。預設保留 30 天，上限 500 MB 或 50,000 個檔案，超限時依上次存取時間淘汰。已過期且無補查來源的頭像會顯示字首。
+
+即時成員補查使用相應平台在 `/watch` 下的受控 Unix socket。標準 Compose 啟動唯讀 Viewer，已有的 socket 可供補查，其他情況直接使用封存資料。需要 X 補查時，可在有 `twscrape` 的執行環境獨立啟動 `python -m viewer.x_profile_worker`，並以 `ARCHIVE_VIEWER_X_SOCKET` 及 `X_ACCOUNTS_DB` 指定 socket 和既有帳號池。
+
+### NAS 部署
+
+1. 設定 `ARCHIVE_VIEWER_HOST`、`ARCHIVE_VIEWER_ACCESS_TEAM_DOMAIN` 及 `ARCHIVE_VIEWER_ACCESS_AUD`。`HOST` 使用不含協定或路徑的主機名，例如 `viewer.example.com`。
+2. 建立 `data/viewer/`，讓 `ARCHIVE_VIEWER_USER` 可寫入。預設以容器 UID `0:0` 及 `DAC_READ_SEARCH` 讀取各程序產出的 `0600` 健康檔與封存狀態。來源掛載及容器根目錄維持唯讀。
+3. 執行下列指令。Viewer 是選用服務，僅在 `archive-viewer` profile 啟用。
+
+   ```sh
+   ./igctl preflight --profile archive-viewer
+   ./igctl --profile archive-viewer config --quiet
+   DOCKER_BUILDKIT=0 ./igctl --profile archive-viewer build archive-viewer
+   ./igctl --profile archive-viewer up -d --no-build archive-viewer
+   ```
+
+4. 將 Cloudflare Tunnel 的 Viewer 主機路由指向 `http://archive-viewer:8080`（或設定的 `ARCHIVE_VIEWER_PORT`）。Viewer 不會公開主機連接埠，頁面、API 和媒體都會在 origin 驗證 Access JWT。
+5. 確認 `/health` 索引就緒及刷新時間，從已授權瀏覽器比對監控狀態與 Telegram，抽查三平台媒體 Range 播放、關係快照、頭像與 CSV。
+
+### 本機離線開發
+
+本機使用獨立測試資料目錄。明確啟用 dev bypass 時，服務僅可綁定 `127.0.0.1`。
+
+```sh
+python3 -m pip install -r viewer/requirements.txt
+ARCHIVE_VIEWER_DEV_BYPASS=1 ARCHIVE_VIEWER_BIND=127.0.0.1 \
+  ARCHIVE_VIEWER_DOWNLOAD_ROOT=./downloads ARCHIVE_VIEWER_WATCH_ROOT=./data/watch \
+  ARCHIVE_VIEWER_CONTROL_ROOT=./data/control ARCHIVE_VIEWER_WATCHDOG_ROOT=./data/watchdog \
+  ARCHIVE_VIEWER_EXPORT_ROOT=./data/exports ARCHIVE_VIEWER_CACHE_ROOT=./data/viewer \
+  python3 -m viewer.server
+```
+
+雙視口瀏覽器測試使用獨立的暫存資料與 loopback 服務。已安裝 Playwright Chromium 時可省略 `VIEWER_CHROMIUM_PATH`。
+
+```sh
+VIEWER_E2E=1 VIEWER_CHROMIUM_PATH=/path/to/chromium node --test test/node/viewer-e2e-smoke.test.mjs
+```

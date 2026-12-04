@@ -1,0 +1,160 @@
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from export_service.snapshot import safe_open
+from viewer.catalog_index import CatalogIndex
+
+
+class CatalogTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.root = self.base / "downloads"
+        self.state = self.base / "watch"
+        self.root.mkdir()
+        self.state.mkdir()
+        self.index = CatalogIndex(self.root, self.state)
+
+    def write(self, root, path, content):
+        file = root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(content if isinstance(content, bytes) else json.dumps(content).encode())
+        return file
+
+    def ig(self):
+        self.write(self.state, "archive-layout.json", {"accounts": {"123": "old_folder"}})
+        self.write(self.state, "health.json", {
+            "targets": [{"target": "123", "username": "alice", "catalogCoverage": {"officialCounts": {
+                "posts": 2, "followers": 0, "source": "profile_query", "token": "test-hidden"}}}],
+        })
+        assets = {}
+        for index in (10, 2, 1):
+            path = f"posts/album/{index:02}.jpg"
+            self.write(self.root, f"instagram/old_folder/{path}", b"photo")
+            assets[str(index)] = {"archiveDone": True, "kind": "post", "parent": "777", "id": str(index),
+                                  "relativePath": path, "code": "ABC777", "takenAt": "2026-01-01T15:00:00Z"}
+        path = "highlight/group/001_20260101_000001.jpg"
+        self.write(self.root, f"instagram/old_folder/{path}", b"highlight")
+        assets["highlight"] = {"archiveDone": True, "kind": "highlight", "parent": "highlight:991", "id": "991",
+                               "relativePath": path, "title": "  山景  ", "takenAt": "2025-12-31T15:00:00Z"}
+        self.write(self.state, "catalog-123.json", {"assets": assets, "captions": {"777": {"text": "  Album garden  "}}})
+        self.write(self.root, "instagram/old_folder/posts/album/@eaDir/ignore.jpg", b"ignore")
+        self.write(self.root, "instagram/old_folder/posts/album/SYNOFILE_THUMB_preview.jpg", b"ignore")
+
+    def x(self):
+        paths = [{"relativePath": "x/alice/media/101_01.jpg"}]
+        self.write(self.root, paths[0]["relativePath"], b"photo")
+        self.write(self.root, "x/alice/posts/101.json", {
+            "result": {"contentId": "101", "kind": "quote", "caption": "Timeline", "files": paths,
+                       "url": "https://x.com/alice/status/101?signature=test-hidden"},
+            "event": {"publishedAt": "2026-01-02T15:00:00Z", "authorUsername": "alice",
+                      "media": [{"sourceId": "101", "index": 1, "altText": "描述 山景"}],
+                      "raw": {"quote": {"author": {"screen_name": "bravo"}, "id": "99", "text": "quoted",
+                                        "url": "https://x.com/bravo/status/99?sig=test-hidden"}}},
+        })
+        self.write(self.root, "x/alice/posts/102.json", {
+            "result": {"contentId": "102", "kind": "post", "caption": "  \n\t  ", "files": []}, "event": {},
+        })
+        self.write(self.root, "x/alice/posts/103.json", {
+            "result": {"contentId": "103", "kind": "reply", "caption": "Text only", "files": []},
+            "event": {"publishedAt": "2026-01-01T14:59:59Z",
+                      "raw": {"replying_to": {"username": "bravo", "status": "99"}}},
+        })
+
+    def test_archive_groups_accounts_and_dates(self):
+        self.ig()
+        self.x()
+        self.write(self.root, "tiktok/alice/live/20260102_040000_JST_9.mp4", b"recording")
+        self.assertFalse(self.index.health()["ready"])
+        self.assertTrue(self.index.refresh())
+        health = self.index.health()
+        self.assertTrue(health["ready"])
+        self.assertEqual(health["skippedRecords"], 1)
+        self.assertEqual(health["skippedAccounts"], 0)
+        self.assertEqual(health["totalPosts"], 5)
+        self.assertIsInstance(health["lastSuccess"], int)
+
+        catalog = self.index.current
+        account = catalog.account_results("ig")["items"][0]
+        self.assertEqual(account["username"], "alice")
+        self.assertEqual(account["countsByKind"], {"post": 1, "highlight": 1})
+        self.assertEqual(account["officialCounts"], {"posts": 2, "followers": 0, "source": "profile_query"})
+        self.assertEqual(account["latestPostAt"], "2026-01-01T15:00:00Z")
+        result = catalog.search({"platform": ["ig"], "kind": ["highlight,post"], "sort": ["published_asc"], "limit": ["1"]})
+        self.assertTrue(result["hasMore"])
+        self.assertEqual(result["total"], 2)
+        highlight = result["items"][0]
+        self.assertEqual(highlight["meta"]["highlightId"], "highlight:991")
+        self.assertEqual(highlight["meta"]["highlightTitle"], "山景")
+        gallery = catalog.search({"platform": ["ig"], "mediaType": ["carousel"], "from": ["2026-01-02"],
+                                  "to": ["2026-01-02"], "account": ["ALICE"], "q": ["garden"]})
+        self.assertEqual(gallery["total"], 1)
+        post = gallery["items"][0]
+        self.assertEqual([media["filename"] for media in post["media"]], ["01.jpg", "02.jpg", "10.jpg"])
+        self.assertEqual(catalog.by_id[post["id"]]["caption"], "Album garden")
+        self.assertEqual(post["embedUrl"], "https://www.instagram.com/p/ABC777/embed/")
+
+        result = catalog.search({"platform": ["x"], "hasAlt": ["1"], "q": ["山景"], "sort": ["file_desc"]})
+        self.assertEqual(result["facets"]["kinds"], {"quote": 1})
+        post = result["items"][0]
+        self.assertEqual(post["sourceUrl"], "https://x.com/alice/status/101")
+        self.assertEqual(post["meta"]["quotedPost"]["id"], "99")
+        self.assertNotIn("test-hidden", json.dumps(post))
+        text = catalog.search({"platform": ["x"], "mediaType": ["text"], "to": ["2026-01-01"]})["items"][0]
+        self.assertEqual(text["meta"]["replyTo"]["author"], "bravo")
+        self.assertEqual(catalog.search({"platform": ["x"], "offset": ["2"], "limit": ["1000"]})["limit"], 100)
+        live = catalog.search({"platform": ["tt"], "kind": ["live"]})["items"][0]
+        self.assertEqual(live["dateOrigin"], "recorded")
+        self.assertEqual(live["publishedAt"], "2026-01-01T19:00:00Z")
+        self.assertEqual(live["meta"]["recordedAtJST"], "20260102_040000")
+
+    def test_invalid_query_parameters_are_rejected(self):
+        self.assertTrue(self.index.refresh())
+        for query in ({"platform": "text"}, {"kind": "not-a-kind"}, {"offset": "-1"}, {"limit": "0"},
+                      {"sort": "random"}, {"mediaType": "bad"}, {"hasAlt": "other"}, {"account": "../unsafe"},
+                      {"from": "2026-02-30"}, {"from": "2026-01-02", "to": "2026-01-01"}, {"to": "9999-12-31"}):
+            with self.subTest(query=query), self.assertRaisesRegex(ValueError, "INVALID_"):
+                self.index.current.search({key: [value] for key, value in query.items()})
+
+    def test_refresh_failure_keeps_previous_catalog(self):
+        self.assertTrue(self.index.refresh())
+        prior = self.index.current
+        last = self.index.health()["lastSuccess"]
+        with patch("viewer.catalog_index.build_catalog", side_effect=OSError("test-hidden")):
+            self.assertFalse(self.index.refresh())
+        self.assertIs(self.index.current, prior)
+        self.assertEqual(self.index.health()["lastSuccess"], last)
+        self.assertTrue(self.index.health()["lastRefreshFailed"])
+        self.assertNotIn("test-hidden", json.dumps(self.index.health()))
+        self.assertTrue(self.index.refresh())
+        self.assertFalse(self.index.health()["lastRefreshFailed"])
+
+    def test_missing_required_catalog_keeps_last_usable_index(self):
+        self.write(self.root, "tiktok/alice/live/20260102_040000_JST_9.mp4", b"recording")
+        self.assertTrue(self.index.refresh())
+        prior = self.index.current
+        self.write(self.state, "tiktok/catalog/catalog.required", {"required": True})
+        self.assertFalse(self.index.refresh())
+        self.assertIs(self.index.current, prior)
+        self.assertTrue(self.index.health()["lastRefreshFailed"])
+
+    def test_excludes_symlinked_archive_media(self):
+        outside = self.write(self.base, "outside.jpg", b"private")
+        directory = self.root / "x/alice/media"
+        directory.mkdir(parents=True)
+        os.symlink(outside, directory / "101_01.jpg")
+        self.assertTrue(self.index.refresh())
+        self.assertEqual(self.index.current.media, {})
+        with self.assertRaises(OSError):
+            safe_open(self.root, "x/alice/media/101_01.jpg")
+        with self.assertRaises(ValueError):
+            safe_open(self.root, "../../outside.jpg")
+
+
+if __name__ == "__main__":
+    unittest.main()

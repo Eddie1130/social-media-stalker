@@ -1,0 +1,86 @@
+:root {
+  color-scheme: light;
+  --font-sans: "Avenir Next", "PingFang TC", "Noto Sans TC", system-ui, sans-serif;
+  --font-heading: "Avenir Next", "PingFang TC", "Noto Sans TC", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --bg: #f4f5ef;
+  --surface: #fcfdf7;
+  --surface-2: #ebeee5;
+  --surface-raised: #ffffff;
+  --text: #17201b;
+  --text-muted: #56635b;
+  --muted: var(--text-muted);
+  --border: #d4dacf;
+  --accent: #255e4a;
+  --accent-text: #ffffff;
+  --accent-soft: #e0eee4;
+  --focus: #176b52;
+  --positive: #216447;
+  --warning: #87520f;
+  --negative: #a43838;
+  --unknown: #636e67;
+  --ig-color: #9b3e54;
+  --ig-gradient: linear-gradient(137deg, #ac4b66, #a5682c);
+  --x-color: #304d74;
+  --tt-color: #146b64;
+  --tt-cyan: #2bc6b8;
+  --tt-red: #e76371;
+  --status-color: #426141;
+  --radius: 12px;
+  --shadow: 0 18px 55px #20362a17;
+  --sidebar-width: 232px;
+  --header-height: 58px;
+  --nav-height: 60px;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #141a17;
+  --surface: #1c2420;
+  --surface-2: #27302b;
+  --surface-raised: #212b25;
+  --text: #e9efe6;
+  --text-muted: #aebbb0;
+  --border: #3e4c43;
+  --accent: #a5d7bd;
+  --accent-text: #16261e;
+  --accent-soft: #2b493b;
+  --focus: #a9dbc3;
+  --positive: #80d4a7;
+  --warning: #efbe79;
+  --negative: #ffaaa8;
+  --unknown: #b0bcb2;
+  --ig-color: #f0a5b8;
+  --ig-gradient: linear-gradient(137deg, #efa6ba, #ebbd8c);
+  --x-color: #accbf7;
+  --tt-color: #73ded4;
+  --status-color: #a6cda3;
+  --shadow: 0 18px 55px #0005;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"], [data-theme="dark"]) {
+    color-scheme: dark;
+    --bg: #141a17;
+    --surface: #1c2420;
+    --surface-2: #27302b;
+    --surface-raised: #212b25;
+    --text: #e9efe6;
+    --text-muted: #aebbb0;
+    --border: #3e4c43;
+    --accent: #a5d7bd;
+    --accent-text: #16261e;
+    --accent-soft: #2b493b;
+    --focus: #a9dbc3;
+    --positive: #80d4a7;
+    --warning: #efbe79;
+    --negative: #ffaaa8;
+    --unknown: #b0bcb2;
+    --ig-color: #f0a5b8;
+    --ig-gradient: linear-gradient(137deg, #efa6ba, #ebbd8c);
+    --x-color: #accbf7;
+    --tt-color: #73ded4;
+    --status-color: #a6cda3;
+    --shadow: 0 18px 55px #0005;
+  }
+}

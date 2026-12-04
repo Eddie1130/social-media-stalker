@@ -1,0 +1,200 @@
+.tt-archive { --platform-accent: var(--tt-color); --avatar-size: 96px; }
+.tt-archive .archive-profile {
+  border-inline-start: 4px solid var(--tt-color);
+  background: linear-gradient(120deg, color-mix(in srgb, var(--tt-color) 6%, var(--surface)), var(--surface) 58%);
+}
+
+.tt-clip-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(3px, 1vw, 8px);
+}
+.tt-clip-tile {
+  position: relative;
+  display: block;
+  min-width: 0;
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  border: 0;
+  border-radius: 7px;
+  padding: 0;
+  overflow: hidden;
+  background: var(--surface-2);
+  color: white;
+  text-align: start;
+  cursor: pointer;
+}
+.tt-clip-tile:focus-visible { outline-offset: -4px; }
+.tt-tile-meta {
+  position: absolute;
+  inset: auto 0 0;
+  display: grid;
+  gap: 2px;
+  padding: 14px 7px 7px;
+  background: linear-gradient(transparent, #111817ed 72%);
+  overflow-wrap: anywhere;
+}
+.tt-tile-meta strong { font-size: clamp(.68rem, 1vw, .81rem); }
+.tt-tile-meta .archive-post-time { color: #f1f6f5; font-size: clamp(.61rem, 1vw, .75rem); }
+@media (min-width: 768px) {
+  .tt-clip-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (min-width: 1200px) {
+  .tt-clip-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+}
+
+.tt-player {
+  --tt-control: #263432;
+  --tt-border: #687c74;
+  --tt-ink: #f0f7f2;
+  --tt-muted: #b8ccc3;
+  --avatar-size: 40px;
+  color-scheme: dark;
+  width: min(96vw, 1260px);
+  height: min(92dvh, 940px);
+  max-width: 96vw;
+  max-height: 92dvh;
+  padding: 0;
+  border: 1px solid var(--tt-border);
+  overflow: hidden;
+  background: #131c18;
+  color: var(--tt-ink);
+}
+.tt-player-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(250px, 30%);
+  width: 100%;
+  height: 100%;
+}
+.tt-player-main {
+  position: relative;
+  min-width: 0;
+  height: 100%;
+  background: #0c1110;
+  overflow: hidden;
+}
+.tt-player-scroll {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  scroll-snap-type: y mandatory;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+.tt-player-scroll::-webkit-scrollbar { display: none; }
+.tt-player-slide {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  width: 100%;
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+}
+.tt-player-stage { display: grid; place-items: center; width: 100%; height: 100%; min-height: 0; }
+.tt-player-media {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: min(100%, 51dvh);
+  height: 100%;
+  min-height: 0;
+  background: #111817;
+  touch-action: pan-y;
+}
+.tt-player-media img, .tt-player-media video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.tt-player.is-recording .tt-player-media { width: 100%; }
+.tt-player.is-embedding .tt-player-media { background: transparent; }
+
+.tt-player-controls {
+  pointer-events: none;
+  position: absolute;
+  inset: 12px 10px auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: flex-end;
+}
+.tt-clip-controls { display: flex; flex-direction: column; gap: 4px; }
+.tt-player :is(.archive-button, .archive-dialog-close) {
+  min-width: 44px;
+  background: var(--tt-control);
+  color: var(--tt-ink);
+  border-color: var(--tt-border);
+  pointer-events: auto;
+}
+.tt-player :is(.archive-button, .archive-dialog-close):hover { border-color: var(--tt-cyan); }
+.tt-photo-controls {
+  position: absolute;
+  inset: auto 6px max(12px, env(safe-area-inset-bottom));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  pointer-events: none;
+}
+.tt-image-index {
+  padding: 7px;
+  border-radius: 7px;
+  background: #15211ee0;
+  color: var(--tt-ink);
+  font: .8rem/1.4 var(--font-mono);
+}
+
+.tt-player-details {
+  min-width: 0;
+  padding: clamp(10px, 2.5vw, 25px);
+  color: var(--tt-ink);
+  overflow: auto;
+}
+.tt-player-author { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; overflow-wrap: anywhere; }
+.tt-player-author p { margin: 0; color: var(--tt-muted); font-size: .83rem; }
+.tt-player-meta { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; font-size: .79rem; color: var(--tt-muted); margin-bottom: 10px; }
+.tt-player-meta :is(.archive-post-time, .archive-tag) { color: inherit; }
+.tt-player-meta .archive-tag { border-color: var(--tt-border); }
+.tt-player-information .archive-caption { margin: 0 0 10px; }
+.tt-mobile-caption { display: none; }
+.tt-player-audio { display: grid; gap: 5px; }
+.tt-player-audio audio { width: 100%; }
+.tt-player-details .embed-toolbar { flex-wrap: wrap; }
+.tt-player-details .embed-toolbar :is(a, button) { color: var(--tt-ink); background: var(--tt-control); border-color: var(--tt-border); }
+.tt-player-details .embed-content iframe { width: 100%; height: min(66dvh, 700px); }
+
+@media (max-width: 767px) {
+  .tt-archive { --avatar-size: 76px; }
+  .tt-player {
+    max-width: 100%;
+    max-height: 100%;
+    width: 100dvw;
+    height: 100dvh;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+  }
+  .tt-player-layout { display: block; }
+  .tt-player-controls { inset-block-start: max(9px, env(safe-area-inset-top)); }
+  .tt-player-media { width: 100%; height: calc(100% - 136px - env(safe-area-inset-bottom)); align-self: start; }
+  .tt-player.is-recording .tt-player-media { height: calc(100% - 166px - env(safe-area-inset-bottom)); }
+  .tt-player-details {
+    position: absolute;
+    inset: auto 0 0;
+    max-height: 51%;
+    padding: 7px 9px calc(5px + env(safe-area-inset-bottom));
+    background: #111b17ed;
+    overscroll-behavior: contain;
+  }
+  .tt-player.is-embedding .tt-player-details { max-height: 79%; top: max(72px, env(safe-area-inset-top)); }
+  .tt-player-author { margin-bottom: 4px; }
+  .tt-player-meta { margin: 0 0 3px; }
+  .tt-player-audio:empty { display: none; }
+  .tt-photo-controls { bottom: calc(160px + env(safe-area-inset-bottom)); }
+  .tt-mobile-caption { display: block; }
+  .tt-mobile-caption summary { min-height: 44px; padding-block: 9px; cursor: pointer; }
+  .tt-desktop-caption { display: none; }
+}

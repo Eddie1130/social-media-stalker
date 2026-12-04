@@ -155,7 +155,7 @@ flowchart TB
     tunnel -->|"唯讀"| d_cf
 ```
 
-> **備註**：唯讀網頁封存檢視器原型（`demo/` 與 `viewer-profile-socket.mjs`）目前另存於備份分支 `wip/archive-viewer-v1`，尚未併入 `main` 的正式容器編排，詳見 [封存、追蹤關係與網頁檢視器](archive-viewer.md)。
+唯讀網頁封存檢視器位於 `viewer/`，透過 `archive-viewer` profile 啟用。部署與 API 見 [封存、追蹤關係與網頁檢視器](archive-viewer.md)。
 
 ---
 

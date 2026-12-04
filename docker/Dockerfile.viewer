@@ -1,0 +1,9 @@
+FROM python:3.12-slim-bookworm
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+COPY viewer/requirements.txt ./viewer/requirements.txt
+RUN pip install --no-cache-dir -r viewer/requirements.txt
+COPY viewer ./viewer
+COPY export_service ./export_service
+COPY shared ./shared
+CMD ["python", "-m", "viewer.server"]

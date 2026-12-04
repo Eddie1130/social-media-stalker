@@ -42,7 +42,7 @@
 - **`.env` 與 `.env.tiktok` 同名變數覆寫**：Compose 變數替換讀 `.env`，容器 `env_file` 讀 `.env.tiktok`，兩邊同名時以 `.env` 傳入 `environment:` 為準；新增環境變數時同步更新 `.env*.example` 與文件。
 - **重建 `tiktok-vpn` 連鎖風險**：重建前先確認無 LIVE 錄影／上傳；重建會改變共享 network namespace 的 hostname，易殘留舊 Chromium `Singleton*` 鎖導致 `TIKTOK_BROWSER_START_FAILED`，且所有 TikTok 容器皆須重新掛載至新 VPN 容器 ID。
 - **跨架構與第三方目錄**：`tiktok-watch` 強制 `platform: linux/amd64`（Apple Silicon 建置須留意模擬）；非必要勿隨意修改 `tiktok/vendor/`。
-- **分支範圍邊界**：唯讀網頁檢視器原型位於 `wip/archive-viewer-v1` 分支（不在 `main`），勿在 `main` 誤判缺檔或重複開發。
+- **網頁檢視器**：正式實作位於 `viewer/`，透過 `archive-viewer` profile 啟用。`wip/archive-viewer-v1` 保存歷史原型。
 - **跨掛載點破壞 Hard Link 與原子 `rename`（預判）**：TikTok 去重依賴同掛載點內 hard link，狀態寫入依賴同目錄 `tmp → rename`；切勿將 `downloads/` 或 `data/` 子目錄拆到不同 volume，搬移須用 `rsync -aH`，避免觸發 `EXDEV` 或空間倍增。
 - **tmpfs 膨脹觸發 NAS OOM／Swap（預判）**：`ig-watch` 與 `tiktok-catalog` 的 `/tmp` 及 Chromium 快取掛載為 tmpfs（消耗實體 RAM）；大檔下載、DASH 合併、FFmpeg 轉檔或 ZIP 暫存**必須**放在 `/downloads` 或 `/exports` 同分割區，嚴禁寫入容器 `/tmp` 或容器可寫層。
 - **目錄搬移與容器絕對路徑脫節（預判）**：搬移 `src/*/*.mjs`、`x_worker/` 或 `shared/` 檔案時，除更新相對 import 外，必查 `docker/Dockerfile*`、`docker/compose.*.yml` 的 `command:`、`igctl` 與 Python `sys.path`（如 `/app/shared`），避免離線測試通過但容器報 `ERR_MODULE_NOT_FOUND`。

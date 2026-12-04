@@ -16,6 +16,7 @@ compose() {
     -f docker/compose.x.yml \
     -f docker/compose.tiktok.yml \
     -f docker/compose.export.yml \
+    -f docker/compose.viewer.yml \
     "$@"
 }
 

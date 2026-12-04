@@ -1,0 +1,51 @@
+services:
+  archive-viewer:
+    profiles: [archive-viewer]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.viewer
+    user: ${ARCHIVE_VIEWER_USER:-0:0}
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [DAC_READ_SEARCH]
+    security_opt: [no-new-privileges:true]
+    cpus: ${ARCHIVE_VIEWER_CPU_LIMIT:-0}
+    mem_limit: ${ARCHIVE_VIEWER_MEMORY_LIMIT:-384m}
+    environment:
+      ARCHIVE_VIEWER_HOST: ${ARCHIVE_VIEWER_HOST:-}
+      ARCHIVE_VIEWER_ACCESS_TEAM_DOMAIN: ${ARCHIVE_VIEWER_ACCESS_TEAM_DOMAIN:-}
+      ARCHIVE_VIEWER_ACCESS_AUD: ${ARCHIVE_VIEWER_ACCESS_AUD:-}
+      ARCHIVE_VIEWER_DEV_BYPASS: "0"
+      ARCHIVE_VIEWER_BIND: ${ARCHIVE_VIEWER_BIND:-0.0.0.0}
+      ARCHIVE_VIEWER_PORT: ${ARCHIVE_VIEWER_PORT:-8080}
+      ARCHIVE_VIEWER_INDEX_INTERVAL_SECONDS: ${ARCHIVE_VIEWER_INDEX_INTERVAL_SECONDS:-300}
+      AVATAR_CACHE_TTL_DAYS: ${AVATAR_CACHE_TTL_DAYS:-30}
+      AVATAR_CACHE_MAX_MB: ${AVATAR_CACHE_MAX_MB:-500}
+      AVATAR_CACHE_MAX_FILES: ${AVATAR_CACHE_MAX_FILES:-50000}
+    volumes:
+      - ./viewer:/app/viewer:ro
+      - ./export_service:/app/export_service:ro
+      - ./shared:/app/shared:ro
+      - ${IG_DOWNLOAD_DIR:-./downloads}:/downloads:ro
+      - ${IG_DATA_DIR:-./data}/watch:/watch:ro
+      - ${IG_DATA_DIR:-./data}/control:/control:ro
+      - ${IG_DATA_DIR:-./data}/watchdog:/watchdog-state:ro
+      - ${IG_EXPORT_DIR:-./data/exports}:/exports:ro
+      - type: bind
+        source: ${IG_DATA_DIR:-./data}/viewer
+        target: /cache
+        bind:
+          create_host_path: false
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, python, -c, "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ['ARCHIVE_VIEWER_PORT']+'/health', timeout=2).close()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

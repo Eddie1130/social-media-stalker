@@ -378,7 +378,7 @@ npm run test:export
 | --- | --- |
 | [專案架構與完整細節圖表](docs/architecture/overview.md) | 端到端運作原理全景圖、Compose 疊加、容器網路與儲存拓撲、Telegram IPC 與三平台內部管線 |
 | [Telegram 內容通知格式總覽](docs/architecture/telegram-message-formats.md) | 三平台自動與手動下載訊息格式、長文補發與媒體比例規範 |
-| [封存、追蹤關係與網頁檢視器](docs/architecture/archive-viewer.md) | 三平台追蹤關係 SQLite 架構、唯讀網頁檢視器原型設計與待改進審查 |
+| [封存、追蹤關係與網頁檢視器](docs/architecture/archive-viewer.md) | 三平台追蹤關係 SQLite、Archive Viewer v2 與部署方式 |
 | [Telegram 控制面與 Local Bot API](docs/operations/telegram.md) | 私人選單、多使用者授權、每日摘要、收據與 429 機制、Local Bot API 遷移 |
 | [Instagram 操作與封存細節](docs/operations/instagram.md) | 封存佈局與舊版遷移、手動下載與 DASH 合併、`checkpoint_required` 處理與追蹤關係 |
 | [X／Twitter 整合](docs/operations/x.md) | 雙引擎架構、缺口自動補抓、twscrape 帳號池、ALT 擷取、歷史回補與排障 |
