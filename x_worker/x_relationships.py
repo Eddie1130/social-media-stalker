@@ -46,6 +46,8 @@ def profile_fields(result, username):
     core = mapping(result.get("core"))
     legacy = mapping(result.get("legacy"))
     metrics = mapping(result.get("public_metrics"))
+    rel_counts = mapping(result.get("relationship_counts"))
+    tweet_counts = mapping(result.get("tweet_counts"))
     bio = mapping(result.get("profile_bio")).get("description")
     if not isinstance(bio, str):
         bio = legacy.get("description")
@@ -67,11 +69,12 @@ def profile_fields(result, username):
         "has_bio": bool(bio.strip()) if isinstance(bio, str) else None,
         "detail_source": "list",
     }
-    for field, legacy_key, metric_key in (
-        ("followers", "followers_count", "followers_count"), ("following", "friends_count", "following_count"),
-        ("posts", "statuses_count", "tweet_count"), ("listed", "listed_count", "listed_count"),
+    for field, values in (
+        ("followers", (rel_counts.get("followers"), legacy.get("followers_count"), metrics.get("followers_count"))),
+        ("following", (rel_counts.get("following"), legacy.get("friends_count"), metrics.get("following_count"))),
+        ("posts", (tweet_counts.get("tweets"), legacy.get("statuses_count"), metrics.get("tweet_count"))),
+        ("listed", (legacy.get("listed_count"), metrics.get("listed_count"))),
     ):
-        values = (legacy.get(legacy_key), metrics.get(metric_key))
         fields[field] = next((value for value in values if type(value) is int and 0 <= value < 10**15), None)
     return normalize_profile(fields)
 

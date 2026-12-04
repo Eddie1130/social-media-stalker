@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04｜補齊 X 關係成員 `relationship_counts` 與 `tweet_counts` 解析
+
+- **補齊 X 2026 GraphQL 關係成員計數欄位**：於 `x_worker/x_relationships.py` 的 `profile_fields()` 新增解析 `relationship_counts.followers`、`relationship_counts.following` 與 `tweet_counts.tweets`（優先於舊版 `legacy`／`public_metrics`），解決現行 X `Followers`/`Following` GraphQL 移除 `legacy` 物件後導致成員 `followers`、`following`、`posts` 無法寫入 `member_profiles` 的問題；同步新增 `test/python/test_x_relationships.py` 單元測試。
+
 ## 2026-12-04｜補齊 FxTwitter 時間軸 `author.statuses` 官方貼文計數解析
 
 - **修正 X 官方貼文計數缺漏**：於 `src/x/x-model.mjs` 的 `fxOfficialCounts()` 補上 FxTwitter `/2/profile/{name}/statuses` 實際回傳欄位 `author.statuses`（與既有 `author.tweets`／`author.statuses_count` 並存），確保日常 X 輪詢即會同步更新 `officialCounts.posts` 並顯示於 Telegram 狀態面板；同步擴充 `test/node/x-watch.test.mjs`。

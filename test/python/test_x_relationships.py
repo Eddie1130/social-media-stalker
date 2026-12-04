@@ -95,6 +95,29 @@ class XRelationshipTest(unittest.TestCase):
         with closing(sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True)) as database:
             return database.execute(sql).fetchall()
 
+    def test_live_2026_relationship_counts_and_tweet_counts_are_archived(self):
+        row = user(
+            3,
+            core={"screen_name": "carol", "name": "Carol", "created_at": "Wed Jan 05 12:34:56 +0000 2022"},
+            profile_bio={"description": "Live bio"},
+            avatar={"image_url": "https://pbs.twimg.com/profile_images/3/c.jpg"},
+            verification={"verified": False},
+            privacy={"protected": False},
+            relationship_counts={"followers": 1234, "following": 56},
+            tweet_counts={"tweets": 789, "media_tweets": 45},
+        )
+        success, _api = self.collect([page(row, end=True)], expected=1)
+        self.assertTrue(success)
+        stored = json.loads(self.query("SELECT data FROM member_profiles WHERE account_id='3'")[0][0])
+        self.assertEqual(
+            {k: stored[k] for k in ("username", "name", "bio", "followers", "following", "posts", "verified", "is_private", "has_avatar", "has_bio")},
+            {
+                "username": "carol", "name": "Carol", "bio": "Live bio",
+                "followers": 1234, "following": 56, "posts": 789,
+                "verified": False, "is_private": False, "has_avatar": True, "has_bio": True,
+            },
+        )
+
     def test_explicit_end_stops_after_first_empty_page_and_archives_profile_fields(self):
         modern = user(1, core={"screen_name": "alice", "name": "Alice", "created_at": "2022-01-05T12:34:56+08:00"},
                       profile_bio={"description": "Example"}, avatar={"image_url": "https://pbs.twimg.com/profile_images/1/a.jpg"},
