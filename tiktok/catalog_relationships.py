@@ -370,11 +370,14 @@ class TikTokRelationships:
             self.transient_attempts.pop(key, None)
         self.streams[key] = (now + max(delay, result["retryAfter"]), None)
         if self.cooldown_seconds > 0:
-            heavy = (
-                diagnostics.get("pages", 0) > 1
-                or diagnostics.get("reason") in (*TRANSIENT_RETRY, "rate_limited")
+            pages = diagnostics.get("pages", 0)
+            heavy = pages > 1 or diagnostics.get("reason") in (*TRANSIENT_RETRY, "rate_limited")
+            extra_page_breather = min(300, pages * 3) if pages > 1 else 0
+            breather = (
+                max(self.cooldown_seconds + extra_page_breather, result["retryAfter"])
+                if heavy
+                else min(30, self.cooldown_seconds)
             )
-            breather = max(self.cooldown_seconds, result["retryAfter"]) if heavy else min(30, self.cooldown_seconds)
             self.cooldown_until = max(self.cooldown_until, now + breather)
         log("TIKTOK_RELATIONSHIP_SNAPSHOT", name, kind, complete=complete,
             count=len(result["rows"]), expected=result["expected"], scanStatus=result["scanStatus"],

@@ -302,7 +302,7 @@ class BrowserTransport:
                     reason = dialog_reason()
                     if reason:
                         return reason
-                    return "request_mismatch" if saw_unmatched else "timeout"
+                    return "request_mismatch" if saw_unmatched and pages_collected == 0 else "timeout"
                 query, response = responses.popleft()
                 reason = scan.add_response(query, response)
                 if reason == "duplicate_request":

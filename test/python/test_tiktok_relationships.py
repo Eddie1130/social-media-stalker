@@ -433,6 +433,36 @@ class TikTokRelationshipTest(unittest.TestCase):
             )
         captcha_transport.page.keyboard.press.assert_not_called()
 
+    def test_timeout_after_matched_page_is_not_masked_by_earlier_unmatched_request(self):
+        playwright = ModuleType("playwright")
+        playwright.sync_api = ModuleType("playwright.sync_api")
+        playwright.sync_api.TimeoutError = TimeoutError
+
+        transport = BrowserTransport.__new__(BrowserTransport)
+        transport.page = Mock()
+        dialog, count = Mock(), Mock()
+        dialog.count.return_value = 0
+        dialog.evaluate_all.return_value = None
+        transport.page.locator.side_effect = [dialog, count]
+        unrelated = browser_response(page([member(9)]), scene="21")
+        initial = browser_response(page([member(1)], True, "20"))
+
+        def open_dialog(**_):
+            observer = transport.page.on.call_args.args[1]
+            observer(SimpleNamespace(url=unrelated.url, response=lambda: unrelated))
+            observer(SimpleNamespace(url=initial.url, response=lambda: initial))
+
+        count.first.click.side_effect = open_dialog
+        scan = RelationshipScan("followers")
+        # Advance monotonic clock past the 20s per-page deadline after page 1 succeeds.
+        clock = iter([0, 0, 1, 1, 2, 2, 3, 25, 25, 25, 25, 25])
+        with patch.dict(sys.modules, {"playwright": playwright, "playwright.sync_api": playwright.sync_api}), patch(
+            "tiktok.catalog_browser.time.monotonic", side_effect=lambda: next(clock, 25)
+        ):
+            reason = transport.relationship_dialog_scan("followers", "fixture", scan, timeout=100)
+        self.assertEqual(reason, "timeout")
+        self.assertEqual(scan.rows, {"1": "member1"})
+
 
 if __name__ == "__main__":
     unittest.main()
