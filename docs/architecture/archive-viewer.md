@@ -71,7 +71,7 @@ python3 shared/relationship_export.py downloads/relationships/x.sqlite3 alice --
 ### NAS 部署
 
 1. 設定 `ARCHIVE_VIEWER_HOST`、`ARCHIVE_VIEWER_ACCESS_TEAM_DOMAIN` 及 `ARCHIVE_VIEWER_ACCESS_AUD`。`HOST` 使用不含協定或路徑的主機名，例如 `viewer.example.com`。
-2. 建立 `data/viewer/`，讓 `ARCHIVE_VIEWER_USER` 可寫入。預設以容器 UID `0:0` 及 `DAC_READ_SEARCH` 讀取各程序產出的 `0600` 健康檔與封存狀態。來源掛載及容器根目錄維持唯讀。
+2. 建立 `data/viewer/`，讓 `ARCHIVE_VIEWER_USER` 可寫入。預設以容器 UID `0:0` 及 `DAC_OVERRIDE` 讀取不同擁有者的 `0600` 檔案與 `0700` 目錄。來源掛載及容器根目錄維持唯讀，容器不持有其他額外 capabilities。
 3. 執行下列指令。Viewer 是選用服務，僅在 `archive-viewer` profile 啟用。
 
    ```sh
