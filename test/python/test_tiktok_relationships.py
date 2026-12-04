@@ -14,6 +14,7 @@ for directory in (ROOT, ROOT / "tiktok"):
         sys.path.insert(0, str(directory))
 
 from tiktok.catalog_browser import BrowserTransport, relationship_response_query
+from tiktok.catalog_regular_browser import RegularBrowserTransport
 from tiktok.catalog_relationships import DAY, PRIVACY_RECHECK, RelationshipScan, TikTokRelationships
 
 
@@ -32,6 +33,19 @@ def member(uid, **data):
 
 
 class TikTokRelationshipTest(unittest.TestCase):
+    def test_regular_browser_allows_profile_to_hydrate_before_opening_list(self):
+        browser = RegularBrowserTransport.__new__(RegularBrowserTransport)
+        browser.page = Mock()
+        browser.anonymous = False
+        scan = RelationshipScan("followers")
+        def collect_after_hydration(*_args):
+            browser.page.wait_for_timeout.assert_called_once_with(7000)
+            return "end_of_list"
+
+        with patch.object(RegularBrowserTransport.__bases__[0], "relationship_dialog_scan", side_effect=collect_after_hydration) as collect:
+            self.assertEqual(browser.relationship_dialog_scan("followers", "fixture", scan), "end_of_list")
+            collect.assert_called_once_with("followers", "fixture", scan)
+
     def test_browser_intercepts_open_and_scroll_responses(self):
         initial = browser_response(page([member(1)], True, "20"))
         later = browser_response(page([member(1), member(2)]), cursor="20")
@@ -48,7 +62,7 @@ class TikTokRelationshipTest(unittest.TestCase):
                 observer(SimpleNamespace(url=response.url, response=lambda: response))
 
         count.first.click.side_effect = lambda **_: (dialog.count.configure_mock(return_value=1), respond(unrelated, initial))
-        dialog.evaluate.side_effect = lambda *_, **__: respond(later)
+        dialog.evaluate_all.side_effect = lambda *_, **__: respond(later)
         scan = RelationshipScan("followers")
         playwright = ModuleType("playwright")
         playwright.sync_api = ModuleType("playwright.sync_api")
@@ -63,7 +77,7 @@ class TikTokRelationshipTest(unittest.TestCase):
         transport.page.wait_for_timeout.assert_not_called()
         transport.page.keyboard.press.assert_called_once_with("Escape")
         transport.page.remove_listener.assert_called_once_with("requestfinished", transport.page.on.call_args.args[1])
-        dialog.evaluate.assert_called_once()
+        dialog.evaluate_all.assert_called_once()
 
     def test_rejects_wrong_direction_identity_or_write_method(self):
         transport = BrowserTransport.__new__(BrowserTransport)

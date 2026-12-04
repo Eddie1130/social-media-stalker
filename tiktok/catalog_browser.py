@@ -32,16 +32,21 @@ def relationship_response_query(response, sec_uid, kind):
 
 
 def scroll_relationship_dialog(dialog):
-    return dialog.evaluate("""dialog => {
-      const area = [dialog, ...dialog.querySelectorAll('*')].find(element => {
-        const overflow = getComputedStyle(element).overflowY;
-        return (overflow === 'auto' || overflow === 'scroll') &&
-          element.clientHeight > 0 && element.scrollHeight > element.clientHeight;
-      });
-      if (!area) return false;
-      area.scrollTop = area.scrollHeight;
-      return true;
-    }""", timeout=1000)
+    return dialog.evaluate_all("""dialogs => {
+      for (const dialog of dialogs) {
+        const area = [dialog, ...dialog.querySelectorAll('*')].find(element => {
+          const overflow = getComputedStyle(element).overflowY;
+          return (overflow === 'auto' || overflow === 'scroll') &&
+            element.clientHeight > 0 && element.scrollHeight > element.clientHeight &&
+            element.querySelector('a[href^="/@"],a[href^="https://www.tiktok.com/@"]');
+        });
+        if (area) {
+          area.scrollTop = area.scrollHeight;
+          return true;
+        }
+      }
+      return false;
+    }""")
 
 
 def cookie_version(cookies):

@@ -16,6 +16,7 @@ from catalog_browser import BrowserTransport
 from catalog_profile import ProfileLease
 
 POST_LIST_HEADER = "x-local-catalog-post"
+RELATIONSHIP_HYDRATION_MS = 7000
 
 
 class RegularBrowserTransport(BrowserTransport):
@@ -53,6 +54,12 @@ class RegularBrowserTransport(BrowserTransport):
             return super().post_response(url, headers={POST_LIST_HEADER: self.post_list_token})
         finally:
             self.post_list_token = None
+
+    def relationship_dialog_scan(self, kind, sec_uid, scan, **limits):
+        if not self.anonymous:
+            # The profile count becomes clickable before TikTok finishes initialising its list UI.
+            self.page.wait_for_timeout(RELATIONSHIP_HYDRATION_MS)
+        return super().relationship_dialog_scan(kind, sec_uid, scan, **limits)
 
     def open(self, name, cookies, manual=False):
         from playwright.sync_api import sync_playwright
