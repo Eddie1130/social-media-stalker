@@ -78,8 +78,8 @@ class RelationshipsTest(unittest.TestCase):
             self.assertEqual((kind, sec_uid), ("following", "secure"))
             for request, cursor, more, user_id in (("0", "17", True, "100"), ("17", "0", False, "101")):
                 reason = scan.add_response({"minCursor": [request]}, SimpleNamespace(status=200,
-                    text=lambda: json.dumps({"statusCode": 0, "hasMore": more, "minCursor": cursor,
-                        "userList": [{"user": {"id": user_id, "uniqueId": "member" + user_id}}]})))
+                    body=lambda: json.dumps({"statusCode": 0, "hasMore": more, "minCursor": cursor,
+                        "userList": [{"user": {"id": user_id, "uniqueId": "member" + user_id}}]}).encode()))
             return reason
 
         profile = {"id": "999", "secUid": "secure"}
@@ -143,7 +143,7 @@ class RelationshipsTest(unittest.TestCase):
 
     def test_tiktok_empty_response_preserves_expected_count_as_partial(self):
         scan = RelationshipScan("followers")
-        reason = scan.add_response({}, SimpleNamespace(status=200, text=lambda: ""))
+        reason = scan.add_response({}, SimpleNamespace(status=200, body=lambda: b""))
         result = scan.result("999", 120, reason)
         self.assertEqual(result["scanStatus"], "partial")
         self.assertEqual(result["expected"], 120)

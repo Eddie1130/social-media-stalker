@@ -361,7 +361,7 @@ class CatalogTests(unittest.TestCase):
         for resource, blocked in [("image", True), ("media", True), ("font", True), ("script", False), ("fetch", False)]:
             route = Mock()
             route.request = SimpleNamespace(method="GET", url="https://www.tiktok.com/asset", resource_type=resource)
-            BrowserTransport.guard(route)
+            BrowserTransport.__new__(BrowserTransport).guard(route)
             self.assertEqual(route.abort.called, blocked)
 
     def test_session_recycles_aged_browser_and_keeps_one_transport(self):
@@ -1122,7 +1122,7 @@ class ProviderTests(unittest.TestCase):
             route.request = SimpleNamespace(
                 method=method, url="https://www.tiktok.com" + path
             )
-            BrowserTransport.guard(route)
+            BrowserTransport.__new__(BrowserTransport).guard(route)
             self.assertEqual(route.abort.called, blocked)
             self.assertEqual(route.continue_.called, not blocked)
 

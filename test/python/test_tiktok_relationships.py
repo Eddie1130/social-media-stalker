@@ -18,9 +18,9 @@ from tiktok.catalog_relationships import DAY, PRIVACY_RECHECK, RelationshipScan,
 
 
 def browser_response(data, cursor="0", scene="67", sec_uid="fixture", method="GET", status=200):
-    return SimpleNamespace(status=status, text=lambda: json.dumps(data), headers={},
-        url=f"https://www.tiktok.com/api/user/list/?scene={scene}&secUid={sec_uid}&minCursor={cursor}",
-        request=SimpleNamespace(method=method))
+    url=f"https://www.tiktok.com/api/user/list/?scene={scene}&secUid={sec_uid}&minCursor={cursor}"
+    return SimpleNamespace(status=status, body=lambda: json.dumps(data).encode(), headers={},
+        url=url, request=SimpleNamespace(method=method, url=url))
 
 
 def page(items, more=False, cursor="0"):
@@ -57,26 +57,34 @@ class TikTokRelationshipTest(unittest.TestCase):
             reason = transport.relationship_dialog_scan("followers", "fixture", scan)
         self.assertEqual(reason, "end_of_list")
         self.assertEqual(scan.rows, {"1": "member1", "2": "member2"})
-        self.assertEqual(scan.result("42", 2, reason)["diagnostics"], {
-            "reason": "end_of_list", "pages": 2, "rawRows": 3, "duplicates": 1})
+        diagnostics = scan.result("42", 2, reason)["diagnostics"]
+        self.assertEqual([diagnostics[k] for k in ("reason", "pages", "rawRows", "duplicates")], ["end_of_list", 2, 3, 1])
+        self.assertGreater(diagnostics["responseBytes"], 0)
         transport.page.wait_for_timeout.assert_not_called()
         transport.page.keyboard.press.assert_called_once_with("Escape")
         transport.page.remove_listener.assert_called_once_with("requestfinished", transport.page.on.call_args.args[1])
         dialog.evaluate.assert_called_once()
 
     def test_rejects_wrong_direction_identity_or_write_method(self):
+        transport = BrowserTransport.__new__(BrowserTransport)
         self.assertIsNone(relationship_response_query(browser_response({}, scene="21"), "fixture", "followers"))
         self.assertIsNone(relationship_response_query(browser_response({}, sec_uid="other"), "fixture", "followers"))
         self.assertIsNone(relationship_response_query(browser_response({}, method="POST"), "fixture", "followers"))
-        for path, method, allowed in (("/api/user/list/", "GET", True), ("/api/user/list/", "POST", False),
+        for path, method, allowed in (("/api/user/list/", "GET", False), ("/api/user/list/", "POST", False),
             ("/api/commit/follow/user/", "GET", False), ("/api/story/view/", "GET", False),
             ("/api/message/mark_read", "GET", False), ("/api/commit/item/digg/", "POST", False)):
             transport_route = Mock()
             transport_route.request = SimpleNamespace(url="https://www.tiktok.com" + path,
                                                      method=method, resource_type="fetch")
-            BrowserTransport.guard(transport_route)
+            transport.guard(transport_route)
             self.assertEqual(transport_route.continue_.called, allowed)
-        transport = BrowserTransport.__new__(BrowserTransport)
+        transport.relationship_scope = ("fixture", "followers")
+        for scene, sec_uid, allowed in (("67", "fixture", True), ("21", "fixture", False), ("67", "other", False)):
+            request = browser_response({}, scene=scene, sec_uid=sec_uid).request
+            request.resource_type = "fetch"
+            route = Mock(request=request)
+            transport.guard(route)
+            self.assertEqual(route.continue_.called, allowed)
         transport.profile_url = "https://www.tiktok.com/@alice"
         transport.page = Mock()
         with self.assertRaisesRegex(RuntimeError, "TIKTOK_READ_GUARD_REJECTED"):
@@ -211,6 +219,22 @@ class TikTokRelationshipTest(unittest.TestCase):
                                  [result["observationId"], other["observationId"], result["observationId"]])
             self.assertEqual([call.args for call in fetcher.call_args_list],
                              [("alice", "followers"), ("alice", "following")])
+
+
+    def test_empty_response_retries_later_without_allowing_a_complete_snapshot(self):
+        scan = RelationshipScan("followers")
+        reason = scan.add_response({}, SimpleNamespace(status=200, headers={}, body=lambda: b""))
+        result = scan.result("42", 1, reason)
+        self.assertEqual(result["diagnostics"]["responseBytes"], 0)
+        self.assertEqual(result["scanStatus"], "partial")
+        scheduler = TikTokRelationships()
+        fetch = Mock(return_value=result)
+        with tempfile.TemporaryDirectory() as root:
+            scheduler.tick(["alice"], fetch, root, 100, Mock())
+            self.assertEqual(scheduler.streams[("alice", "followers")][0], 400)
+            scheduler.tick(["alice"], fetch, root, 101, Mock())
+            scheduler.tick(["alice"], fetch, root, 399, Mock())
+            self.assertEqual(fetch.call_count, 2)
 
 
 if __name__ == "__main__":

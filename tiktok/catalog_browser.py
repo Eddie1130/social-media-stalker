@@ -17,14 +17,18 @@ RELATIONSHIP_LIST = ("https", "www.tiktok.com", "/api/user/list/")
 RELATIONSHIP_DIALOG = '[role="dialog"]:visible'
 
 
-def relationship_response_query(response, sec_uid, kind):
-    parsed = urlparse(response.url)
-    if (parsed.scheme, parsed.netloc, parsed.path) != RELATIONSHIP_LIST or response.request.method != "GET":
+def relationship_request_query(request, sec_uid, kind):
+    parsed = urlparse(request.url)
+    if (parsed.scheme, parsed.netloc, parsed.path) != RELATIONSHIP_LIST or request.method != "GET":
         return None
     query = parse_qs(parsed.query)
     if query.get("secUid") != [sec_uid] or query.get("scene") != [RELATIONSHIP_SCENES[kind]]:
         return None
     return query
+
+
+def relationship_response_query(response, sec_uid, kind):
+    return relationship_request_query(response.request, sec_uid, kind)
 
 
 def scroll_relationship_dialog(dialog):
@@ -133,15 +137,16 @@ class BrowserTransport:
             self.context.on("page", lambda page: page.close() if self.page is not None and page != self.page else None)
             self._reader_contexts.add(self.context)
 
-    @staticmethod
-    def guard(route):
+    def guard(self, route):
         request = route.request
         if getattr(request, "resource_type", None) in ("image", "media", "font"):
             return route.abort()
         parsed = urlparse(request.url)
         path = parsed.path
-        if path == "/api/user/list/" and (parsed.scheme != "https" or parsed.netloc != "www.tiktok.com"):
-            return route.abort()
+        if path == RELATIONSHIP_LIST[2]:
+            scope = getattr(self, "relationship_scope", None)
+            if scope is None or not relationship_request_query(request, *scope):
+                return route.abort()
         api = path.startswith("/api/")
         allowed = (
             "/api/post/item_list/",
@@ -231,6 +236,7 @@ class BrowserTransport:
 
         deadline = time.monotonic() + timeout
         self.page.on("requestfinished", observe)
+        self.relationship_scope = (sec_uid, kind)
         try:
             selector = self.page.locator(f'[data-e2e="{kind}-count"]').first
             selector.click(timeout=3000)
@@ -257,6 +263,7 @@ class BrowserTransport:
         except BrowserTimeout:
             return dialog_reason() or "timeout"
         finally:
+            self.relationship_scope = None
             self.page.remove_listener("requestfinished", observe)
             if dialog.count():
                 self.page.keyboard.press("Escape")

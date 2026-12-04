@@ -25,6 +25,7 @@ from relationship_archive import DAY, KINDS, account_id, save
 PLATFORM_CAP = 5000
 PRIVACY_RECHECK = 7 * DAY
 MAX_PROFILE_BYTES = 4 * 1024 * 1024
+TRANSIENT_RETRY = {"empty_response", "timeout"}
 CURSOR = re.compile(r"[0-9]{1,30}\Z")
 PRIVATE_LIST = re.compile(
     r"(?:this (?:user|account)(?:'s|’s) )?(?:the |this )?(?P<kind>followers?|following) list "
@@ -120,6 +121,8 @@ class RelationshipScan:
         self.pages = self.raw_rows = self.duplicates = 0
         self.rejected_rows = 0
         self.status_code = None
+        self.http_status = None
+        self.response_bytes = None
         self.previous_cursors = ("0", "0")
         self.seen_cursors = set()
         self.retry_after = 0
@@ -142,6 +145,8 @@ class RelationshipScan:
 
     def add_response(self, query, response):
         self.pages += 1
+        self.http_status = response.status
+        self.response_bytes = None
         if response.status == 429:
             value = response.headers.get("retry-after", "60")
             self.retry_after = max(1, min(PRIVACY_RECHECK, profile_stat_count(value) or 60))
@@ -151,10 +156,13 @@ class RelationshipScan:
         if response.status not in (200, 403):
             return "http_rejected"
         try:
-            text = response.text()
-            if not text.strip():
+            body = response.body()
+            self.response_bytes = len(body)
+            if not body.strip():
                 return "empty_response"
-            data = json.loads(text)
+            if self.response_bytes > MAX_PROFILE_BYTES:
+                return "response_budget"
+            data = json.loads(body)
         except (ValueError, TypeError):
             return "invalid_response"
         if not isinstance(data, dict):
@@ -223,6 +231,10 @@ class RelationshipScan:
             diagnostics["rejectedRows"] = self.rejected_rows
         if self.status_code is not None:
             diagnostics["platformStatusCode"] = self.status_code
+        if self.http_status is not None:
+            diagnostics["httpStatus"] = self.http_status
+        if self.response_bytes is not None:
+            diagnostics["responseBytes"] = self.response_bytes
         return {"userId": target, "expected": expected, "rows": self.rows, "profiles": self.profiles,
                 "scanStatus": status, "observationId": uuid4().hex, "retryAfter": self.retry_after,
                 "diagnostics": diagnostics}
@@ -263,10 +275,12 @@ def restore_privacy_rechecks(root, keys, now):
 class TikTokRelationships:
     def __init__(self):
         self.streams = {}
+        self.transient_attempts = {}
 
     def tick(self, names, fetcher, root, now, log):
         keys = {(name, kind) for name in names for kind in KINDS}
         self.streams = {key: value for key, value in self.streams.items() if key in keys}
+        self.transient_attempts = {key: count for key, count in self.transient_attempts.items() if key in keys}
         new = keys - self.streams.keys()
         if new:
             try:
@@ -303,6 +317,12 @@ class TikTokRelationships:
             self.streams[key] = (now + 60, result)
             return True
         delay = PRIVACY_RECHECK if result["scanStatus"] == "privacy_restricted" else DAY
+        if diagnostics.get("reason") in TRANSIENT_RETRY:
+            attempt = self.transient_attempts.get(key, 0)
+            delay = min(3600, 300 * 2 ** attempt)
+            self.transient_attempts[key] = min(4, attempt + 1)
+        else:
+            self.transient_attempts.pop(key, None)
         self.streams[key] = (now + max(delay, result["retryAfter"]), None)
         log("TIKTOK_RELATIONSHIP_SNAPSHOT", name, kind, complete=complete,
             count=len(result["rows"]), expected=result["expected"], scanStatus=result["scanStatus"],
