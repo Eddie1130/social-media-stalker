@@ -166,7 +166,9 @@ try {
   }
   const minQueries=relationship ? normalized.pages.length : enrichment ? normalized.attempted.length : 1;
   const maxQueries=relationship ? 3 : minQueries;
-  if(guard.blockedReadReceipt || (enrichment && guard.blockedWrite) || !Number.isInteger(guard.allowedQuery) ||
+  // installCatalogGuard aborts all non-allowlisted requests (including Instagram's own /accounts/edit/ telemetry POSTs);
+  // keep guard.blockedWrite for diagnostics without failing enrichment on blocked background telemetry.
+  if(guard.blockedReadReceipt || !Number.isInteger(guard.allowedQuery) ||
       guard.allowedQuery<minQueries || guard.allowedQuery>maxQueries) throw Error('CATALOG_GUARD_INVARIANT_FAILED');
   fs.writeFileSync(process.env.IG_CATALOG_RESULT_FILE,JSON.stringify({version:1,...(!enrichment ? {target:config.target} : {}),guard,...normalized}),{mode:0o600,flag:'wx'});
   log('CATALOG_FETCH_SUCCESS',{kind:plan.kind,itemCount:enrichment ? Object.keys(normalized.profiles).length : (normalized.highlights||normalized.media||normalized.posts||normalized.reels||(normalized.post?[normalized.post]:normalized.avatar?[normalized.avatar]:[])).length,guard});

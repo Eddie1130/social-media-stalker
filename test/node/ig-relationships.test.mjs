@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { relationshipPage, relationshipRequest, relationshipProfileRequest, exactRelationshipCount, InstagramRelationships, fetchRelationshipBatch, relationshipObservation } from '../../src/instagram/ig-relationships.mjs';
 import { installCatalogGuard } from '../../src/instagram/catalog-api.mjs';
-import { fetchProfileEnrichmentBatch, InstagramProfileEnrichment, profileEnrichmentDetails, validateEnrichmentPlan } from '../../src/instagram/ig-profile-enrichment.mjs';
+import { classifyEnrichmentFailure, fetchProfileEnrichmentBatch, InstagramProfileEnrichment, profileEnrichmentDetails, validateEnrichmentPlan } from '../../src/instagram/ig-profile-enrichment.mjs';
 
 test('Instagram uses the server cursor and preserves string account IDs', () => {
   const page = relationshipPage({ status: 'ok', users: [{ pk_id: '90071992547409999', username: 'name' }], next_max_id: 'a+/=' });
@@ -224,6 +224,8 @@ test('Instagram permits only requested public-profile reads and rejects replay a
   assert.equal(await request(relationshipProfileRequest('3')), false);
   assert.equal(await request(second), true);
   assert.equal(await request({ ...first, method: 'POST', path: '/api/v1/friendships/create/1/' }), false);
+  assert.equal(await request({ ...first, method: 'POST', path: '/ajax/qm/' }), false);
+  assert.equal(stats.blockedWrite, 4);
   assert.equal(await request({ method: 'GET', path: '/challenge/' }, 'document'), false);
   assert.equal(stats.sessionRedirect, 'CATALOG_SESSION_INVALID_CHECKPOINT_REQUIRED');
   assert.equal(stats.allowedQuery, 2);
@@ -297,4 +299,106 @@ test('Instagram enrichment leaves foreground work alone and persists a privacy-s
   assert.equal(reads, 1);
   assert.deepEqual(log, [['IG_PROFILE_ENRICHMENT', { enrichedToday: 0, attemptedInSession: 1,
     avgDelayMs: 0, tripReason: 'CATALOG_HTTP_429' }]]);
+});
+
+test('Instagram enrichment classifies fetch, validation, state, and SQLite errors with redacted diagnostics', async t => {
+  const now = 1780000000000;
+  const makeRunner = async (overrides = {}) => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ig-profile-diag-'));
+    t.after(() => fs.rm(dir, { recursive: true, force: true }));
+    const log = [];
+    const runner = new InstagramProfileEnrichment({
+      root: dir, stateDir: dir, env: {}, control: { signal: new AbortController().signal },
+      now: () => now, pressure: () => ({ allowHistoricalDiscovery: true }),
+      log: (event, data) => log.push([event, data]),
+      archive: async payload => payload.operation === 'enrichment_candidates' ? [candidate('1')] : { updated: 1 },
+      fetcher: async () => ({ profiles: { 1: profileEnrichmentDetails(publicProfile('1'), candidate('1'), now) },
+        attempted: ['1'], tripReason: null, structureErrors: 0, avgDelayMs: 0 }),
+      ...overrides,
+    });
+    return { dir, log, runner };
+  };
+
+  // 1. Fetch failure with safe catalog code
+  {
+    const { log, runner } = await makeRunner({ fetcher: async () => { throw Error('CATALOG_BOOTSTRAP_BROWSER_OR_NETWORK_ERROR'); } });
+    await runner.tick({ names: ['account'], until: now + 100000 });
+    assert.deepEqual(log, [['IG_PROFILE_ENRICHMENT_FAILED', {
+      stage: 'fetch', reason: 'CATALOG_BOOTSTRAP_BROWSER_OR_NETWORK_ERROR', candidateCount: 1,
+    }]]);
+  }
+
+  // 2. Fetch failure with sensitive free-form text must be redacted
+  {
+    const { log, runner } = await makeRunner({
+      fetcher: async () => { throw Object.assign(Error('failed for @alice at /secret/path https://cdn.example/sig=1'), { code: 'ECONNRESET' }); },
+    });
+    await runner.tick({ names: ['account'], until: now + 100000 });
+    assert.deepEqual(log, [['IG_PROFILE_ENRICHMENT_FAILED', {
+      stage: 'fetch', reason: 'IG_PROFILE_ENRICH_FETCH_ERROR', code: 'ECONNRESET', candidateCount: 1,
+    }]]);
+    assert.equal(JSON.stringify(log).includes('alice'), false);
+    assert.equal(JSON.stringify(log).includes('/secret/path'), false);
+  }
+
+  // 3. Response validation failure
+  {
+    const { log, runner } = await makeRunner({ fetcher: async () => ({ unexpected: true }) });
+    await runner.tick({ names: ['account'], until: now + 100000 });
+    assert.deepEqual(log, [['IG_PROFILE_ENRICHMENT_FAILED', {
+      stage: 'validate', reason: 'IG_PROFILE_ENRICH_RESPONSE_INVALID', candidateCount: 1,
+    }]]);
+  }
+
+  // 4. State restore failure (corrupt JSON)
+  {
+    const { dir, log, runner } = await makeRunner();
+    await fs.mkdir(path.join(dir, 'relationships'), { recursive: true });
+    await fs.writeFile(runner.file, '{broken-json');
+    await runner.tick({ names: ['account'], until: now + 100000 });
+    assert.deepEqual(log, [['IG_PROFILE_ENRICHMENT_FAILED', {
+      stage: 'state_restore', reason: 'IG_PROFILE_ENRICH_STATE_READ_ERROR', errorType: 'SyntaxError',
+    }]]);
+  }
+
+  // 5. State save failure
+  {
+    const { log, runner } = await makeRunner();
+    runner.checkpoint = async () => { throw Object.assign(Error('disk full at /data/watch'), { code: 'ENOSPC' }); };
+    await runner.tick({ names: ['account'], until: now + 100000 });
+    assert.deepEqual(log, [['IG_PROFILE_ENRICHMENT_FAILED', {
+      stage: 'state_save', reason: 'IG_PROFILE_ENRICH_STATE_WRITE_ERROR', code: 'ENOSPC', candidateCount: 1,
+    }]]);
+  }
+
+  // 6. SQLite candidates read failure
+  {
+    const { log, runner } = await makeRunner({
+      archive: async () => { throw Error('IG_RELATIONSHIP_ARCHIVE_FAILED'); },
+    });
+    await runner.tick({ names: ['account'], until: now + 100000 });
+    assert.deepEqual(log, [['IG_PROFILE_ENRICHMENT_FAILED', {
+      stage: 'archive_read', reason: 'IG_RELATIONSHIP_ARCHIVE_FAILED',
+    }]]);
+  }
+
+  // 7. SQLite profile write incomplete
+  {
+    const { log, runner } = await makeRunner({
+      archive: async payload => payload.operation === 'enrichment_candidates' ? [candidate('1')] : { updated: 0 },
+    });
+    await runner.tick({ names: ['account'], until: now + 100000 });
+    assert.deepEqual(log, [
+      ['IG_PROFILE_ENRICHMENT', { enrichedToday: 0, attemptedInSession: 1, avgDelayMs: 0, tripReason: null }],
+      ['IG_PROFILE_ENRICHMENT_FAILED', {
+        stage: 'archive_write', reason: 'IG_PROFILE_ENRICH_ARCHIVE_INCOMPLETE',
+        candidateCount: 1, attemptedInSession: 1, profileCount: 1, updatedCount: 0,
+      }],
+    ]);
+  }
+
+  // 8. Direct helper sanitizes unknown stage and arbitrary codes
+  assert.deepEqual(classifyEnrichmentFailure('bogus', { message: 'token=xyz', code: 'bad code', name: 'CustomError' }, { candidateCount: -1 }), {
+    stage: 'unknown', reason: 'IG_PROFILE_ENRICH_UNEXPECTED_ERROR',
+  });
 });

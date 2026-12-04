@@ -87,6 +87,33 @@ const validState = state => state?.version === 1 && typeof state.day === 'string
   !Array.isArray(state.recent) && Object.entries(state.recent).every(([id, at]) => candidateId(id) && isCount(at));
 const localDay = now => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Hong_Kong', year: 'numeric',
   month: '2-digit', day: '2-digit' }).format(now);
+const SAFE_ERROR_REASON = /^(?:CATALOG|IG_PROFILE_ENRICH|IG_RELATIONSHIP|RELATIONSHIP)_[A-Z0-9_]{1,80}$/;
+const SAFE_ERROR_CODE = /^[A-Z][A-Z0-9_]{1,39}$/;
+const SAFE_ERROR_TYPES = new Set(['SyntaxError', 'TypeError', 'RangeError', 'AbortError', 'TimeoutError']);
+const STAGE_FALLBACK_REASON = {
+  state_restore: 'IG_PROFILE_ENRICH_STATE_READ_ERROR',
+  archive_read: 'IG_PROFILE_ENRICH_ARCHIVE_READ_ERROR',
+  state_save: 'IG_PROFILE_ENRICH_STATE_WRITE_ERROR',
+  fetch: 'IG_PROFILE_ENRICH_FETCH_ERROR',
+  validate: 'IG_PROFILE_ENRICH_RESPONSE_INVALID',
+  archive_write: 'IG_PROFILE_ENRICH_ARCHIVE_WRITE_ERROR',
+};
+
+export function classifyEnrichmentFailure(stage, error, meta = {}) {
+  const safeStage = Object.hasOwn(STAGE_FALLBACK_REASON, stage) ? stage : 'unknown';
+  const rawMessage = typeof error?.message === 'string' ? error.message : '';
+  const knownReason = SAFE_ERROR_REASON.test(rawMessage);
+  const reason = knownReason ? rawMessage : (STAGE_FALLBACK_REASON[safeStage] || 'IG_PROFILE_ENRICH_UNEXPECTED_ERROR');
+  const details = { stage: safeStage, reason };
+  if (typeof error?.code === 'string' && SAFE_ERROR_CODE.test(error.code)) details.code = error.code;
+  if (!knownReason && typeof error?.name === 'string' && SAFE_ERROR_TYPES.has(error.name)) {
+    details.errorType = error.name;
+  }
+  for (const key of ['candidateCount', 'attemptedInSession', 'profileCount', 'updatedCount']) {
+    if (isCount(meta[key])) details[key] = meta[key];
+  }
+  return details;
+}
 
 export class InstagramProfileEnrichment {
   constructor({ root, stateDir, env, control, log, fetcher = fetchCatalog, archive = relationshipArchive,
@@ -124,6 +151,8 @@ export class InstagramProfileEnrichment {
       !yieldToManual() && this.pressure({ env: this.env, now: this.now() }).allowHistoricalDiscovery;
     if (now < this.next || !names.length || !eligible()) return;
     this.next = now + MINUTE_MS;
+    let stage = 'state_restore';
+    const meta = {};
     try {
       const state = await this.restore();
       if (state.cooldownUntil > now) { this.next = state.cooldownUntil; return; }
@@ -132,9 +161,10 @@ export class InstagramProfileEnrichment {
       const limit = Math.min(this.batchSize, this.dailyLimit - state.attemptedToday);
       if (limit <= 0) { this.next = now + 5 * MINUTE_MS; return; }
       for (const [id, at] of Object.entries(state.recent)) if (now - at >= DAY_MS) delete state.recent[id];
+      stage = 'archive_read';
       const rows = await this.archive({ operation: 'enrichment_candidates', root: this.root, platform: 'instagram',
         names, fresh_after: Math.floor((now - this.ttlMs) / 1000), limit, excluded_ids: Object.keys(state.recent) }, this.control.signal);
-      if (!Array.isArray(rows)) throw Error('IG_PROFILE_ENRICH_RESPONSE_INVALID');
+      if (!Array.isArray(rows)) throw Error('IG_PROFILE_ENRICH_CANDIDATES_INVALID');
       const seen = new Set();
       const candidates = rows.filter(row => {
         if (!validCandidate(row) || seen.has(row.id) || Object.hasOwn(state.recent, row.id)) return false;
@@ -142,9 +172,11 @@ export class InstagramProfileEnrichment {
         return true;
       }).slice(0, limit);
       if (!candidates.length) { this.next = now + 5 * MINUTE_MS; return; }
+      meta.candidateCount = candidates.length;
       if (!eligible()) return;
 
       // Reserve the budget before opening Chromium so an interrupted batch cannot reset the daily cap.
+      stage = 'state_save';
       state.attemptedToday += candidates.length;
       await this.checkpoint(state);
       const preference = new AbortController();
@@ -156,12 +188,14 @@ export class InstagramProfileEnrichment {
         preference.abort();
       }, 1000);
       let result;
+      stage = 'fetch';
       try {
         if (!eligible()) throw Error('IG_PROFILE_ENRICH_YIELDED');
         result = await this.fetcher({ kind: 'profile-enrich', candidates, deadline, delayMs: this.delay,
           structureErrors: state.structureErrors }, { signal, onChild: this.control.onChild, env: this.env });
       } catch (error) {
         if (breakerReason(error?.message)) {
+          stage = 'state_save';
           state.cooldownUntil = this.now() + this.cooldownMs;
           state.structureErrors = 0;
           await this.checkpoint(state);
@@ -174,7 +208,9 @@ export class InstagramProfileEnrichment {
         throw error;
       } finally { clearInterval(poll); }
 
+      stage = 'validate';
       validateEnrichmentResult(result, candidates);
+      meta.attemptedInSession = result.attempted.length;
       state.attemptedToday -= candidates.length - result.attempted.length;
       for (const id of result.attempted) state.recent[id] = this.now();
       state.structureErrors = result.tripReason ? 0 : result.structureErrors;
@@ -184,13 +220,18 @@ export class InstagramProfileEnrichment {
         this.next = state.cooldownUntil;
       }
       // Store the breaker before the profile write so a SQLite error cannot discard the cooldown.
+      stage = 'state_save';
       await this.checkpoint(state);
       try {
         const profiles = Object.values(result.profiles);
         if (profiles.length) {
+          meta.profileCount = profiles.length;
+          stage = 'archive_write';
           const saved = await this.archive({ operation: 'profiles', root: this.root, platform: 'instagram',
             profiles: result.profiles }, this.control.signal);
+          if (isCount(saved?.updated)) meta.updatedCount = saved.updated;
           if (saved?.updated !== profiles.length) throw Error('IG_PROFILE_ENRICH_ARCHIVE_INCOMPLETE');
+          stage = 'state_save';
           state.enrichedToday += profiles.filter(profile => profile.is_private === false).length;
           await this.checkpoint(state);
         }
@@ -198,10 +239,10 @@ export class InstagramProfileEnrichment {
         this.log('IG_PROFILE_ENRICHMENT', { enrichedToday: state.enrichedToday,
           attemptedInSession: result.attempted.length, avgDelayMs: result.avgDelayMs, tripReason: result.tripReason });
       }
-    } catch {
+    } catch (error) {
       if (!this.control.signal.aborted) {
         this.next = Math.max(this.next, now + 5 * MINUTE_MS);
-        this.log('IG_PROFILE_ENRICHMENT_FAILED', { reason: 'IG_PROFILE_ENRICH_STATE_OR_ARCHIVE_ERROR' });
+        this.log('IG_PROFILE_ENRICHMENT_FAILED', classifyEnrichmentFailure(stage, error, meta));
       }
     }
   }

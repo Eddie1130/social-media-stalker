@@ -98,7 +98,7 @@ export class Issues {
   }
   clearRelationshipAlerts() {
     for (const key of Object.keys(this.state)) {
-      if (/^(?:target:[^:]+:)?event:IG_RELATIONSHIP_(?:FETCH|ARCHIVE)_FAILED$/.test(key)) {
+      if (/^(?:target:[^:]+:)?event:(?:IG_RELATIONSHIP_(?:FETCH|ARCHIVE)_FAILED|IG_PROFILE_ENRICHMENT_FAILED)$/.test(key)) {
         this.resolve(key, { notify: false });
       }
     }
@@ -116,7 +116,8 @@ export function staleReason(health, now = Date.now()) {
 }
 export function eventIssue(row) {
   const event = row?.event;
-  if (event === 'IG_RELATIONSHIP_FETCH_FAILED' || event === 'IG_RELATIONSHIP_ARCHIVE_FAILED') return null;
+  if (event === 'IG_RELATIONSHIP_FETCH_FAILED' || event === 'IG_RELATIONSHIP_ARCHIVE_FAILED' ||
+      event === 'IG_PROFILE_ENRICHMENT_FAILED') return null;
   if (event === 'WATCH_TARGET_FAILED') return ['target-runtime', row.reason || 'TARGET_RUNTIME_ERROR'];
   if (event === 'SHARED_SESSION_INVALID') return ['shared-session', row.checkpoint === true ? checkpointAlertReason : 'SESSION_INVALID_RELOGIN_REQUIRED'];
   if (event === 'CATALOG_CHECK_FAILED') return [`catalog-fetch:${safe(row.scope || row.group)}`, row.reason || 'CATALOG_FETCH_FAILED'];

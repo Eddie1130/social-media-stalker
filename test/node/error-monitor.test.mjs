@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Issues } from '../../src/shared/error-monitor.mjs';
+import { Issues, eventIssue } from '../../src/shared/error-monitor.mjs';
 
 function fixture(t) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ig-issues-'));
@@ -68,4 +68,14 @@ test('read-receipt guard invariant failures always alert immediately',t=>{
   const f=fixture(t),issues=f.restart();
   for(const [key,reason] of [['fetch','CRITICAL_GUARD_INVARIANT_FAILURE:exit=10'],['catalog-fetch:posts','CATALOG_GUARD_INVARIANT_FAILED'],['fetch','TARGET_GUARD_INVARIANT_FAILED']])issues.fail(key,reason);
   assert.equal(f.events().length,3);
+});
+
+test('background IG profile enrichment failures do not become unclassified health issues and legacy alerts clear silently',t=>{
+  assert.equal(eventIssue({event:'IG_PROFILE_ENRICHMENT_FAILED',stage:'fetch',reason:'CATALOG_FETCH_TIMEOUT'}),null);
+  const f=fixture(t),issues=f.restart();
+  issues.fail('event:IG_PROFILE_ENRICHMENT_FAILED','UNCLASSIFIED_ERROR_EVENT');
+  assert.equal(issues.activeCount(),1);assert.equal(f.events().length,1);
+  issues.clearRelationshipAlerts();
+  assert.equal(issues.activeCount(),0);
+  assert.equal(f.events().length,1);
 });

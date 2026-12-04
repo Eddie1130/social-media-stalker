@@ -129,7 +129,7 @@ flowchart TD
 `ig-watch` 在啟用 `IG_RELATIONSHIPS_ENABLED=1`（預設開啟）時，會沿用已登入的 Chromium 瀏覽器，針對已訂閱帳號分頁掃描 `followers` 與 `following` 名單（每批最多 3 頁並透過 GraphQL 核對官方總數），完成一輪後約 24 小時再執行下一輪，透過 [`shared/relationship_archive.py`](../../shared/relationship_archive.py) 寫入 `downloads/relationships/instagram.sqlite3`。
 
 - 列表會保存顯示名稱、頭像與帳號旗標。正常結束但有重複及缺口時可對兩個方向補掃，`IG_RELATIONSHIP_RECHECK_MAX_COUNT` 預設 3,000 人，`IG_RELATIONSHIP_RECHECK_DELAY_MS` 預設 30 秒。`IG_RELATIONSHIP_FOLLOWING_ORDER_ENABLED=1` 可試用時間排序，預設關閉。聯集達標時為準完整快照。掃描截斷或出錯時保留部分快照與診斷。
-- `IG_PROFILE_ENRICH_ENABLED=1` 在前景排程空檔補查明確公開的成員，依互追、追蹤中、追蹤者排序。`IG_PROFILE_ENRICH_BATCH_SIZE`、`IG_PROFILE_ENRICH_DELAY_MS`、`IG_PROFILE_ENRICH_DAILY_LIMIT`、`IG_PROFILE_ENRICH_TTL_DAYS` 預設分別為 20、8,000 毫秒、400 次和 30 天。遇限流、登入異常或連續結構異常時，依 `IG_PROFILE_ENRICH_COOLDOWN_MINUTES`（預設 360 分鐘）持久化冷卻。以 `IG_PROFILE_ENRICHMENT` 日誌觀察請求量與熔斷原因。
+- `IG_PROFILE_ENRICH_ENABLED=1` 在前景排程空檔補查明確公開的成員，依互追、追蹤中、追蹤者排序。`IG_PROFILE_ENRICH_BATCH_SIZE`、`IG_PROFILE_ENRICH_DELAY_MS`、`IG_PROFILE_ENRICH_DAILY_LIMIT`、`IG_PROFILE_ENRICH_TTL_DAYS` 預設分別為 20、8,000 毫秒、400 次和 30 天。遇限流、登入異常或連續結構異常時，依 `IG_PROFILE_ENRICH_COOLDOWN_MINUTES`（預設 360 分鐘）持久化冷卻。以 `IG_PROFILE_ENRICHMENT` 日誌觀察請求量與熔斷原因；若背景補查異常，會於 `IG_PROFILE_ENRICHMENT_FAILED` 依階段（`state_restore`／`archive_read`／`state_save`／`fetch`／`validate`／`archive_write`）輸出經遮罩的錯誤碼與統計，且不影響主監控健康狀態。
 - `catalog-{id}.json` 與監控健康資料保存官方貼文計數。主網格、Reels 獨有貼文及來源未知的舊貼文分開統計，Telegram 狀態顯示同口徑參考數。
 - 欲暫停 Instagram 追蹤關係收集，於 `.env` 設定 `IG_RELATIONSHIPS_ENABLED=0` 並重建 `ig-watch`。
 

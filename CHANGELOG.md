@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-04｜修正 IG 公開帳號詳情補查守衛誤判、階段錯誤分類與監控隔離
+
+- **修正 `profile-enrich` 守衛誤判背景遙測 POST 導致每次必敗**：於 `src/instagram/fetch-catalog.mjs` 移除 `profile-enrich` 獨有的 `guard.blockedWrite` 失敗判定（與其他 `catalog` 查詢及 `fetch-story.mjs` 一致），解決載入 `/accounts/edit/` 時 Instagram 內嵌腳本固定發出 `POST /ajax/qm/` 雖已遭 `installCatalogGuard` 正常攔截卻被誤判為 `CATALOG_GUARD_INVARIANT_FAILED` 的問題；所有未白名單化的非 GET／HEAD 請求仍由 `installCatalogGuard` 嚴格 `abort` 並持續計入 `guard.blockedWrite`，`blockedReadReceipt` 與 `allowedQuery` 範圍不變量維持 fail-closed。
+- **細分補查失敗階段與遮罩診斷資訊**：於 `src/instagram/ig-profile-enrichment.mjs` 新增 `classifyEnrichmentFailure()` 並逐段追蹤 `state_restore`、`archive_read`、`state_save`、`fetch`、`validate` 與 `archive_write`，取代原先吞掉例外的單一 `IG_PROFILE_ENRICH_STATE_OR_ARCHIVE_ERROR`，僅保留白名單安全錯誤碼、系統錯誤碼、內建錯誤型別及純數字計數，不輸出帳號、ID、URL、路徑或原始 payload。
+- **隔離背景補查事件以免誤觸主監控 unhealthy 與全域廣播**：於 `src/shared/error-monitor.mjs` 將 `IG_PROFILE_ENRICHMENT_FAILED` 納入 `eventIssue()` 略過清單（比照 `IG_RELATIONSHIP_FETCH_FAILED`／`IG_RELATIONSHIP_ARCHIVE_FAILED`），並擴充 `clearRelationshipAlerts()` 於重啟時靜默清除殘留的 `event:IG_PROFILE_ENRICHMENT_FAILED`，避免次要背景補查失敗將 `ig-watch` 主容器卡成 `unhealthy` 或因無帳號欄位觸發全域警報廣播；同步更新 `test/node/ig-relationships.test.mjs`、`test/node/error-monitor.test.mjs` 與 `docs/operations/instagram.md`。
+
 ## 2026-12-04｜補齊 X 關係成員 `relationship_counts` 與 `tweet_counts` 解析
 
 - **補齊 X 2026 GraphQL 關係成員計數欄位**：於 `x_worker/x_relationships.py` 的 `profile_fields()` 新增解析 `relationship_counts.followers`、`relationship_counts.following` 與 `tweet_counts.tweets`（優先於舊版 `legacy`／`public_metrics`），解決現行 X `Followers`/`Following` GraphQL 移除 `legacy` 物件後導致成員 `followers`、`following`、`posts` 無法寫入 `member_profiles` 的問題；同步新增 `test/python/test_x_relationships.py` 單元測試。
