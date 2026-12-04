@@ -26,6 +26,8 @@ PLATFORM_CAP = 5000
 PRIVACY_RECHECK = 7 * DAY
 MAX_PROFILE_BYTES = 4 * 1024 * 1024
 TRANSIENT_RETRY = {"empty_response", "timeout"}
+TIKTOK_NEAR_COMPLETE_RATIO = 0.95
+DEFAULT_COOLDOWN_SECONDS = 180
 CURSOR = re.compile(r"[0-9]{1,30}\Z")
 PRIVATE_LIST = re.compile(
     r"(?:this (?:user|account)(?:'s|’s) )?(?:the |this )?(?P<kind>followers?|following) list "
@@ -309,9 +311,11 @@ def restore_privacy_rechecks(root, keys, now):
 
 
 class TikTokRelationships:
-    def __init__(self):
+    def __init__(self, cooldown_seconds=0):
         self.streams = {}
         self.transient_attempts = {}
+        self.cooldown_seconds = max(0, int(cooldown_seconds))
+        self.cooldown_until = 0
 
     def tick(self, names, fetcher, root, now, log):
         keys = {(name, kind) for name in names for kind in KINDS}
@@ -330,6 +334,8 @@ class TikTokRelationships:
         key, (due, result) = min(self.streams.items(), key=lambda item: (item[1][0], item[0]))
         if due > now:
             return False
+        if result is None and now < self.cooldown_until:
+            return False
         name, kind = key
         if result is None:
             try:
@@ -341,12 +347,15 @@ class TikTokRelationships:
                     exception=diagnostic.get("exception"), networkError=diagnostic.get("networkError"),
                     frames=diagnostic.get("frames", [])[-5:])
                 self.streams[key] = (now + max(DAY, getattr(error, "retry_after", 0) or 0), None)
+                if self.cooldown_seconds > 0:
+                    self.cooldown_until = max(self.cooldown_until, now + min(60, self.cooldown_seconds))
                 return True
         diagnostics = result["diagnostics"]
         try:
             complete = save(root, "tiktok", name, kind, result["userId"], result["expected"],
                             result["rows"], diagnostics=diagnostics, profiles=result["profiles"],
                             observation_id=result["observationId"], scan_status=result["scanStatus"],
+                            near_complete_ratio=TIKTOK_NEAR_COMPLETE_RATIO,
                             near_complete_only=diagnostics.get("expectedApproximate", False))
         except (OSError, ValueError, sqlite3.Error):
             log("TIKTOK_RELATIONSHIP_ARCHIVE_FAILED", name, kind)
@@ -360,6 +369,13 @@ class TikTokRelationships:
         else:
             self.transient_attempts.pop(key, None)
         self.streams[key] = (now + max(delay, result["retryAfter"]), None)
+        if self.cooldown_seconds > 0:
+            heavy = (
+                diagnostics.get("pages", 0) > 1
+                or diagnostics.get("reason") in (*TRANSIENT_RETRY, "rate_limited")
+            )
+            breather = max(self.cooldown_seconds, result["retryAfter"]) if heavy else min(30, self.cooldown_seconds)
+            self.cooldown_until = max(self.cooldown_until, now + breather)
         log("TIKTOK_RELATIONSHIP_SNAPSHOT", name, kind, complete=complete,
             count=len(result["rows"]), expected=result["expected"], scanStatus=result["scanStatus"],
             **diagnostics)

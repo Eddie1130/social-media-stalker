@@ -341,6 +341,62 @@ class TikTokRelationshipTest(unittest.TestCase):
         self.assertEqual(result["diagnostics"]["unavailableRows"], 1)
         self.assertNotIn("rejectedRows", result["diagnostics"])
 
+    def test_session_provider_parks_before_relationship_scan_and_restores_guard(self):
+        from catalog_worker import SessionProvider
+
+        browser = Mock()
+        browser.select_anonymous.return_value = False
+        session = SessionProvider()
+        session.browser = browser
+        session.name = "alice"
+        session.opened_at = 10**12
+        calls = []
+        browser.park.side_effect = lambda: calls.append("park")
+        browser.navigate.side_effect = lambda name: calls.append(("navigate", name))
+
+        def fake_fetch(_req, transport):
+            calls.append(("fetch", transport.allow_relationship_assets))
+            return {"diagnostics": {"reason": "end_of_list"}}
+
+        with patch("catalog_worker.cookies", return_value={"sessionid": "private"}), patch(
+            "catalog_provider.fetch_page", side_effect=fake_fetch
+        ):
+            session._query("alice", "followers")
+        self.assertEqual(calls, ["park", ("navigate", "alice"), ("fetch", True), "park"])
+        self.assertFalse(browser.allow_relationship_assets)
+        self.assertIsNone(session.name)
+
+    def test_global_cooldown_and_tiktok_near_complete_ratio_for_exhausted_list(self):
+        def exhausted_scan():
+            scan = RelationshipScan("followers")
+            items = [member(i) for i in range(1, 98)] + [{"user": {"id": "0", "uniqueId": ""}}]
+            reason = scan.add_response({}, browser_response(page(items)))
+            return scan.result("42", 100, reason)
+
+        empty_scan = RelationshipScan("following")
+        empty_reason = empty_scan.add_response({}, SimpleNamespace(status=200, headers={}, body=lambda: b""))
+        empty_result = empty_scan.result("42", 10, empty_reason)
+
+        with tempfile.TemporaryDirectory() as root:
+            scheduler = TikTokRelationships(cooldown_seconds=180)
+            log = Mock()
+            fetcher = Mock(side_effect=[exhausted_scan(), empty_result, exhausted_scan()])
+            # First scan is 1-page exhausted (97/100 = 97% >= 95% TikTok near_complete threshold).
+            self.assertTrue(scheduler.tick(["alice"], fetcher, root, 1000, log))
+            path = (Path(root) / "relationships/tiktok.sqlite3").as_uri()
+            with closing(sqlite3.connect(path + "?mode=ro", uri=True)) as db:
+                self.assertEqual(
+                    db.execute("SELECT complete, completeness FROM snapshots ORDER BY id").fetchall(),
+                    [(1, "near_complete")],
+                )
+            # Short 30s breather after single-page exhausted scan.
+            self.assertFalse(scheduler.tick(["alice"], fetcher, root, 1020, log))
+            # Next direction hits empty_response -> triggers full 180s global cooldown across streams.
+            self.assertTrue(scheduler.tick(["alice"], fetcher, root, 1030, log))
+            self.assertFalse(scheduler.tick(["alice", "bob"], fetcher, root, 1200, log))
+            self.assertTrue(scheduler.tick(["alice", "bob"], fetcher, root, 1210, log))
+            self.assertEqual(fetcher.call_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

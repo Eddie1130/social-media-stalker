@@ -45,7 +45,7 @@ class BrowserWorker:
         return rid
     def __call__(self,name,kind,cursor='0',item_id=None):
         rid=self.submit(name,kind,cursor,item_id)
-        effective_timeout=max(self.timeout,240) if kind in ('followers','following') else self.timeout
+        effective_timeout=max(self.timeout,510) if kind in ('followers','following') else self.timeout
         deadline=time.monotonic()+effective_timeout
         try:
             while time.monotonic()<deadline:

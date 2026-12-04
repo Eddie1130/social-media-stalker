@@ -3,9 +3,9 @@
 ## 2026-12-04｜修復 TikTok 關係對話框空本文、多頁捲動與私密清單識別
 
 - **定位並解決 HTTP 200 空本文根因**：於 `tiktok/catalog_browser.py`、`tiktok/catalog_regular_browser.py` 與 `tiktok/catalog_worker.py` 在關係掃描期間（`allow_relationship_assets=True`）強制乾淨重載目標頁，僅放行 `image`、`font` 與頁面初始化所需的白名單唯讀 GET 預載（`/api/post/item_list/` 及預熱期 `/api/user/list/`，以利前端刷新 `X-Ms-Token`，進入對話框掃描後仍嚴格隔離方向與 `secUid`，全程封鎖 `media`、所有非 GET 與非白名單 `/api/*`），掃描結束立即重置並 `park()`。
-- **修復多頁捲動、重複游標與刪除帳號佔位處理**：升級 `scroll_relationship_dialog()` 透過最後一筆成員 `scrollIntoView`、派發 `scroll` 事件、1.2 秒溫和捲動節流與真實滑鼠滾輪穩定觸發後續分頁；於 `tiktok/catalog_relationships.py` 新增 `seen_requested_cursors` 冪等略過前端連發的同游標重複請求、容忍回應中 `maxCursor: null`、區分 TikTok 官方刪除／不可用佔位項（`id="0", uniqueId=""`，記為 `unavailableRows` 不誤殺完成狀態），並將 `relationship_dialog_scan` 預設時間預算提升至 150 秒（`tiktok/catalog_query.py` 關係查詢逾時至少 240 秒）。
+- **修復多頁捲動、重複游標、跨掃描冷卻與重載卡死**：升級 `scroll_relationship_dialog()` 透過最後一筆成員 `scrollIntoView`、派發 `scroll` 事件、1.2 秒溫和捲動節流與真實滑鼠滾輪穩定觸發後續分頁；於 `tiktok/catalog_browser.py` 將點擊與單頁等候放寬至 20 秒（含未就緒 DOM 重捲與 6s/13s 兩次補捲）、掃描時間預算提升至 420 秒（`tiktok/catalog_query.py` 關係查詢上限 510 秒）；於 `tiktok/catalog_worker.py` 在進入關係掃描前一律先 `park()` 換開乾淨分頁避免同／跨頁重載卡死 `Page.goto` 120 秒；於 `tiktok/catalog_relationships.py` 新增 `seen_requested_cursors` 冪等略過重複游標、容忍 `maxCursor: null`、將官方刪除佔位項（`id="0", uniqueId=""`）記為 `unavailableRows`、為 TikTok 完整翻完清單（`end_of_list` 且零錯誤）套用 `near_complete_ratio=0.95` 以啟用異動追蹤，並新增跨方向全域冷卻（`TIKTOK_RELATIONSHIPS_COOLDOWN_SECONDS=180`）防止背靠背掃描觸發 TikTok 軟限流。
 - **修復嵌套彈窗與官方私密碼辨識**：於 `catalog_relationships.py` 直接將 TikTok 隱私限制碼 `statusCode=10222` 判為 `privacy_restricted`，並修正 `dialog_reason()` 支援 TikTok 嵌套雙 `[role="dialog"]`（`count > 0`），放寬 `platform_cap` 上限容差。
-- **測試與文件**：於 `test/python/test_tiktok_relationships.py` 補齊 `10222` 私密碼、重複游標、`maxCursor=None`、`allow_relationship_assets` 與嵌套彈窗測試，同步更新 `docs/operations/tiktok-catalog.md`。
+- **測試與文件**：於 `test/python/test_tiktok_relationships.py` 補齊 `10222` 私密碼、重複游標、`maxCursor=None`、`allow_relationship_assets`、嵌套彈窗、`SessionProvider` 前置 `park()`、全域冷卻與 `near_complete` 覆蓋率測試，同步更新 `docs/operations/tiktok-catalog.md`。
 
 ## 2026-12-04｜TikTok 關係掃描等待個人頁初始化
 

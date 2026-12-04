@@ -18,7 +18,7 @@ import threading
 import time
 import traceback
 
-from catalog_relationships import TikTokRelationships
+from catalog_relationships import DEFAULT_COOLDOWN_SECONDS, TikTokRelationships
 from catalog_errors import classify_failure, safe_diagnostic, sqlite_busy
 from catalog_metrics import record, snapshot as metrics_snapshot
 from catalog_provider import POST_REQUEST_GAP_MS, identifier, media_url
@@ -213,6 +213,9 @@ class SessionProvider:
                         Path(os.getenv("TIKTOK_CATALOG_PROFILE", "/data/catalog-profile")),
                         session_cookies,
                     )
+                if relationship and not switched and self.name is not None:
+                    self.browser.park()
+                    self.name = None
                 if switched or self.name != name or kind == "profile" or relationship:
                     self.name = None
                     self.browser.navigate(name)
@@ -1372,7 +1375,8 @@ def main():
         fetcher=session,
     )
 
-    catalog.relationships = TikTokRelationships()
+    cooldown_seconds = int(os.getenv("TIKTOK_RELATIONSHIPS_COOLDOWN_SECONDS", str(DEFAULT_COOLDOWN_SECONDS)))
+    catalog.relationships = TikTokRelationships(cooldown_seconds=max(0, min(3600, cooldown_seconds)))
     catalog.coordinator = ArchiveCoordinator(catalog, STOP)
     session.pump = lambda: catalog.coordinator.pump(catalog.read_settings())
 
