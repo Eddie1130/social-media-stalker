@@ -100,7 +100,11 @@ def relationship_member(row):
 def response_cursors(data, query=False):
     cursors = []
     for key, alias in (("minCursor", "min_cursor"), ("maxCursor", "max_cursor")):
-        value = data.get(key, data.get(alias, ["0"] if query else "0"))
+        value = data.get(key)
+        if value is None:
+            value = data.get(alias)
+        if value is None:
+            value = ["0"] if query else "0"
         if query:
             if not isinstance(value, list) or len(value) != 1:
                 return None
@@ -125,6 +129,7 @@ class RelationshipScan:
         self.response_bytes = None
         self.previous_cursors = ("0", "0")
         self.seen_cursors = set()
+        self.seen_requested_cursors = set()
         self.retry_after = 0
 
     def dialog_reason(self, text, *, allow_privacy=True):
@@ -170,16 +175,25 @@ class RelationshipScan:
         status = str(data.get("statusCode", data.get("status_code")))
         if status == "10102":
             return "login_required"
+        if status == "10222":
+            self.status_code = 10222
+            return "privacy_restricted"
         if status != "0" or response.status != 200:
             if re.fullmatch(r"[0-9]{1,6}", status):
                 self.status_code = int(status)
             message = data.get("statusMsg") or data.get("status_msg") or data.get("statusMessage")
             return self.dialog_reason(message) or ("response_rejected" if response.status == 200 else "http_rejected")
         requested = response_cursors(query, query=True)
-        if requested is None or (self.pages == 1 and requested != ("0", "0")):
+        if requested is None:
+            return "cursor_mismatch"
+        if requested in self.seen_requested_cursors:
+            self.pages -= 1
+            return "duplicate_request"
+        if self.pages == 1 and requested != ("0", "0"):
             return "cursor_mismatch"
         if self.pages > 1 and not (set(requested) & (set(self.previous_cursors) - {"0"})):
             return "cursor_mismatch"
+        self.seen_requested_cursors.add(requested)
         more = data.get("hasMore", data.get("has_more"))
         items = data.get("userList", data.get("user_list"))
         if type(more) not in (bool, int) or more not in (0, 1) or not isinstance(items, list):
@@ -219,7 +233,8 @@ class RelationshipScan:
     def result(self, target, expected, reason):
         if reason == "end_of_list" and self.rejected_rows:
             reason = "invalid_member"
-        if reason == "end_of_list" and self.raw_rows == PLATFORM_CAP and len(self.rows) < expected:
+        cap_floor = max(1, PLATFORM_CAP - min(100, PLATFORM_CAP // 20))
+        if reason == "end_of_list" and self.raw_rows >= cap_floor and len(self.rows) < expected:
             reason = "platform_cap"
         if reason == "end_of_list" and expected > 0 and not self.rows:
             reason = "empty_list"

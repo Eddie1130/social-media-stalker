@@ -196,13 +196,16 @@ class SessionProvider:
             if self.browser and self.max_age and time.monotonic() - self.opened_at >= self.max_age:
                 self.close()
             if self.browser is None:
+                extra = {"allow_relationship_assets": True} if relationship else {}
                 self.browser = RegularBrowserTransport(
-                    name, session_cookies, anonymous=anonymous, allow_post_list=allow_post_list
+                    name, session_cookies, anonymous=anonymous, allow_post_list=allow_post_list,
+                    **extra,
                 )
                 self.name = name
                 self.opened_at = time.monotonic()
             else:
                 self.browser.allow_post_list = allow_post_list
+                self.browser.allow_relationship_assets = relationship
                 self.browser.resume()
                 switched = self.browser.select_anonymous(anonymous)
                 if switched and not anonymous:
@@ -210,7 +213,7 @@ class SessionProvider:
                         Path(os.getenv("TIKTOK_CATALOG_PROFILE", "/data/catalog-profile")),
                         session_cookies,
                     )
-                if switched or self.name != name or kind == "profile":
+                if switched or self.name != name or kind == "profile" or relationship:
                     self.name = None
                     self.browser.navigate(name)
                     self.name = name
@@ -256,6 +259,7 @@ class SessionProvider:
                     self.close()
                 else:
                     try:
+                        self.browser.allow_relationship_assets = False
                         if relationship:
                             self.browser.park()
                             self.name = None

@@ -20,12 +20,13 @@ RELATIONSHIP_HYDRATION_MS = 7000
 
 
 class RegularBrowserTransport(BrowserTransport):
-    def __init__(self, name, cookies, anonymous=False, *, allow_post_list=True):
+    def __init__(self, name, cookies, anonymous=False, *, allow_post_list=True, allow_relationship_assets=False):
         self.chrome = self.display = self.remote = self.lifecycle = self.cache = None
         self.lease = None
         self.owned_singletons = {}
         self.anonymous = anonymous
         self.allow_post_list = allow_post_list
+        self.allow_relationship_assets = allow_relationship_assets
         self.post_list_token = None
         self.authenticated_context = self.anonymous_context = None
         super().__init__(name, cookies)

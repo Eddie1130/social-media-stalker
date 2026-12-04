@@ -250,6 +250,61 @@ class TikTokRelationshipTest(unittest.TestCase):
             scheduler.tick(["alice"], fetch, root, 399, Mock())
             self.assertEqual(fetch.call_count, 2)
 
+    def test_status_10222_is_classified_as_privacy_restricted_without_dialog_text(self):
+        scan = RelationshipScan("following")
+        reason = scan.add_response({}, browser_response({"statusCode": 10222, "statusMsg": ""}, scene="21"))
+        result = scan.result("42", 82, reason)
+        self.assertEqual(reason, "privacy_restricted")
+        self.assertEqual(result["scanStatus"], "privacy_restricted")
+        self.assertEqual(result["diagnostics"]["platformStatusCode"], 10222)
+
+    def test_duplicate_requested_cursor_and_null_max_cursor_continue_pagination(self):
+        first_data = {"statusCode": 0, "userList": [member(1)], "hasMore": True, "minCursor": 20, "maxCursor": None}
+        second_data = {"statusCode": 0, "userList": [member(2)], "hasMore": True, "minCursor": 40, "maxCursor": None}
+        third_data = {"statusCode": 0, "userList": [member(3)], "hasMore": False, "minCursor": 0, "maxCursor": None}
+        scan = RelationshipScan("followers")
+        self.assertIsNone(scan.add_response({"minCursor": ["0"], "maxCursor": ["0"]}, browser_response(first_data)))
+        self.assertIsNone(scan.add_response({"minCursor": ["20"], "maxCursor": ["0"]}, browser_response(second_data, cursor="20")))
+        # Duplicate in-flight response for the same cursor must be ignored idempotently.
+        self.assertEqual(
+            scan.add_response({"minCursor": ["20"], "maxCursor": ["0"]}, browser_response(second_data, cursor="20")),
+            "duplicate_request",
+        )
+        reason = scan.add_response({"minCursor": ["40"], "maxCursor": ["0"]}, browser_response(third_data, cursor="40"))
+        result = scan.result("42", 3, reason)
+        self.assertEqual(reason, "end_of_list")
+        self.assertEqual(result["scanStatus"], "exhausted")
+        self.assertEqual(result["rows"], {"1": "member1", "2": "member2", "3": "member3"})
+        self.assertEqual(result["diagnostics"]["pages"], 3)
+        self.assertEqual(result["diagnostics"]["rawRows"], 3)
+
+    def test_relationship_assets_guard_and_nested_dialogs_and_wheel_scroll(self):
+        transport = BrowserTransport.__new__(BrowserTransport)
+        for rtype, allowed in (("image", False), ("font", False), ("media", False)):
+            route = Mock(request=SimpleNamespace(url="https://www.tiktok.com/x", method="GET", resource_type=rtype))
+            transport.guard(route)
+            self.assertEqual(route.continue_.called, allowed)
+        transport.allow_relationship_assets = True
+        for rtype, allowed in (("image", True), ("font", True), ("media", False)):
+            route = Mock(request=SimpleNamespace(url="https://www.tiktok.com/x", method="GET", resource_type=rtype))
+            transport.guard(route)
+            self.assertEqual(route.continue_.called, allowed)
+        # Nested dialogs (count == 2) still resolve dialog_reason via dialog.first and trigger mouse wheel on scroll.
+        refused = browser_response({"statusCode": 999}, scene="21")
+        dialog, count = Mock(), Mock()
+        dialog.count.side_effect = [0, 2, 2]
+        dialog.first.inner_text.return_value = "This account's following list is private"
+        transport.page = Mock()
+        transport.page.locator.side_effect = [dialog, count]
+        count.first.click.side_effect = lambda **_: transport.page.on.call_args.args[1](
+            SimpleNamespace(url=refused.url, response=lambda: refused))
+        playwright = ModuleType("playwright")
+        playwright.sync_api = ModuleType("playwright.sync_api")
+        playwright.sync_api.TimeoutError = TimeoutError
+        with patch.dict(sys.modules, {"playwright": playwright, "playwright.sync_api": playwright.sync_api}):
+            self.assertEqual(transport.relationship_dialog_scan("following", "fixture", RelationshipScan("following")),
+                             "privacy_restricted")
+
 
 if __name__ == "__main__":
     unittest.main()
