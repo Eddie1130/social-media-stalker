@@ -397,6 +397,42 @@ class TikTokRelationshipTest(unittest.TestCase):
             self.assertTrue(scheduler.tick(["alice", "bob"], fetcher, root, 1210, log))
             self.assertEqual(fetcher.call_count, 3)
 
+    def test_benign_preexisting_dialog_is_dismissed_while_captcha_dialog_aborts(self):
+        playwright = ModuleType("playwright")
+        playwright.sync_api = ModuleType("playwright.sync_api")
+        playwright.sync_api.TimeoutError = TimeoutError
+
+        # Benign preexisting modal -> dismissed via Escape, then scan proceeds normally.
+        transport = BrowserTransport.__new__(BrowserTransport)
+        transport.page = Mock()
+        dialog, count = Mock(), Mock()
+        dialog.count.side_effect = [1, 1, 0, 0]
+        dialog.inner_text.return_value = "Keyboard shortcuts"
+        transport.page.locator.side_effect = [dialog, count]
+        initial = browser_response(page([member(1)]))
+        count.first.click.side_effect = lambda **_: transport.page.on.call_args.args[1](
+            SimpleNamespace(url=initial.url, response=lambda: initial)
+        )
+        scan = RelationshipScan("followers")
+        with patch.dict(sys.modules, {"playwright": playwright, "playwright.sync_api": playwright.sync_api}):
+            self.assertEqual(transport.relationship_dialog_scan("followers", "fixture", scan), "end_of_list")
+        self.assertEqual(scan.rows, {"1": "member1"})
+        transport.page.keyboard.press.assert_called_once_with("Escape")
+
+        # CAPTCHA modal -> returned immediately without dismissing or clicking.
+        captcha_transport = BrowserTransport.__new__(BrowserTransport)
+        captcha_transport.page = Mock()
+        captcha_dialog = Mock()
+        captcha_dialog.count.side_effect = [1, 1]
+        captcha_dialog.inner_text.return_value = "Verify to continue"
+        captcha_transport.page.locator.return_value = captcha_dialog
+        with patch.dict(sys.modules, {"playwright": playwright, "playwright.sync_api": playwright.sync_api}):
+            self.assertEqual(
+                captcha_transport.relationship_dialog_scan("followers", "fixture", RelationshipScan("followers")),
+                "captcha_required",
+            )
+        captcha_transport.page.keyboard.press.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

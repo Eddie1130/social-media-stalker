@@ -33,23 +33,31 @@ def relationship_response_query(response, sec_uid, kind):
 
 def scroll_relationship_dialog(dialog, page=None):
     target = dialog.evaluate_all("""dialogs => {
+      const candidates = [];
       for (const dialog of dialogs) {
-        const area = [dialog, ...dialog.querySelectorAll('*')].find(element => {
+        for (const element of [dialog, ...dialog.querySelectorAll('*')]) {
           const overflow = getComputedStyle(element).overflowY;
-          return (overflow === 'auto' || overflow === 'scroll') &&
-            element.clientHeight > 0 && element.scrollHeight > element.clientHeight &&
-            element.querySelector('a[href^="/@"],a[href^="https://www.tiktok.com/@"]');
-        });
-        if (area) {
-          const links = area.querySelectorAll('a[href^="/@"],a[href^="https://www.tiktok.com/@"]');
-          if (links.length) {
-            links[links.length - 1].scrollIntoView({block: 'end'});
+          if ((overflow === 'auto' || overflow === 'scroll') &&
+              element.clientHeight > 0 && element.scrollHeight > element.clientHeight &&
+              element.querySelector('a[href^="/@"],a[href^="https://www.tiktok.com/@"]')) {
+            candidates.push(element);
           }
-          area.scrollTop = area.scrollHeight;
-          area.dispatchEvent(new Event('scroll', {bubbles: true}));
-          const rect = area.getBoundingClientRect();
-          return {cx: rect.x + rect.width / 2, cy: rect.y + rect.height / 2};
         }
+      }
+      const area = candidates.length ? candidates[candidates.length - 1] : null;
+      if (area) {
+        if (area.scrollTop > 0) {
+          area.scrollTop = Math.max(0, area.scrollTop - 240);
+          area.dispatchEvent(new Event('scroll', {bubbles: true}));
+        }
+        const links = area.querySelectorAll('a[href^="/@"],a[href^="https://www.tiktok.com/@"]');
+        if (links.length) {
+          links[links.length - 1].scrollIntoView({block: 'end'});
+        }
+        area.scrollTop = area.scrollHeight;
+        area.dispatchEvent(new Event('scroll', {bubbles: true}));
+        const rect = area.getBoundingClientRect();
+        return {cx: rect.x + rect.width / 2, cy: rect.y + rect.height / 2};
       }
       return null;
     }""")
@@ -244,7 +252,13 @@ class BrowserTransport:
             return None
 
         if dialog.count():
-            return dialog_reason(allow_privacy=False) or "dialog_busy"
+            reason = dialog_reason(allow_privacy=False)
+            if reason:
+                return reason
+            self.page.keyboard.press("Escape")
+            self.page.wait_for_timeout(500)
+            if dialog.count():
+                return dialog_reason(allow_privacy=False) or "dialog_busy"
 
         responses = deque(maxlen=16)
         saw_unmatched = False
