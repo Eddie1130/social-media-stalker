@@ -121,7 +121,7 @@ export function fxOfficialCounts(rows, target, observedAt = Date.now()) {
     for (const author of [row?.author, row?.reposted_by]) {
       if (!author || handle(author.screen_name) !== target) continue;
       const candidates = {
-        posts: [author.tweets, author.statuses_count], mediaPosts: [author.media_count],
+        posts: [author.statuses, author.tweets, author.statuses_count], mediaPosts: [author.media_count],
         followers: [author.followers, author.followers_count],
         following: [author.following, author.friends_count], likes: [author.likes, author.favourites_count],
       };

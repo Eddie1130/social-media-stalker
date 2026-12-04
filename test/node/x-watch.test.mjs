@@ -41,10 +41,10 @@ test('X counts target-only Fx observations and ready manifests by unique status 
   Object.assign(watcher.account('alice').seen, { 'post:18': 1, 'repost:18': 1, 'repost:23': 1 });
 
   const alice = post('1');
-  f.set([{ ...post('2'), author: { screen_name: 'bob', tweets: 500 } },
-    { ...alice, author: { ...alice.author, tweets: 120, followers: 0, media_count: 9 } }]);
+  f.set([{ ...post('2'), author: { screen_name: 'bob', statuses: 500, tweets: 500 } },
+    { ...alice, author: { ...alice.author, statuses: 120, followers: 0, media_count: 9 } }]);
   await watcher.pollAccount('alice', 1000);
-  f.set([{ ...alice, author: { ...alice.author, tweets: null, followers: false, following: 3 } }]);
+  f.set([{ ...alice, author: { ...alice.author, statuses: null, tweets: null, followers: false, following: 3 } }]);
   await watcher.pollAccount('alice', 62000);
   await watcher.refreshArchiveCoverage(62000);
 
@@ -55,6 +55,9 @@ test('X counts target-only Fx observations and ready manifests by unique status 
   assert.equal(counts.followers, 0);
   assert.equal(counts.following, 3);
   assert.equal(counts.fieldObservedAt.posts, 1000);
+  f.set([{ ...alice, author: { ...alice.author, tweets: 125 } }]);
+  await watcher.pollAccount('alice', 124000);
+  assert.equal(watcher.health(124000).targets[0].officialCounts.posts, 125);
   assert.deepEqual(JSON.parse(fs.readFileSync(watcher.file, 'utf8')).accounts.alice.coverage, coverage);
 });
 

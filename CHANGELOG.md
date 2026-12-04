@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04｜補齊 FxTwitter 時間軸 `author.statuses` 官方貼文計數解析
+
+- **修正 X 官方貼文計數缺漏**：於 `src/x/x-model.mjs` 的 `fxOfficialCounts()` 補上 FxTwitter `/2/profile/{name}/statuses` 實際回傳欄位 `author.statuses`（與既有 `author.tweets`／`author.statuses_count` 並存），確保日常 X 輪詢即會同步更新 `officialCounts.posts` 並顯示於 Telegram 狀態面板；同步擴充 `test/node/x-watch.test.mjs`。
+
 ## 2026-12-04｜修復 TikTok 關係對話框空本文、多頁捲動與私密清單識別
 
 - **定位並解決 HTTP 200 空本文根因**：於 `tiktok/catalog_browser.py`、`tiktok/catalog_regular_browser.py` 與 `tiktok/catalog_worker.py` 在關係掃描期間（`allow_relationship_assets=True`）強制乾淨重載目標頁，僅放行 `image`、`font` 與頁面初始化所需的白名單唯讀 GET 預載（`/api/post/item_list/` 及預熱期 `/api/user/list/`，以利前端刷新 `X-Ms-Token`，進入對話框掃描後仍嚴格隔離方向與 `secUid`，全程封鎖 `media`、所有非 GET 與非白名單 `/api/*`），掃描結束立即重置並 `park()`。
