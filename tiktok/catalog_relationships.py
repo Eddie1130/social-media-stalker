@@ -22,7 +22,7 @@ else:
     from catalog_errors import classify_failure, safe_diagnostic
     from catalog_provider import ProviderError, media_url, official_counts, profile_stat_count
     from catalog_relationship_trace import is_relationship_trace
-from relationship_archive import DAY, KINDS, account_id, save
+from relationship_archive import DAY, KINDS, account_id, archive_path, open_writer, save
 
 
 PLATFORM_CAP = 5000
@@ -308,61 +308,71 @@ def fetch_relationship_scan(transport, profile, user_info, kind):
     return result
 
 
-def restore_stream_state(root, keys, now, *, max_daily_scans=0):
-    path = Path(root) / "relationships" / "tiktok.sqlite3"
+def restore_stream_state(root, keys, now, wall_now):
+    path = archive_path(root, "tiktok")
     if not path.is_file():
         return {}, {}, {}
-    wall_now = time.time()
-    cutoff = int(wall_now - PRIVACY_RECHECK)
+    due_map = {}
+    attempts_map = {}
+    recent_map = {}
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "tiktok_scan_schedule" in tables:
+            for name, kind, deadline, streak, stamps in db.execute(
+                "SELECT username, kind, next_due_at, streak, recent FROM tiktok_scan_schedule"
+            ):
+                key = (name, kind)
+                if key in keys:
+                    due_map[key] = now + max(0, deadline - wall_now)
+                    attempts_map[key] = streak
+                    recent_map[key] = [now + stamp - wall_now for stamp in json.loads(stamps)
+                                       if stamp > wall_now - DAY]
+        if "snapshots" not in tables or keys <= due_map.keys():
+            return due_map, attempts_map, recent_map
         rows = db.execute("""
             SELECT s.username, s.kind, s.observed_at, json_extract(d.details, '$.reason')
             FROM snapshots s
             LEFT JOIN snapshot_diagnostics d ON d.snapshot_id = s.id
             WHERE s.observed_at >= ?
             ORDER BY s.observed_at DESC, s.id DESC
-        """, (cutoff,)).fetchall()
+        """, (int(wall_now - 2 * PRIVACY_RECHECK),)).fetchall()
     grouped = {}
     for name, kind, observed, reason in rows:
         key = (name, kind)
-        if key in keys:
+        if key in keys and key not in due_map:
             grouped.setdefault(key, []).append((int(observed), reason))
-    due_map = {}
-    attempts_map = {}
-    recent_map = {}
     for key, entries in grouped.items():
         latest_obs, latest_reason = entries[0]
         streak = 0
         for _, reason in entries:
-            if reason in TRANSIENT_RETRY:
-                streak += 1
-            else:
+            if reason not in TRANSIENT_RETRY:
                 break
-        streak = min(len(TRANSIENT_BACKOFF_STEPS) - 1, streak)
+            streak += 1
         if latest_reason == "privacy_restricted":
-            wait_s = max(0, latest_obs + PRIVACY_RECHECK - wall_now)
-        elif latest_reason in TRANSIENT_RETRY:
-            step = TRANSIENT_BACKOFF_STEPS[max(0, min(len(TRANSIENT_BACKOFF_STEPS) - 1, streak - 1))]
-            wait_s = max(0, latest_obs + step - wall_now)
-        elif max_daily_scans > 0:
-            wait_s = max(0, latest_obs + DAY - wall_now)
+            delay = PRIVACY_RECHECK
+        elif streak:
+            delay = TRANSIENT_BACKOFF_STEPS[min(len(TRANSIENT_BACKOFF_STEPS), streak) - 1]
         else:
-            wait_s = 0
-        recent_24h = [obs for obs, _ in entries if obs > wall_now - DAY]
-        if max_daily_scans > 0 and len(recent_24h) >= max_daily_scans:
-            cap_wait = max(0, recent_24h[-1] + DAY - wall_now)
-            wait_s = max(wait_s, cap_wait)
-        due_map[key] = now + wait_s
-        if streak:
-            attempts_map[key] = streak
-        if recent_24h:
-            recent_map[key] = [now - max(0, wall_now - obs) for obs in reversed(recent_24h)]
+            delay = DAY
+        due_map[key] = now + max(0, latest_obs + delay - wall_now)
+        attempts_map[key] = min(len(TRANSIENT_BACKOFF_STEPS), streak)
+        recent_map[key] = [now + obs - wall_now for obs, _ in reversed(entries) if obs > wall_now - DAY]
     return due_map, attempts_map, recent_map
 
 
-def restore_privacy_rechecks(root, keys, now):
-    due_map, _, _ = restore_stream_state(root, keys, now)
-    return due_map
+def store_stream_state(root, key, wall_offset, due, streak, recent):
+    with closing(open_writer(archive_path(root, "tiktok"))) as db, db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS tiktok_scan_schedule (
+                username TEXT NOT NULL, kind TEXT NOT NULL, next_due_at REAL NOT NULL,
+                streak INTEGER NOT NULL, recent TEXT NOT NULL, PRIMARY KEY (username, kind)
+            )
+        """)
+        db.execute("""
+            INSERT INTO tiktok_scan_schedule VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(username, kind) DO UPDATE SET
+                next_due_at=excluded.next_due_at, streak=excluded.streak, recent=excluded.recent
+        """, (*key, due + wall_offset, streak, json.dumps([stamp + wall_offset for stamp in recent])))
 
 
 class TikTokRelationships:
@@ -374,6 +384,7 @@ class TikTokRelationships:
         self.max_daily_scans = max(0, int(max_daily_scans))
         self.jitter_ratio = max(0.0, min(0.5, float(jitter_ratio)))
         self.cooldown_until = 0
+        self.restore_retry_at = 0
 
     def tick(self, names, fetcher, root, now, log):
         keys = {(name, kind) for name in names for kind in KINDS}
@@ -381,26 +392,47 @@ class TikTokRelationships:
         self.transient_attempts = {key: count for key, count in self.transient_attempts.items() if key in keys}
         self.recent_scans = {key: stamps for key, stamps in self.recent_scans.items() if key in keys}
         new = keys - self.streams.keys()
-        if new:
+        wall_offset = time.time() - now
+        if new and now >= self.restore_retry_at:
             try:
                 backoffs, restored_attempts, restored_recent = restore_stream_state(
-                    root, new, now, max_daily_scans=self.max_daily_scans
+                    root, new, now, now + wall_offset
                 )
             except (OSError, sqlite3.Error, ValueError):
-                backoffs, restored_attempts, restored_recent = {}, {}, {}
                 log("TIKTOK_RELATIONSHIP_BACKOFF_READ_FAILED", None, None)
-            self.streams.update({key: (backoffs.get(key, now), None) for key in new})
-            self.transient_attempts.update(restored_attempts)
-            self.recent_scans.update(restored_recent)
+                self.restore_retry_at = now + 60
+            else:
+                for key in new:
+                    due = backoffs.get(key, now)
+                    recent = restored_recent.get(key, [])
+                    if self.max_daily_scans and len(recent) >= self.max_daily_scans:
+                        due = max(due, recent[-self.max_daily_scans] + DAY)
+                    self.streams[key] = (due, None)
+                self.transient_attempts.update(restored_attempts)
+                self.recent_scans.update(restored_recent)
         if not self.streams:
             return False
-        key, (due, result) = min(self.streams.items(), key=lambda item: (item[1][0], item[0]))
+        key, (due, pending) = min(self.streams.items(), key=lambda item: (item[1][0], item[0]))
         if due > now:
             return False
-        if result is None and now < self.cooldown_until:
+        if pending is None and now < self.cooldown_until:
             return False
         name, kind = key
-        if result is None:
+        recent = [stamp for stamp in self.recent_scans.get(key, []) if stamp > now - DAY]
+        attempt = self.transient_attempts.get(key, 0)
+        if pending is None:
+            if self.max_daily_scans and len(recent) >= self.max_daily_scans:
+                self.streams[key] = (recent[-self.max_daily_scans] + DAY, None)
+                return False
+            recent.append(now)
+            try:
+                # Reserve before the request so a crash or failed archive write still counts.
+                store_stream_state(root, key, wall_offset, now + DAY, attempt, recent)
+            except (OSError, sqlite3.Error):
+                log("TIKTOK_RELATIONSHIP_BACKOFF_WRITE_FAILED", name, kind)
+                self.streams[key] = (now + 60, None)
+                return False
+            self.recent_scans[key] = recent
             try:
                 result = fetcher(name, kind)
             except Exception as error:
@@ -409,10 +441,32 @@ class TikTokRelationships:
                 log("TIKTOK_RELATIONSHIP_FETCH_FAILED", name, kind, reason=failure.safe_code,
                     exception=diagnostic.get("exception"), networkError=diagnostic.get("networkError"),
                     frames=diagnostic.get("frames", [])[-5:])
-                self.streams[key] = (now + max(DAY, getattr(error, "retry_after", 0) or 0), None)
+                next_due = now + max(DAY, getattr(error, "retry_after", 0) or 0)
+                if next_due > now + DAY:
+                    try:
+                        store_stream_state(root, key, wall_offset, next_due, attempt, recent)
+                    except (OSError, sqlite3.Error):
+                        log("TIKTOK_RELATIONSHIP_BACKOFF_WRITE_FAILED", name, kind)
+                self.streams[key] = (next_due, None)
                 if self.cooldown_seconds > 0:
                     self.cooldown_until = max(self.cooldown_until, now + min(60, self.cooldown_seconds))
                 return True
+            delay = PRIVACY_RECHECK if result["scanStatus"] == "privacy_restricted" else DAY
+            streak = 0
+            if result["diagnostics"].get("reason") in TRANSIENT_RETRY:
+                delay = TRANSIENT_BACKOFF_STEPS[min(len(TRANSIENT_BACKOFF_STEPS) - 1, attempt)]
+                streak = min(len(TRANSIENT_BACKOFF_STEPS), attempt + 1)
+            if self.jitter_ratio > 0:
+                delay += int(delay * random.uniform(0, self.jitter_ratio))
+            pending = (result, now + max(delay, result["retryAfter"]), streak)
+
+        result, next_due, streak = pending
+        try:
+            store_stream_state(root, key, wall_offset, next_due, streak, recent)
+        except (OSError, sqlite3.Error):
+            log("TIKTOK_RELATIONSHIP_BACKOFF_WRITE_FAILED", name, kind)
+            self.streams[key] = (now + 60, pending)
+            return True
         diagnostics = result["diagnostics"]
         try:
             complete = save(root, "tiktok", name, kind, result["userId"], result["expected"],
@@ -422,24 +476,11 @@ class TikTokRelationships:
                             near_complete_only=diagnostics.get("expectedApproximate", False))
         except (OSError, ValueError, sqlite3.Error):
             log("TIKTOK_RELATIONSHIP_ARCHIVE_FAILED", name, kind)
-            self.streams[key] = (now + 60, result)
+            self.streams[key] = (now + 60, pending)
             return True
-        recent = [t for t in self.recent_scans.get(key, []) if t > now - DAY]
-        recent.append(now)
-        self.recent_scans[key] = recent
-        delay = PRIVACY_RECHECK if result["scanStatus"] == "privacy_restricted" else DAY
-        if diagnostics.get("reason") in TRANSIENT_RETRY:
-            attempt = self.transient_attempts.get(key, 0)
-            step_idx = min(len(TRANSIENT_BACKOFF_STEPS) - 1, attempt)
-            delay = TRANSIENT_BACKOFF_STEPS[step_idx]
-            self.transient_attempts[key] = min(len(TRANSIENT_BACKOFF_STEPS) - 1, attempt + 1)
-        else:
-            self.transient_attempts.pop(key, None)
-        if self.jitter_ratio > 0:
-            delay += int(delay * random.uniform(0, self.jitter_ratio))
-        next_due = now + max(delay, result["retryAfter"])
-        if self.max_daily_scans > 0 and len(recent) >= self.max_daily_scans:
-            next_due = max(next_due, recent[0] + DAY)
+        self.transient_attempts[key] = streak
+        if self.max_daily_scans and len(recent) >= self.max_daily_scans:
+            next_due = max(next_due, recent[-self.max_daily_scans] + DAY)
         self.streams[key] = (next_due, None)
         if self.cooldown_seconds > 0:
             pages = diagnostics.get("pages", 0)

@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04｜修正 TikTok 關係掃描跨重啟排程
+
+- 持久化每個方向的下次掃描時間、連續失敗次數與近期掃描嘗試。重啟後保留退避階梯、抖動與冷卻，並依目前設定檢查滾動 24 小時上限。上限為 `0` 時仍保留完成與私密冷卻。
+
 ## 2026-12-04｜修正 TikTok 追蹤關係持久化退避、每日掃描上限與隨機抖動（Issue #4）
 
 - **實地對照結論（Round A vs Round B）**：透過 `RelationshipTrace` 實測證實 `empty_response`（`HTTP 200 / 0 bytes`）與簽章、CAPTCHA（零驗證訊號）、Cookie TTL 或 Telemetry POST 阻斷無關，亦非單純瀏覽器複用劣化（複用第 6 次掃描仍完整跑完 39 頁，強制重開 `FRESH_BROWSER=1` 仍有 58.3% 空回應），屬 TikTok 邊緣／風控層的動態靜默限流（`x-janus-mini-api-forward` 標頭短路且無 `bd-tt-error-code`）。
