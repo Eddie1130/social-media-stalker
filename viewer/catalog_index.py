@@ -5,7 +5,6 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
-import json
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -187,9 +186,11 @@ class ViewerSnapshot(Snapshot):
             super().walk(relative)
 
     def add(self, relative, expected=False):
-        if not metadata_path(relative):
-            return super().add(relative, expected)
-        return None
+        if metadata_path(relative):
+            return None
+        if expected and relative in self.files:
+            return relative
+        return super().add(relative, expected)
 
     def instagram(self):
         base = "instagram/" + folder_name(self.ig_folder or self.name)
@@ -243,23 +244,17 @@ class ViewerSnapshot(Snapshot):
     def twitter(self):
         super().twitter()
         base = "x/" + self.name
-        for record in self.records:
-            record_id = identifier(record.get("id"))
-            if record_id and record_id.isdecimal():
-                relative = f"{base}/posts/{record_id}.json"
-                with suppress(*READ_ERRORS):
-                    with safe_open(self.root, relative) as stream:
-                        # Match the export reader's cutoff before enriching.
-                        info = os.fstat(stream.fileno())
-                        if max(info.st_mtime_ns, info.st_ctime_ns) <= self.cutoff:
-                            event = object_value(json.load(stream).get("event"))
-                            record["meta"] = x_metadata({"kind": record.get("kind"), **event}, self.name)
         known_ids = {identifier(record.get("id")) for record in self.records}
         for path in self.files:
             match = re.fullmatch(re.escape(base) + r"/posts/(\d+)\.txt", path)
             if match and match[1] not in known_ids:
                 self.records.append({"kind": "post", "id": match[1], "textPath": path, "files": [],
                                      "url": f"https://x.com/{self.name}/status/{match[1]}"})
+
+    def x_record(self, result, event, files):
+        record = super().x_record(result, event, files)
+        record["meta"] = x_metadata({"kind": record.get("kind"), **event}, self.name)
+        return record
 
 def health_rows(state):
     def optional(path):
@@ -666,14 +661,19 @@ class CatalogIndex:
     def refresh(self):
         with self._lock:
             attempted = clock.time_ns() // 1_000_000
+            self._health = {**self._health, "lastRefreshAt": attempted}
             stats = {"skippedRecords": 0, "skippedAccounts": 0}
             try:
                 catalog = build_catalog(self.root, self.state, stats)
-            except Exception:
+            except Exception as error:
                 # Own the retry loop and keep the last usable catalog.
                 self._health = {**self._health, "lastRefreshAt": attempted, "lastRefreshFailed": True,
                                 "errorCode": "VIEWER_INDEX_REFRESH_FAILED"}
-                print("VIEWER_INDEX_REFRESH_FAILED", flush=True)
+                detail = getattr(error, "sqlite_errorname", "")
+                if isinstance(error, sqlite3.Error) and isinstance(detail, str) and re.fullmatch(r"SQLITE_[A-Z_0-9]+", detail):
+                    print(f"VIEWER_INDEX_REFRESH_FAILED {detail}", flush=True)
+                else:
+                    print("VIEWER_INDEX_REFRESH_FAILED", flush=True)
                 return False
             self.current = catalog
             self._health = {"live": True, "ready": True, "lastSuccess": clock.time_ns() // 1_000_000,

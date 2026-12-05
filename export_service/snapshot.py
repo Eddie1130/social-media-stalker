@@ -17,12 +17,11 @@ MEDIA = {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".gif", ".m4a"}
 # items_counts is keyed by status, stored username, then kind. Enumerate its
 # status keys so every historical status contributes folders, including NULL.
 TIKTOK_ACCOUNT_ROWS = """
-    SELECT items.data
+    SELECT items.rowid, items.data
     FROM (SELECT DISTINCT json_extract(data, '$.status') AS status FROM items) AS statuses
     CROSS JOIN items
     WHERE json_extract(items.data, '$.status') IS statuses.status
       AND json_extract(items.data, '$.username') = ?
-    ORDER BY items.rowid
 """
 
 
@@ -169,13 +168,16 @@ class Snapshot:
         self.platform, self.name = platform, name
         self.cutoff = time.time_ns()
         self.files, self.missing, self.records = {}, [], []
+        self._noncanonical_paths = {}
         self.account_roots = []
 
     def add(self, relative, expected=False):
         relative = str(relative)
+        normalized = unicodedata.normalize("NFC", relative)
         if expected and relative not in self.files:
-            normalized = unicodedata.normalize("NFC", relative)
-            matches = [name for name in self.files if unicodedata.normalize("NFC", name) == normalized]
+            matches = [name for name in self._noncanonical_paths.get(normalized, ()) if name in self.files]
+            if normalized in self.files:
+                matches.append(normalized)
             if len(matches) == 1:
                 return matches[0]
         if not any(relative.startswith(prefix + "/") for prefix in self.account_roots):
@@ -197,6 +199,8 @@ class Snapshot:
             if max(info.st_mtime_ns, info.st_ctime_ns) > self.cutoff:
                 return  # Completed/updated after this snapshot began.
             self.files[relative] = {"path": relative, "size": info.st_size, "dev": info.st_dev, "ino": info.st_ino, "mtime": info.st_mtime_ns}
+            if normalized != relative:
+                self._noncanonical_paths.setdefault(normalized, set()).add(relative)
             return relative
         except (OSError, ValueError):
             if expected or relative not in self.missing:
@@ -282,9 +286,14 @@ class Snapshot:
                     self.add(relative, True)
                 for index, _ in enumerate(result.get("errors", []), 1):
                     self.missing.append(f"{base}/posts/{file.stem}:media-error-{index}")
-                self.records.append({"id": result.get("contentId"), "kind": result.get("kind"), "caption": result.get("caption", ""), "url": public_url(result.get("url"), "x"), "publishedAt": event.get("publishedAt"), "files": files, "mediaAlt": x_media_alt(event, files)})
+                self.records.append(self.x_record(result, event, files))
             except (OSError, ValueError, KeyError):
                 self.missing.append(str(file.relative_to(self.root)))
+
+    def x_record(self, result, event, files):
+        return {"id": result.get("contentId"), "kind": result.get("kind"), "caption": result.get("caption", ""),
+                "url": public_url(result.get("url"), "x"), "publishedAt": event.get("publishedAt"),
+                "files": files, "mediaAlt": x_media_alt(event, files)}
 
     def tiktok(self):
         folders = {self.name}
@@ -292,15 +301,21 @@ class Snapshot:
         if not db_file.exists() and db_file.with_suffix(".required").exists():
             raise ValueError("ARCHIVE_HISTORY_MISSING")
         if db_file.exists():
+            ready = []
             with closing(sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True)) as db:
-                rows = db.execute(TIKTOK_ACCOUNT_ROWS, (self.name,)).fetchall()
-            for (raw,) in rows:
-                record = json.loads(raw)
-                folders.add(folder_name(record["folder"]))
-                if record.get("status") != "ready":
-                    continue
-                item = record["item"]
-                self.records.append({"kind": record["kind"], "id": item.get("id"), "caption": item.get("caption", ""), "publishedAt": item.get("publishedAt"), "url": public_url(item.get("url"), "tt") or f"https://www.tiktok.com/@{item.get('author', self.name)}/video/{item.get('id', '')}", "files": record.get("files", [])})
+                db.execute("PRAGMA temp_store=MEMORY")
+                for row_id, raw in db.execute(TIKTOK_ACCOUNT_ROWS, (self.name,)):
+                    record = json.loads(raw)
+                    folders.add(folder_name(record["folder"]))
+                    if record.get("status") != "ready":
+                        continue
+                    item = record["item"]
+                    ready.append((row_id, {"kind": record["kind"], "id": item.get("id"),
+                                           "caption": item.get("caption", ""), "publishedAt": item.get("publishedAt"),
+                                           "url": public_url(item.get("url"), "tt") or f"https://www.tiktok.com/@{item.get('author', self.name)}/video/{item.get('id', '')}",
+                                           "files": record.get("files", [])}))
+            # Preserve insertion order without sorting the raw JSON in SQLite.
+            self.records.extend(record for _, record in sorted(ready, key=lambda row: row[0]))
         self.account_roots = ["tiktok/" + folder_name(folder) for folder in sorted(folders)]
         for base in self.account_roots:
             for category in ("posts", "reposts", "stories", "profile", "likes", "live"):

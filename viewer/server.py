@@ -219,6 +219,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
 
 
 class ViewerServer(ThreadingHTTPServer):
+    request_queue_size = 32
+
     def __init__(self, address, access, index, web_root, interval, status=None, relationships=None):
         self.access, self.index, self.web_root = access, index, web_root
         self.status, self.relationships = status, relationships

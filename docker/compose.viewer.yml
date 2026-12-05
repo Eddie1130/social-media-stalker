@@ -9,7 +9,7 @@ services:
     read_only: true
     cap_drop: [ALL]
     # Source directories mix worker-owned 0600 files and host-owned 0700 dirs.
-    cap_add: [DAC_OVERRIDE]
+    cap_add: [DAC_OVERRIDE, NET_BIND_SERVICE]
     security_opt: [no-new-privileges:true]
     cpus: ${ARCHIVE_VIEWER_CPU_LIMIT:-0}
     mem_limit: ${ARCHIVE_VIEWER_MEMORY_LIMIT:-384m}
@@ -19,7 +19,7 @@ services:
       ARCHIVE_VIEWER_ACCESS_AUD: ${ARCHIVE_VIEWER_ACCESS_AUD:-}
       ARCHIVE_VIEWER_DEV_BYPASS: "0"
       ARCHIVE_VIEWER_BIND: ${ARCHIVE_VIEWER_BIND:-0.0.0.0}
-      ARCHIVE_VIEWER_PORT: ${ARCHIVE_VIEWER_PORT:-8080}
+      ARCHIVE_VIEWER_PORT: ${ARCHIVE_VIEWER_PORT:-80}
       ARCHIVE_VIEWER_INDEX_INTERVAL_SECONDS: ${ARCHIVE_VIEWER_INDEX_INTERVAL_SECONDS:-300}
       AVATAR_CACHE_TTL_DAYS: ${AVATAR_CACHE_TTL_DAYS:-30}
       AVATAR_CACHE_MAX_MB: ${AVATAR_CACHE_MAX_MB:-500}

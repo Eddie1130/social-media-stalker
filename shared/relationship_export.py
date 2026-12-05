@@ -26,6 +26,8 @@ CSV_FIELDS = (
 
 def open_database(database):
     db = sqlite3.connect(Path(database).absolute().as_uri() + "?mode=ro", uri=True, timeout=3)
+    # Read-only containers have no scratch filesystem for transient query sorts.
+    db.execute("PRAGMA temp_store=MEMORY")
     db.row_factory = sqlite3.Row
     return db
 

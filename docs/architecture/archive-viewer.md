@@ -71,7 +71,7 @@ python3 shared/relationship_export.py downloads/relationships/x.sqlite3 alice --
 ### NAS 部署
 
 1. 設定 `ARCHIVE_VIEWER_HOST`、`ARCHIVE_VIEWER_ACCESS_TEAM_DOMAIN` 及 `ARCHIVE_VIEWER_ACCESS_AUD`。`HOST` 使用不含協定或路徑的主機名，例如 `viewer.example.com`。
-2. 建立 `data/viewer/`，讓 `ARCHIVE_VIEWER_USER` 可寫入。預設以容器 UID `0:0` 及 `DAC_OVERRIDE` 讀取不同擁有者的 `0600` 檔案與 `0700` 目錄。來源掛載及容器根目錄維持唯讀，容器不持有其他額外 capabilities。
+2. 建立 `data/viewer/`，讓 `ARCHIVE_VIEWER_USER` 可寫入。預設以容器 UID `0:0` 及 `DAC_OVERRIDE` 讀取不同擁有者的 `0600` 檔案與 `0700` 目錄，並以 `NET_BIND_SERVICE` 在舊版 NAS 核心監聽容器內的 80 連接埠。來源掛載及容器根目錄維持唯讀。
 3. 執行下列指令。Viewer 是選用服務，僅在 `archive-viewer` profile 啟用。
 
    ```sh
@@ -81,7 +81,7 @@ python3 shared/relationship_export.py downloads/relationships/x.sqlite3 alice --
    ./igctl --profile archive-viewer up -d --no-build archive-viewer
    ```
 
-4. 將 Cloudflare Tunnel 的 Viewer 主機路由指向 `http://archive-viewer:8080`（或設定的 `ARCHIVE_VIEWER_PORT`）。Viewer 不會公開主機連接埠，頁面、API 和媒體都會在 origin 驗證 Access JWT。
+4. 將 Cloudflare Tunnel 的 Viewer 主機路由指向 `http://archive-viewer:80`（或設定的 `ARCHIVE_VIEWER_PORT`）。此預設值沿用原型的 Tunnel origin。Viewer 不會公開主機連接埠，頁面、API 和媒體都會在 origin 驗證 Access JWT。
 5. 確認 `/health` 索引就緒及刷新時間，從已授權瀏覽器比對監控狀態與 Telegram，抽查三平台媒體 Range 播放、關係快照、頭像與 CSV。
 
 ### 本機離線開發
