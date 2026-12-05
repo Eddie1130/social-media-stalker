@@ -35,7 +35,7 @@ flowchart LR
 | --- | --- |
 | [Telegram 控制面與 Local Bot API](operations/telegram.md) | 私人選單、白名單授權、多使用者收據、告警與恢復清理、不確定傳送保護、Local Bot API 遷移與看門狗備援 |
 | [Instagram 操作與封存細節](operations/instagram.md) | 封存目錄與舊版遷移、網路唯讀防護、手動下載與 DASH 合併、`checkpoint_required` 處理與追蹤關係 |
-| [X／Twitter 整合](operations/x.md) | FxTwitter／twscrape 雙引擎、缺口補抓決策、帳號池建立、圖片 ALT 擷取、歷史回補與故障排除 |
+| [X／Twitter 整合](operations/x.md) | FxTwitter／twscrape 雙引擎、缺口補抓決策、帳號池建立、圖片 ALT 擷取、歷史回補、媒體配送重試與故障排除 |
 | [TikTok 整合](operations/tiktok.md) | 共用 VPN、LIVE 錄影、Catalog 內容與追蹤關係、人工登入、`archive_links.py` 與 `rotate_recording.py` |
 | [TikTok Catalog 可靠性與排障](operations/tiktok-catalog.md) | 匿名／登入雙 Context 隔離、Profile 排他鎖、SQLite 保護、NAS 無中斷套用、關係掃描退避與每日上限、空本文決策樹與備援來源 |
 | [封存匯出](operations/archive-export.md) | ZIP64 打包、24 小時 HTTPS 下載生命週期、Cloudflare Tunnel 安全隔離部署與常見排障 |

@@ -73,6 +73,7 @@ flowchart TD
 - **細項通知開關**：每個帳號可分別開關原創（Post）、轉發（Repost）、回覆（Reply）、引用（Quote）通知；關閉通知仍持續封存。
 - **一鍵歷史回補**：於帳號選單觸發，自動取得帳號建立日期並回補至啟動當天，無須手動填日期。
 - **手動連結下載**：直接貼上 `x.com`、`twitter.com` 或 `fxtwitter.com` 的單篇貼文連結（或 `/download <連結>`），每則訊息 IG／X 合計最多 10 個連結，不須先訂閱亦不受自動通知開關限制。貼帳號首頁時會先詢問是否加入訂閱。
+- **媒體配送失敗**：Telegram 開始上傳前若暫時讀不到封存檔，會以 1、3、6 秒的間隔重試原分組。若已收到 `X_LOCAL_FILE_UNAVAILABLE`，可重新貼上貼文連結發起新的手動下載。NAS 日誌的 `X_MEDIA_PREPARE_FAILED` 會記錄安全的錯誤分類與是否會再試。
 - **引用貼文與圖片 ALT 保存**：
   - 引用貼文（Quote）會同時保留被引用原文作者、ID、時間與連結，於通知與手動下載一致呈現（格式見 [Telegram 內容通知格式總覽](../architecture/telegram-message-formats.md)）。
   - FxTwitter 與 `twscrape` 都會逐張保存圖片／GIF 的 `altText`（來自來源 `ext_alt_text`）於本機貼文 JSON；申請 ZIP 封存匯出時會自動整理為 `X-ALT.txt` 與 `export-manifest.json` 的 `mediaAlt` 欄位。

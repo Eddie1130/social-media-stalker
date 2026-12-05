@@ -3,6 +3,7 @@ import { mediaEnabled } from '../telegram/telegram-settings.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { setTimeout as wait } from 'node:timers/promises';
 import { atomic, load } from '../shared/error-monitor.mjs';
 import { albumPlan, ManualDelivery } from '../instagram/manual-delivery.mjs';
 import { videoAttributes, videoPreview } from '../shared/video-attributes.mjs';
@@ -61,6 +62,9 @@ function notificationText(event) {
 }
 
 const safeReason = error => /^[A-Z0-9_]+$/.test(error?.message || '') ? error.message : 'X_LOCAL_FILE_UNAVAILABLE';
+const localReadRetryDelays = [1000, 3000, 6000];
+const transientReadErrors = new Set(['EAGAIN', 'EBUSY', 'EINTR', 'EIO', 'EMFILE', 'ENFILE', 'ENOENT', 'ESTALE', 'ETIMEDOUT']);
+const permanentReadErrors = new Set(['EACCES', 'EISDIR', 'ELOOP', 'ENOTDIR', 'EPERM']);
 
 function validateEvent(event) {
   if (!object(event) || event.version !== 1 || !['post', 'notice'].includes(event.type) || typeof event.id !== 'string' ||
@@ -219,11 +223,27 @@ export class XDelivery {
     };
     if (!captionMode && !await sendTexts(texts)) return false;
     while (entry.nextGroup < plan.groups.length && !entry.uncertain && !entry.localError && !stopping()) {
-      if (!this.eligible(event, recipient)) return true;
       const group = plan.groups[entry.nextGroup];
       let upload;
-      try { upload = await this.upload(group, result, recipient.userId, entry.documents === true); }
-      catch (error) { entry.localError = safeReason(error); this.persist(); break; }
+      // Retry preparation within the same album plan, before making any Telegram request.
+      for (let attempt = 0; ; attempt++) {
+        if (stopping()) return false;
+        if (!this.eligible(event, recipient)) return true;
+        try {
+          upload = await this.upload(group, result, recipient.userId, entry.documents === true);
+          break;
+        } catch (error) {
+          const reason = safeReason(error);
+          const transient = transientReadErrors.has(error?.code);
+          const permanent = permanentReadErrors.has(error?.code);
+          const delay = localReadRetryDelays[attempt];
+          const retry = delay !== undefined && (transient || (!permanent && reason === 'X_LOCAL_FILE_UNAVAILABLE'));
+          this.log('X_MEDIA_PREPARE_FAILED', { id: event.id, group: entry.nextGroup, reason: transient || permanent ? error.code : reason, retry });
+          if (!retry) { entry.localError = reason; this.persist(); break; }
+          await wait(delay);
+        }
+      }
+      if (!upload) break;
       if (captionMode) {
         const groupCaption = entry.nextGroup === 0 ? caption : '';
         if (upload.method === 'sendMediaGroup') {

@@ -165,6 +165,38 @@ test('X actual local JPEG upload uses validated X paths', async t => {
   assert.equal(f.calls.length, 1);
 });
 
+test('X retries a temporarily invisible archive file before sending any Telegram message', async t => {
+  const f = fixture(t);
+  f.event.recipients = f.event.recipients.slice(0, 1);
+  const relativePath = 'x/alice/media/123_01.jpg';
+  const filename = path.join(f.root, relativePath);
+  const image = Buffer.alloc(16);
+  image.set([255, 216, 255]);
+  fs.mkdirSync(path.dirname(filename), { recursive: true });
+  f.event.result.files = [{ relativePath, bytes: image.length, mediaType: 1 }];
+  f.publish();
+
+  const delivery = f.delivery();
+  const upload = delivery.upload.bind(delivery);
+  let failures = 0;
+  delivery.upload = async (...args) => {
+    try { return await upload(...args); }
+    catch (error) {
+      assert.equal(error.code, 'ENOENT');
+      failures++;
+      fs.writeFileSync(filename, image);
+      throw error;
+    }
+  };
+
+  assert.equal(await delivery.drain(f.client), true);
+  assert.equal(failures, 1);
+  assert.deepEqual(f.calls.map(call => call.method), ['sendPhoto']);
+  assert.equal(f.calls[0].options.files[0].blob.size, image.length);
+  await f.delivery().drain(f.client);
+  assert.equal(f.calls.length, 1);
+});
+
 test('manual X link sends a photo with the post text once in its caption', async t => {
   const f=fixture(t);f.event.manual=true;f.event.userId='1';f.event.requestId='1-10-0';f.event.recipients=f.event.recipients.slice(0,1);
   f.settings.xRequests['1-10-0']={id:'1-10-0',type:'manual',userId:'1',username:'alice',url:f.event.result.url};

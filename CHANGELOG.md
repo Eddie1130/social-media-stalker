@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-05｜修正 X 媒體準備暫時失敗時過早結案
+
+- Telegram 在送出媒體前遇到暫時性讀取錯誤時，沿用原本的媒體分組，在 1、3、6 秒後分別重試。讀取失敗日誌記錄安全的原因代碼，方便區分檔案一時找不到與權限問題。
+
 ## 2026-12-05｜修正 Archive Viewer X 貼文封存數對照口徑不一致
 
 - **統一 X 封存貼文分子口徑（`viewer/web/pages/home.js`、`viewer/web/pages/x.js`）**：修正 `/x` 平台列表頁（原本未計入 `repost`）與 `/x/{account}` 帳號頁（原本僅計入 `post + quote`、未計入 `reply` 與 `repost`）在對照官方 `statuses_count` 時的分子落差，統一改為 `post + quote + reply + repost`，與 `/status` 監控狀態頁之 `uniquePosts` 及 X 官方口徑一致，並於 `test/node/viewer-x-view.test.mjs` 補齊單元測試。
