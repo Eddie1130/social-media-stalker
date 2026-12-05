@@ -13,7 +13,7 @@ const statusLabels = {
 const kindLabels = {
   post: '貼文', posts: '貼文', story: '限時動態', stories: '限時動態', highlight: '精選動態',
   highlights: '精選動態', reel: 'Reels', reels: 'Reels', tweet: '推文', tweets: '推文',
-  reply: '回覆', repost: '轉發', quote: '引用', avatar: '頭像', profile: '個人資料', like: '讚好',
+  reply: '回覆', repost: '轉發', quote: '引用', avatar: '頭像', header: '橫幅', profile: '個人資料', like: '讚好',
   'x-post': '推文', tiktok: '短片', video: '短片', videos: '短片', live: '直播錄影',
   lives: '直播錄影', liveRecordings: '直播錄影', photos: '圖輯',
 };

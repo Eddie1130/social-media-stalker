@@ -12,9 +12,20 @@ import { atomic, load, log } from '../shared/error-monitor.mjs';
 import { readSettings, settingsFile } from '../telegram/telegram-settings.mjs';
 import { XArchive } from './x-archive.mjs';
 import { XPendingStore, syncDirectory } from './x-pending-store.mjs';
-import { fxOfficialCounts, normalizeFxTimeline, normalizeFxPost, normalizeHistory, parseXLink, quotedPost, validXUsername, xArchiveCategory } from './x-model.mjs';
+import { extractFxAvatar, extractFxHeader, fxOfficialCounts, normalizeFxPost, normalizeFxProfileAvatar, normalizeFxProfileHeader, normalizeFxTimeline, normalizeHistory, parseXLink, quotedPost, validXAvatarUrl, validXHeaderUrl, validXUsername, xArchiveCategory, xAvatarIdOK, xHeaderIdOK } from './x-model.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
+const dateJST = ms => {
+  const d = new Date(Number(ms) + 9 * 3600000);
+  if (!Number.isFinite(d.getTime()) || Number(ms) <= 0) throw Error('X_INVALID_TIME');
+  return d.toISOString().slice(0, 19).replaceAll('-', '').replace('T', '_').replaceAll(':', '') + '_JST';
+};
+const sequence = n => String(n).padStart(5, '0');
+const emptyProfileMediaState = () => ({ baseline: false, nextAt: 0, lastCheckedAt: 0, failures: 0, nextIndex: 1, currentVersion: null, userId: null, records: {}, history: [], historyDirty: false });
+const validProfileMediaState = state => !!state && typeof state === 'object' && !Array.isArray(state) &&
+  typeof state.baseline === 'boolean' && Number.isInteger(state.nextIndex) && state.nextIndex >= 1 &&
+  Number.isFinite(state.nextAt) && Number.isInteger(state.failures) && state.failures >= 0 &&
+  !!state.records && typeof state.records === 'object' && !Array.isArray(state.records) && Array.isArray(state.history);
 const eventKey = event => `${event.kind}:${event.statusId}`;
 const nextDay = now => new Date(now + 86400000).toISOString().slice(0,10);
 const day = now => new Date(now).toISOString().slice(0,10);
@@ -38,6 +49,14 @@ export class XWatcher {
     const interval = Number(env.X_CHECK_INTERVAL_SECONDS || 300);
     if (!Number.isInteger(interval) || interval < 60 || interval > 86400) throw Error('X_INVALID_INTERVAL');
     this.interval = interval * 1000;
+    this.avatarEnabled = env.X_AVATAR_ENABLED !== '0';
+    const avatarInterval = Number(env.X_AVATAR_INTERVAL_SECONDS || 3600);
+    if (!Number.isInteger(avatarInterval) || avatarInterval < 300 || avatarInterval > 86400) throw Error('X_INVALID_AVATAR_INTERVAL');
+    this.avatarInterval = avatarInterval * 1000;
+    this.headerEnabled = env.X_HEADER_ENABLED !== undefined ? env.X_HEADER_ENABLED !== '0' : this.avatarEnabled;
+    const headerInterval = Number(env.X_HEADER_INTERVAL_SECONDS || avatarInterval);
+    if (!Number.isInteger(headerInterval) || headerInterval < 300 || headerInterval > 86400) throw Error('X_INVALID_HEADER_INTERVAL');
+    this.headerInterval = headerInterval * 1000;
     const tick=Number(env.X_WORK_INTERVAL_SECONDS||5);
     if(!Number.isInteger(tick)||tick<1||tick>60)throw Error('X_INVALID_WORK_INTERVAL');
     this.workInterval=tick*1000;
@@ -50,6 +69,8 @@ export class XWatcher {
     for (const [name,a] of Object.entries(this.state.accounts)) {
       if (!validXUsername(name) || !a || typeof a.baseline!=='boolean' || !a.seen || !a.pending || !a.generations ||
           [a.seen,a.pending,a.generations].some(v=>typeof v!=='object'||Array.isArray(v))) throw Error('X_WORKER_HISTORY_INVALID');
+      if (a.avatar !== undefined && !validProfileMediaState(a.avatar)) throw Error('X_WORKER_HISTORY_INVALID');
+      if (a.header !== undefined && !validProfileMediaState(a.header)) throw Error('X_WORKER_HISTORY_INVALID');
     }
     for (const [id,j] of Object.entries(this.state.history)) {
       if (!/^[a-f0-9-]{36}$/.test(id) || !j || j.id!==id || !validXUsername(j.username) || !Array.isArray(j.requestIds) || !Array.isArray(j.userIds)) throw Error('X_WORKER_HISTORY_INVALID');
@@ -92,6 +113,231 @@ export class XWatcher {
     if(!validXUsername(name))throw Error('X_INVALID_USERNAME');
     if(!Object.hasOwn(this.state.accounts,name))Object.defineProperty(this.state.accounts,name,{value:{baseline:false,seen:{},pending:{},generations:{},failures:0,nextAt:0,lastSuccess:0},enumerable:true,writable:true,configurable:true});
     return this.state.accounts[name];
+  }
+  avatarState(account) {
+    account.avatar ??= emptyProfileMediaState();
+    return account.avatar;
+  }
+  headerState(account) {
+    account.header ??= emptyProfileMediaState();
+    return account.header;
+  }
+  ingestProfileMedia(kind, name, candidate, now = Date.now()) {
+    const a = this.account(name);
+    const state = kind === 'header' ? this.headerState(a) : this.avatarState(a);
+    const interval = kind === 'header' ? this.headerInterval : this.avatarInterval;
+    const emptyFlag = kind === 'header' ? 'isEmpty' : 'isDefault';
+    const invalidError = kind === 'header' ? 'X_INVALID_HEADER_RESULT' : 'X_INVALID_AVATAR_RESULT';
+    const validId = kind === 'header' ? xHeaderIdOK : xAvatarIdOK;
+    const validUrl = kind === 'header' ? validXHeaderUrl : validXAvatarUrl;
+    if (!candidate || typeof candidate !== 'object') throw Error(invalidError);
+    if (candidate.userId) state.userId = candidate.userId;
+    if (candidate[emptyFlag] === true) {
+      if (state.currentVersion !== null) {
+        state.currentVersion = null;
+        if (state.history.length && state.history.at(-1)?.versionId !== null) {
+          state.history.push({ versionId: null, [emptyFlag]: true, detectedAt: now });
+          state.historyDirty = true;
+        }
+      }
+      state.baseline = true;
+      state.failures = 0;
+      delete state.reason;
+      state.lastCheckedAt = now;
+      state.nextAt = now + interval;
+      return;
+    }
+    if (!validId(candidate.versionId) || !validUrl(candidate.mediaUrl)) throw Error(invalidError);
+    const versionId = candidate.versionId;
+    const existing = state.records[versionId];
+    if (existing) {
+      existing.lastSeenAt = now;
+      if (!existing.archiveDone) {
+        existing.mediaUrl = candidate.mediaUrl;
+        existing.fallbackUrls = Array.isArray(candidate.fallbackUrls) ? candidate.fallbackUrls : [];
+      }
+      if (state.history.at(-1)?.versionId !== versionId) {
+        state.history.push({
+          versionId,
+          versionSource: candidate.versionSource,
+          pathHash: candidate.pathHash,
+          detectedAt: now,
+          index: existing.index,
+          reverted: true,
+        });
+        state.historyDirty = true;
+      }
+    } else {
+      const index = state.nextIndex++;
+      const base = `x/${name}/${kind}/${sequence(index)}_${dateJST(now)}_${versionId}`;
+      state.records[versionId] = {
+        index,
+        versionId,
+        versionSource: candidate.versionSource,
+        pathHash: candidate.pathHash,
+        base,
+        mediaUrl: candidate.mediaUrl,
+        fallbackUrls: Array.isArray(candidate.fallbackUrls) ? candidate.fallbackUrls : [],
+        detectedAt: now,
+        lastSeenAt: now,
+        archiveDone: false,
+        attempts: 0,
+        retryAt: 0,
+      };
+      state.history.push({
+        versionId,
+        versionSource: candidate.versionSource,
+        pathHash: candidate.pathHash,
+        detectedAt: now,
+        index,
+      });
+      state.historyDirty = true;
+    }
+    state.currentVersion = versionId;
+    state.lastCheckedAt = now;
+    state.baseline = true;
+    state.failures = 0;
+    delete state.reason;
+    state.nextAt = now + interval;
+  }
+  ingestAvatar(name, candidate, now = Date.now()) {
+    return this.ingestProfileMedia('avatar', name, candidate, now);
+  }
+  ingestHeader(name, candidate, now = Date.now()) {
+    return this.ingestProfileMedia('header', name, candidate, now);
+  }
+  async pollAvatar(name, now = Date.now()) {
+    if (this.stopping) return;
+    const a = this.account(name);
+    const wantAvatar = this.avatarEnabled && typeof this.archive.downloadAvatar === 'function' && now >= ((a.avatar?.nextAt) || 0);
+    const wantHeader = this.headerEnabled && typeof this.archive.downloadHeader === 'function' && now >= ((a.header?.nextAt) || 0);
+    if (!wantAvatar && !wantHeader) return;
+    let payload;
+    try {
+      payload = await this.json(`https://api.fxtwitter.com/${name}`);
+    } catch (error) {
+      if (error.code) throw error;
+      const failReason = safeReason(error);
+      if (wantAvatar) {
+        const avatar = this.avatarState(a);
+        avatar.failures++;
+        avatar.reason = failReason;
+        avatar.nextAt = now + Math.min(3600000, 300000 * 2 ** Math.min(avatar.failures, 4));
+        log('X_AVATAR_CHECK_FAILED', { username: name, reason: failReason });
+      }
+      if (wantHeader) {
+        const header = this.headerState(a);
+        header.failures++;
+        header.reason = failReason;
+        header.nextAt = now + Math.min(3600000, 300000 * 2 ** Math.min(header.failures, 4));
+        log('X_HEADER_CHECK_FAILED', { username: name, reason: failReason });
+      }
+      this.persist();
+      return;
+    }
+    if (wantAvatar) {
+      try {
+        const candidate = normalizeFxProfileAvatar(payload, name, now);
+        this.ingestAvatar(name, candidate, now);
+        if (candidate.officialCounts) a.officialCounts = mergeOfficialCounts(a.officialCounts, candidate.officialCounts);
+      } catch (error) {
+        if (error.code) throw error;
+        const avatar = this.avatarState(a);
+        avatar.failures++;
+        avatar.reason = safeReason(error);
+        avatar.nextAt = now + Math.min(3600000, 300000 * 2 ** Math.min(avatar.failures, 4));
+        log('X_AVATAR_CHECK_FAILED', { username: name, reason: avatar.reason });
+      }
+    }
+    if (wantHeader) {
+      try {
+        const candidate = normalizeFxProfileHeader(payload, name);
+        this.ingestHeader(name, candidate, now);
+      } catch (error) {
+        if (error.code) throw error;
+        const header = this.headerState(a);
+        header.failures++;
+        header.reason = safeReason(error);
+        header.nextAt = now + Math.min(3600000, 300000 * 2 ** Math.min(header.failures, 4));
+        log('X_HEADER_CHECK_FAILED', { username: name, reason: header.reason });
+      }
+    }
+    this.persist();
+  }
+  async archiveProfileMedia(kind, now = Date.now()) {
+    const enabled = kind === 'header' ? this.headerEnabled : this.avatarEnabled;
+    const downloader = kind === 'header' ? this.archive.downloadHeader : this.archive.downloadAvatar;
+    const historyWriter = kind === 'header' ? this.archive.writeHeaderHistory : this.archive.writeAvatarHistory;
+    const tag = kind === 'header' ? 'HEADER' : 'AVATAR';
+    if (!enabled || this.stopping || typeof downloader !== 'function') return;
+    let changed = false;
+    for (const name of this.names()) {
+      if (this.stopping) break;
+      const a = this.account(name);
+      const state = a[kind];
+      if (!state) continue;
+      const pending = Object.values(state.records)
+        .filter(record => !record.archiveDone && now >= (record.retryAt || 0))
+        .sort((left, right) => left.index - right.index);
+      for (const record of pending) {
+        if (this.stopping) break;
+        changed = true;
+        try {
+          const saved = await downloader.call(this.archive, name, record);
+          record.archiveDone = true;
+          record.relativePath = saved.relativePath;
+          record.bytes = saved.bytes;
+          record.retryAt = 0;
+          record.attempts = 0;
+          delete record.reason;
+          state.historyDirty = true;
+          log(`X_${tag}_SAVED`, { username: name, versionId: record.versionId, bytes: saved.bytes });
+        } catch (error) {
+          record.attempts = (record.attempts || 0) + 1;
+          record.reason = safeReason(error);
+          record.retryAt = now + Math.min(3600000, 60000 * 2 ** Math.min(record.attempts, 6));
+          log(`X_${tag}_ARCHIVE_RETRY`, { username: name, versionId: record.versionId, reason: record.reason });
+        }
+      }
+      if (state.historyDirty && !this.stopping && typeof historyWriter === 'function') {
+        try {
+          const prefix = `x/${name}/`;
+          const payload = {
+            version: 1,
+            platform: 'x',
+            kind,
+            username: name,
+            userId: state.userId || null,
+            currentVersion: state.currentVersion || null,
+            updatedAt: new Date(now).toISOString(),
+            versions: Object.values(state.records).sort((left, right) => left.index - right.index).map(record => ({
+              index: record.index,
+              versionId: record.versionId,
+              versionSource: record.versionSource,
+              pathHash: record.pathHash,
+              relativePath: record.relativePath ? (record.relativePath.startsWith(prefix) ? record.relativePath.slice(prefix.length) : record.relativePath) : null,
+              bytes: record.bytes || null,
+              detectedAt: record.detectedAt,
+              lastSeenAt: record.lastSeenAt,
+            })),
+            history: state.history,
+          };
+          historyWriter.call(this.archive, name, payload);
+          state.historyDirty = false;
+          changed = true;
+          log(`X_${tag}_HISTORY_SAVED`, { username: name, versions: Object.keys(state.records).length });
+        } catch (error) {
+          log(`X_${tag}_HISTORY_RETRY`, { username: name, reason: safeReason(error) });
+        }
+      }
+    }
+    if (changed) this.persist();
+  }
+  async archiveAvatars(now = Date.now()) {
+    return this.archiveProfileMedia('avatar', now);
+  }
+  async archiveHeaders(now = Date.now()) {
+    return this.archiveProfileMedia('header', now);
   }
   coverageState(name) {
     if (!this.archiveCoverage.has(name)) this.archiveCoverage.set(name, {
@@ -257,6 +503,28 @@ export class XWatcher {
       // Use the unfiltered response size: normalization may remove unrelated rows.
       const rawRows=payload.results.flatMap(row=>row?.type==='thread'?row.statuses:[row]);
       a.officialCounts = mergeOfficialCounts(a.officialCounts, fxOfficialCounts(rawRows, name, now));
+      if (this.avatarEnabled) {
+        try {
+          const avatarCandidate = extractFxAvatar(rawRows, name);
+          if (avatarCandidate) this.ingestAvatar(name, avatarCandidate, now);
+        } catch (avatarError) {
+          const avatar = this.avatarState(a);
+          avatar.failures++;
+          avatar.reason = safeReason(avatarError);
+          log('X_AVATAR_EXTRACT_FAILED', { username: name, reason: avatar.reason });
+        }
+      }
+      if (this.headerEnabled) {
+        try {
+          const headerCandidate = extractFxHeader(rawRows, name);
+          if (headerCandidate) this.ingestHeader(name, headerCandidate, now);
+        } catch (headerError) {
+          const header = this.headerState(a);
+          header.failures++;
+          header.reason = safeReason(headerError);
+          log('X_HEADER_EXTRACT_FAILED', { username: name, reason: header.reason });
+        }
+      }
       const shortTimeline=!fallback&&rows.length>0&&rawRows.length<100;
       const covers=anchor=>shortTimeline||!!(anchor&&rows.some(e=>eventKey(e)===anchor));
       if(fallback) {
@@ -606,7 +874,7 @@ export class XWatcher {
     const running=Object.values(this.state.history).find(j=>['working','importing'].includes(j.status));
     for(const job of Object.values(this.state.history)) if(active(job.status)||job.fetchDone&&!job.reported)this.writeJob(job,now);
     const data={at:now,enabled:true,phase:this.stopping?'stopped':'running',pool:this.state.pool,
-      targets:this.names().map(username=>{const a=this.account(username);return {username,failures:a.failures,reason:a.reason,pending:Object.keys(a.pending).length,saved:a.coverage?.uniquePosts,lastSuccess:a.lastSuccess,officialCounts:a.officialCounts,coverage:a.coverage};}),
+      targets:this.names().map(username=>{const a=this.account(username);const mediaSummary=state=>({baseline:!!state.baseline,versions:Object.keys(state.records||{}).length,pending:Object.values(state.records||{}).filter(record=>!record.archiveDone).length,failures:state.failures||0,currentVersion:state.currentVersion||null,lastCheckedAt:state.lastCheckedAt||0});return {username,failures:a.failures,reason:a.reason,pending:Object.keys(a.pending).length,saved:a.coverage?.uniquePosts,lastSuccess:a.lastSuccess,officialCounts:a.officialCounts,coverage:a.coverage,...(a.avatar?{avatar:mediaSummary(a.avatar)}:{}),...(a.header?{header:mediaSummary(a.header)}:{})};}),
       history:running?{username:running.username,status:running.status}:null,
       historyJobs:Object.values(this.state.history).sort((a,b)=>Number(active(b.status)||!!(b.fetchDone&&!b.reported))-Number(active(a.status)||!!(a.fetchDone&&!a.reported))||b.at-a.at).slice(0,50).map(job=>this.historyReport(job,now))};
     this.healthWriter ||= createHealthWriter(path.join(this.dir,'health.json'), {
@@ -707,6 +975,9 @@ export class XWatcher {
     await this.hydrateArchiveProgress();
     await this.manualRequests(now);
     for(const name of this.names())await this.pollAccount(name,now);
+    for(const name of this.names())await this.pollAvatar(name,now);
+    await this.archiveAvatars(now);
+    await this.archiveHeaders(now);
     await this.archivePending(now);
     await this.refreshArchiveCoverage(now);
     await this.finishHistories();
@@ -733,7 +1004,7 @@ export async function run({env=process.env,args=process.argv}={}) {
     return;
   }
   const watcher=new XWatcher({stateDir,root,env,settings:()=>readSettings(settingsFile(env))});
-  log('X_WATCH_STARTED',{intervalSeconds:watcher.interval/1000,historyEnabled:env.X_HISTORY_ENABLED==='1'});
+  log('X_WATCH_STARTED',{intervalSeconds:watcher.interval/1000,avatarEnabled:watcher.avatarEnabled,avatarIntervalSeconds:watcher.avatarInterval/1000,headerEnabled:watcher.headerEnabled,headerIntervalSeconds:watcher.headerInterval/1000,historyEnabled:env.X_HISTORY_ENABLED==='1'});
   let stopping=false;
   const stop=()=>{stopping=true;watcher.stopping=true;watcher.childProcess?.kill('SIGTERM');watcher.poolProcess?.kill('SIGTERM');};
   for(const signal of ['SIGINT','SIGTERM'])process.on(signal,stop);

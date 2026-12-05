@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { coverageFor } from '../../viewer/web/pages/home.js';
-import { gridSize, textTokens, xArchivedPostCount, xMediaParams } from '../../viewer/web/pages/x.js';
+import { gridSize, textTokens, xArchivedPostCount, xMediaParams, xTabs } from '../../viewer/web/pages/x.js';
 
 test('X media collage uses all four layouts and omits a pure-text placeholder', () => {
   assert.deepEqual([0, 1, 2, 3, 4, 5].map(gridSize), [0, 1, 2, 3, 4, 4]);
@@ -22,7 +22,7 @@ test('X Media wall requests visual posts, respects narrower filters, and exclude
 });
 
 test('X archived post counts match official statuses_count scope across list and account views', () => {
-  const countsByKind = { post: 4000, quote: 283, reply: 5374, repost: 399 };
+  const countsByKind = { post: 4000, quote: 283, reply: 5374, repost: 399, avatar: 3, header: 2 };
   const total = xArchivedPostCount(countsByKind);
   assert.equal(total, 10056);
   assert.deepEqual(
@@ -30,4 +30,11 @@ test('X archived post counts match official statuses_count scope across list and
     { total: 10186, archivedPosts: total },
   );
   assert.equal(xArchivedPostCount({}), 0);
+  const avatarTab = xTabs.find(tab => tab.value === 'avatars');
+  const headerTab = xTabs.find(tab => tab.value === 'headers');
+  const mediaTab = xTabs.find(tab => tab.value === 'media');
+  assert.deepEqual(avatarTab?.kinds, ['avatar']);
+  assert.deepEqual(headerTab?.kinds, ['header']);
+  assert.equal(mediaTab?.kinds?.includes('avatar'), false);
+  assert.equal(mediaTab?.kinds?.includes('header'), false);
 });

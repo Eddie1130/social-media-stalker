@@ -78,7 +78,7 @@ function healthBadge(health) {
   return element('span', `archive-health ${className}`, label);
 }
 
-export function profile(context, accounts, { stats, openAvatar } = {}) {
+export function profile(context, accounts, { stats, openAvatar, openHeader } = {}) {
   const { account, route, name } = context;
   const selector = element('select', 'archive-profile-select');
   selector.setAttribute('aria-label', '切換封存帳號');
@@ -100,7 +100,24 @@ export function profile(context, accounts, { stats, openAvatar } = {}) {
       account.officialCounts?.extra?.approximateFollowers ? '近似值' : account.officialCounts?.source === 'statsV2' ? 'statsV2' : null),
     stat('追蹤中', formatNumber(officialCount(account, 'following')), relationshipUrl(route, 'following'),
       account.officialCounts?.source === 'statsV2' ? 'statsV2' : null));
-  return element('header', 'archive-profile',
+  const headerUrl = localMediaUrl(account.headerUrl);
+  const card = element('header', `archive-profile${headerUrl ? ' has-banner' : ''}`);
+  if (headerUrl) {
+    const image = element('img');
+    image.src = headerUrl;
+    image.alt = '';
+    image.decoding = 'async';
+    const banner = openHeader
+      ? button(image, openHeader, 'archive-profile-banner')
+      : element('div', 'archive-profile-banner', image);
+    if (openHeader) banner.setAttribute('aria-label', '檢視歷史橫幅');
+    image.addEventListener('error', () => {
+      banner.remove();
+      card.classList.remove('has-banner');
+    }, { once: true });
+    card.append(banner);
+  }
+  card.append(
     element('div', 'archive-profile-picture', pictureControl),
     element('div', 'archive-profile-identity',
       element('p', 'archive-profile-label', `${name} 封存`),
@@ -108,7 +125,9 @@ export function profile(context, accounts, { stats, openAvatar } = {}) {
       element('div', 'archive-profile-controls', selector, healthBadge(account.health),
         account.liveNow && element('span', 'archive-health is-warning', 'LIVE 直播中'),
         link('追蹤關係', relationshipUrl(route), 'archive-button'))),
-    counts);
+    counts,
+  );
+  return card;
 }
 
 export function thumbnail(media, label = '封存媒體') {
@@ -440,6 +459,7 @@ export async function mountPlatform(context, config) {
     profileSlot.replaceChildren(profile({ ...context, account, name: config.name }, accounts, {
       stats: config.stats,
       openAvatar: config.avatarTab ? () => changeTab(config.avatarTab) : null,
+      openHeader: config.headerTab ? () => changeTab(config.headerTab) : null,
     }));
   }
   showProfile([]);

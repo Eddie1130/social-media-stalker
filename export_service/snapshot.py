@@ -185,7 +185,8 @@ class Snapshot:
         if (
             Path(relative).suffix.lower() not in MEDIA
             and Path(relative).name != "caption.txt"
-            and not (self.platform == "ig" and relative.endswith("/avatar/history.json"))
+            and not (self.platform in {"ig", "x"} and relative.endswith("/avatar/history.json"))
+            and not (self.platform == "x" and relative.endswith("/header/history.json"))
             and not (self.platform == "x" and re.search(r"/posts/\d+\.txt$", relative))
         ):
             return
@@ -268,6 +269,35 @@ class Snapshot:
         self.account_roots = [base]
         self.walk(base + "/media")
         self.walk(base + "/posts")
+        for kind in ("avatar", "header"):
+            self.walk(base + "/" + kind)
+            history_file = self.root / base / kind / "history.json"
+            if not history_file.exists():
+                continue
+            history_rel = f"{base}/{kind}/history.json"
+            try:
+                with safe_open(self.root, history_rel) as stream:
+                    info = os.fstat(stream.fileno())
+                    data = json.load(stream) if max(info.st_mtime_ns, info.st_ctime_ns) <= self.cutoff else None
+                if isinstance(data, dict) and isinstance(data.get("versions"), list):
+                    for item in data["versions"]:
+                        if not isinstance(item, dict):
+                            continue
+                        rel = item.get("relativePath")
+                        if not isinstance(rel, str) or not rel:
+                            continue
+                        relative = rel if rel.startswith(base + "/") else f"{base}/{rel}"
+                        resolved = self.add(relative, True) or relative
+                        self.records.append({
+                            "kind": kind,
+                            "id": item.get("versionId"),
+                            "publishedAt": item.get("detectedAt"),
+                            "url": f"https://x.com/{self.name}",
+                            "caption": "",
+                            "files": [resolved],
+                        })
+            except (OSError, ValueError, KeyError):
+                self.missing.append(history_rel)
         posts = self.root / base / "posts"
         if not posts.exists():
             return

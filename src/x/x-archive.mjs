@@ -5,9 +5,12 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { atomic } from '../shared/error-monitor.mjs';
 import { mediaExtension } from '../instagram/story-archive.mjs';
-import { validXUsername, xArchiveCategory, xKinds } from './x-model.mjs';
+import { validXAvatarUrl, validXHeaderUrl, validXUsername, xArchiveCategory, xKinds } from './x-model.mjs';
 
 const validId = value => typeof value === 'string' && /^[1-9]\d{0,24}$/.test(value);
+const validProfileMediaBase = (kind, username, base) => typeof base === 'string' &&
+  base.startsWith(`x/${username}/${kind}/`) &&
+  new RegExp(`^x/[a-z0-9_]{1,15}/${kind}/\\d{5,}_\\d{8}_\\d{6}_JST_(?:\\d{1,30}|sha256_[a-f0-9]{32})$`).test(base);
 const accountBase = (username, manual = false) => `x/${manual ? 'manual/' : ''}${username}`;
 export function validXMediaUrl(value) {
   try {
@@ -16,7 +19,7 @@ export function validXMediaUrl(value) {
   } catch { return false; }
 }
 function safePath(root, relative, { mkdir = false } = {}) {
-  if (!path.isAbsolute(root) || typeof relative !== 'string' || !/^x\/(?:manual\/)?[a-z0-9_]{1,15}\/(?:media|posts)\//.test(relative) || relative.split(/[\\/]/).some(p => !p || p === '.' || p === '..') || relative.includes('\0')) throw Error('X_UNSAFE_PATH');
+  if (!path.isAbsolute(root) || typeof relative !== 'string' || !/^x\/(?:(?:manual\/)?[a-z0-9_]{1,15}\/(?:media|posts)|[a-z0-9_]{1,15}\/(?:avatar|header))\//.test(relative) || relative.split(/[\\/]/).some(p => !p || p === '.' || p === '..') || relative.includes('\0')) throw Error('X_UNSAFE_PATH');
   const rootStat = fs.lstatSync(root);
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw Error('X_UNSAFE_PATH');
   let current = root;
@@ -48,6 +51,20 @@ export function xFile(root, record) {
   } finally { fs.closeSync(descriptor); }
   return file;
 }
+function xProfileMediaFile(kind, root, record) {
+  const file = safePath(root, record?.relativePath);
+  if (!new RegExp(`^x/[a-z0-9_]{1,15}/${kind}/\\d{5,}_\\d{8}_\\d{6}_JST_(?:\\d{1,30}|sha256_[a-f0-9]{32})\\.(jpg|png|webp)$`).test(record.relativePath)) throw Error('X_UNSAFE_PATH');
+  const descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    const stat = fs.fstatSync(descriptor), prefix = Buffer.alloc(32), count = fs.readSync(descriptor, prefix, 0, 32, 0);
+    if (!stat.isFile() || !Number.isSafeInteger(record.bytes) || stat.size !== record.bytes || stat.size < 12) throw Error('X_FILE_INCOMPLETE');
+    try { if (mediaExtension(prefix.subarray(0, count), 1) !== path.extname(file)) throw Error('X_FILE_INCOMPLETE'); }
+    catch { throw Error('X_FILE_INCOMPLETE'); }
+  } finally { fs.closeSync(descriptor); }
+  return file;
+}
+export function xAvatarFile(root, record) { return xProfileMediaFile('avatar', root, record); }
+export function xHeaderFile(root, record) { return xProfileMediaFile('header', root, record); }
 function reason(error) {
   if (/^X_[A-Z0-9_]+$/.test(error.message || '')) return error.message;
   if (['ENOSPC', 'EDQUOT', 'EROFS', 'EIO', 'EACCES', 'EPERM'].includes(error.code)) return `X_STORAGE_${error.code}`;
@@ -223,6 +240,87 @@ export class XArchive {
     try { fs.writeFileSync(temporary, [event.url, event.text].join('\n\n'), { flag: 'wx', mode: 0o600 }); fs.renameSync(temporary, textFile); }
     finally { fs.rmSync(temporary, { force: true }); }
     return result;
+  }
+  async downloadProfileImage(kind, username, item, urlValidator, missingError) {
+    if (!validXUsername(username) || !validProfileMediaBase(kind, username, item?.base)) throw Error('X_UNSAFE_PATH');
+    for (const extension of ['.jpg', '.png', '.webp']) {
+      const relativePath = item.base + extension, file = safePath(this.root, relativePath, { mkdir: true });
+      if (!fs.existsSync(file)) continue;
+      const bytes = fs.lstatSync(file).size, record = { relativePath, bytes };
+      xProfileMediaFile(kind, this.root, record);
+      return { ...record, reused: true };
+    }
+    const urls = [...new Set([item?.mediaUrl, ...(Array.isArray(item?.fallbackUrls) ? item.fallbackUrls : [])].filter(value => typeof value === 'string' && value))];
+    if (!urls.length) throw Error(missingError);
+    for (const candidate of urls) {
+      if (!urlValidator(candidate)) throw Error('X_UNEXPECTED_CDN_URL');
+    }
+    const maxBytes = Math.min(this.maxBytes, 50_000_000);
+    for (let index = 0; index < urls.length; index++) {
+      const temporary = safePath(this.root, `${item.base}.${randomUUID()}.part`, { mkdir: true });
+      const signal = AbortSignal.timeout(Math.min(this.timeoutMs, 60000));
+      let url = urls[index], response;
+      try {
+        for (let count = 0; ; count++) {
+          if (!urlValidator(url)) throw Error('X_UNEXPECTED_CDN_URL');
+          response = await this.fetchImpl(url, { redirect: 'manual', signal, headers: { 'accept-encoding': 'identity' } });
+          if (![301, 302, 303, 307, 308].includes(response.status)) break;
+          await response.body?.cancel();
+          if (count >= 3) throw Error('X_TOO_MANY_REDIRECTS');
+          const location = response.headers.get('location');
+          if (!location) throw Error('X_INVALID_REDIRECT');
+          url = new URL(location, url).href;
+        }
+        if (response.status === 404 && index < urls.length - 1) {
+          await response.body?.cancel();
+          continue;
+        }
+        if (response.status !== 200) { await response.body?.cancel(); throw Error(`X_HTTP_${response.status}`); }
+        const length = response.headers.get('content-length'), expected = length === null ? null : Number(length);
+        const encoding = response.headers.get('content-encoding');
+        if ((encoding && encoding !== 'identity') || (expected !== null && (!Number.isSafeInteger(expected) || expected < 12 || expected > maxBytes))) {
+          await response.body?.cancel(); throw Error('X_INVALID_CONTENT_LENGTH');
+        }
+        if (!response.body) throw Error('X_EMPTY_MEDIA');
+        let bytes = 0, prefix = Buffer.alloc(0);
+        const meter = new Transform({ transform: (chunk, _encoding, done) => {
+          bytes += chunk.length;
+          if (bytes > maxBytes) return done(Error('X_FILE_TOO_LARGE'));
+          if (prefix.length < 32) prefix = Buffer.concat([prefix, chunk.subarray(0, 32 - prefix.length)]);
+          done(null, chunk);
+        } });
+        await pipeline(Readable.fromWeb(response.body), meter, fs.createWriteStream(temporary, { flags: 'wx', mode: 0o600 }), { signal });
+        if (bytes < 12 || (expected !== null && expected !== bytes)) throw Error('X_INCOMPLETE_DOWNLOAD');
+        let extension;
+        try { extension = mediaExtension(prefix, 1); } catch { throw Error('X_UNEXPECTED_MEDIA_CONTENT'); }
+        const relativePath = item.base + extension, destination = safePath(this.root, relativePath);
+        const descriptor = fs.openSync(temporary, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        try { fs.fsyncSync(descriptor); } finally { fs.closeSync(descriptor); }
+        try { fs.linkSync(temporary, destination); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+        xProfileMediaFile(kind, this.root, { relativePath, bytes });
+        requireSameFile(temporary, destination);
+        return { relativePath, bytes, reused: false };
+      } finally { fs.rmSync(temporary, { force: true }); }
+    }
+    throw Error('X_HTTP_404');
+  }
+  async downloadAvatar(username, item) {
+    return this.downloadProfileImage('avatar', username, item, validXAvatarUrl, 'X_AVATAR_URL_MISSING');
+  }
+  async downloadHeader(username, item) {
+    return this.downloadProfileImage('header', username, item, validXHeaderUrl, 'X_HEADER_URL_MISSING');
+  }
+  writeProfileHistory(kind, username, payload, invalidError) {
+    if (!validXUsername(username) || !payload || typeof payload !== 'object' || Array.isArray(payload)) throw Error(invalidError);
+    const file = safePath(this.root, `x/${username}/${kind}/history.json`, { mkdir: true });
+    atomic(file, payload);
+    return file;
+  }
+  writeAvatarHistory(username, payload) {
+    return this.writeProfileHistory('avatar', username, payload, 'X_INVALID_AVATAR_HISTORY');
+  }
+  writeHeaderHistory(username, payload) {
+    return this.writeProfileHistory('header', username, payload, 'X_INVALID_HEADER_HISTORY');
   }
   async *coverageEntries(username) {
     if (!validXUsername(username)) throw Error('X_INVALID_USERNAME');

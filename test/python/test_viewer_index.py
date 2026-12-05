@@ -232,6 +232,52 @@ class CatalogTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             safe_open(self.root, "../../outside.jpg")
 
+    def test_x_avatars_populate_account_portrait_and_avatar_filter(self):
+        self.x()
+        older = "x/alice/avatar/00001_20260101_090000_JST_1001.jpg"
+        newer = "x/alice/avatar/00002_20260103_090000_JST_2002.jpg"
+        banner = "x/alice/header/00001_20260104_090000_JST_1690175171.jpg"
+        self.write(self.root, older, b"\xff\xd8\xff\xe0" + b"a" * 16)
+        self.write(self.root, newer, b"\xff\xd8\xff\xe0" + b"b" * 16)
+        self.write(self.root, banner, b"\xff\xd8\xff\xe0" + b"c" * 16)
+        self.write(self.root, "x/alice/avatar/history.json", {
+            "version": 1,
+            "platform": "x",
+            "username": "alice",
+            "currentVersion": "2002",
+            "versions": [
+                {"index": 1, "versionId": "1001", "relativePath": "avatar/00001_20260101_090000_JST_1001.jpg", "detectedAt": 1767225600000},
+                {"index": 2, "versionId": "2002", "relativePath": "avatar/00002_20260103_090000_JST_2002.jpg", "detectedAt": 1767398400000},
+            ],
+            "history": [],
+        })
+        self.write(self.root, "x/alice/header/history.json", {
+            "version": 1,
+            "platform": "x",
+            "kind": "header",
+            "username": "alice",
+            "currentVersion": "1690175171",
+            "versions": [
+                {"index": 1, "versionId": "1690175171", "relativePath": "header/00001_20260104_090000_JST_1690175171.jpg", "detectedAt": 1767484800000},
+            ],
+            "history": [],
+        })
+        self.assertTrue(self.index.refresh())
+        catalog = self.index.current
+        account = catalog.account_results("x")["items"][0]
+        self.assertEqual(account["countsByKind"]["avatar"], 2)
+        self.assertEqual(account["countsByKind"]["header"], 1)
+        self.assertEqual(account["ownMediaPosts"], 1)
+        self.assertEqual(account["latestPostAt"], "2026-01-02T15:00:00Z")
+        avatars = catalog.search({"platform": ["x"], "account": ["alice"], "kind": ["avatar"], "sort": ["published_desc"]})
+        self.assertEqual(avatars["total"], 2)
+        self.assertEqual(avatars["items"][0]["sourceUrl"], "https://x.com/alice")
+        self.assertIsNone(avatars["items"][0]["embedUrl"])
+        self.assertEqual(account["avatarUrl"], avatars["items"][0]["media"][0]["url"])
+        headers = catalog.search({"platform": ["x"], "account": ["alice"], "kind": ["header"], "sort": ["published_desc"]})
+        self.assertEqual(headers["total"], 1)
+        self.assertEqual(account["headerUrl"], headers["items"][0]["media"][0]["url"])
+
 
 if __name__ == "__main__":
     unittest.main()

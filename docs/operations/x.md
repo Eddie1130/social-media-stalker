@@ -52,6 +52,8 @@ flowchart TD
 | `X_ENABLED` | `1` | 設為 `0` 停用 X Worker 與傳送；既有設定與檔案保留 |
 | `X_TARGET_USERNAMES` | 空白 | 逗號分隔初始帳號，僅於**全新 Telegram 設定初始化**時匯入擁有者 |
 | `X_CHECK_INTERVAL_SECONDS` | `300` | 日常 FxTwitter 輪詢間隔（`60–86400` 秒） |
+| `X_AVATAR_ENABLED`／`X_AVATAR_INTERVAL_SECONDS` | `1`／`3600` | 頭像高畫質版本追蹤與靜默歷史封存開關與補查間隔（`300–86400` 秒） |
+| `X_HEADER_ENABLED`／`X_HEADER_INTERVAL_SECONDS` | `1`／`3600` | 橫幅（`header_photo`）1500×500 高畫質版本追蹤與靜默歷史封存開關與補查間隔（`300–86400` 秒） |
 | `X_WORK_INTERVAL_SECONDS` | `5` | 內部工作迴圈間隔（`1–60` 秒），不影響輪詢週期 |
 | `X_HISTORY_ENABLED` | `1` | 設為 `0` 暫停歷史回補任務並保留佇列；日常監控照常運行 |
 | `X_RELATIONSHIPS_ENABLED` | `1` | 設為 `0` 暫停每日追蹤者／追蹤中快照 |
@@ -85,6 +87,7 @@ flowchart TD
     ```
     （支援 `--post-id <id>`、`--dry-run` 與 `--force`；遇帳號池限流時安全保留 checkpoint 並回傳 exit code `2`。）
 - **檔案上傳上限**：透過 `igctl` 內建 Local Bot API 時單檔上限為 **2,000 MB**（若改用雲端 Bot API 則為 50 MB）；超過上限的檔案保留於本機並於聊天室回報。單則超過 10 件媒體分組傳送，超長文案自動接續補發文字。
+- **頭像與橫幅（`header_photo`）版本追蹤與去重**：啟用 `X_AVATAR_ENABLED=1` 與 `X_HEADER_ENABLED=1`（預設）時，`x-watch` 會先於每次日常 FxTwitter 時間軸輪詢中零額外請求地提取目標帳號頭像與橫幅；若帳號無貼文或時間軸未帶個人資料欄位則共用一次 FxTwitter Profile API 查詢定時補查。頭像自動去除 `_normal`／`_200x200`／`_400x400` 等後綴抓取原圖（白名單 `pbs.twimg.com/profile_images/`，404 自動回退 `_400x400` 與原回應版本，安全略過預設頭像）；橫幅優先抓取 `pbs.twimg.com/profile_banners/{userId}/{bannerId}/1500x500` 高畫質版本（404 依序回退 `1080x360`、`600x200` 與基礎網址，無橫幅則安全略過）。版本識別優先採用路徑中的 `profile_image_id`／`profile_banner_id`，否則改以正規化路徑 SHA-256 雜湊值去重，採靜默歷史封存（不發送 Telegram 通知），分別原子寫入 `avatar/history.json` 與 `header/history.json`，並同步納入 ZIP 封存匯出與 Archive Viewer。
 - **多人與基準規則**：首次成功輪詢只建立基準並靜默封存，不補發既有貼文；新訂閱者加入已被監控的帳號也不重送舊內容。移除最後一位訂閱者才停止後續輪詢，已存檔案保留。
 
 ---
@@ -145,6 +148,10 @@ downloads/
       posts/<貼文ID>.json          # 日常／回補共用原始資料、ALT 與本機 manifest
       posts/<貼文ID>.txt
       media/<來源ID>_<序號>.jpg    # 圖片序號自 1 起算，影片／GIF 自 1001 起算
+      avatar/<序號>_<JST時間>_<版本ID>.jpg  # 高畫質頭像歷史版本（含 .png / .webp）
+      avatar/history.json          # 頭像版本清單與變更／回退紀錄
+      header/<序號>_<JST時間>_<版本ID>.jpg  # 高畫質橫幅（header_photo）歷史版本（含 .png / .webp）
+      header/history.json          # 橫幅版本清單與變更／回退紀錄
       alice_archive.sqlite         # Python 歷史回補 metadata 與搜尋 checkpoint
       alice_posts.jsonl            # Python 歷史匯出
       alice_summary.json / alice_media_urls.txt / media_manifest.json / extract.md

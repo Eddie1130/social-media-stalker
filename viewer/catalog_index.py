@@ -20,11 +20,11 @@ from shared.relationship_export import list_targets
 PLATFORMS = {"ig": "instagram", "x": "x", "tt": "tiktok"}
 KINDS = {
     "ig": {"post", "reel", "story", "highlight", "avatar"},
-    "x": {"post", "reply", "repost", "quote"},
+    "x": {"post", "reply", "repost", "quote", "avatar", "header"},
     "tt": {"post", "repost", "story", "profile", "like", "live"},
 }
 FOLDER_KINDS = {"posts": "post", "reposts": "repost", "stories": "story", "likes": "like", "highlight": "highlight",
-                "avatar": "avatar", "profile": "profile", "live": "live"}
+                "avatar": "avatar", "header": "header", "profile": "profile", "live": "live"}
 JST = timezone(timedelta(hours=9))
 VIDEO = {".mp4"}
 AUDIO = {".m4a"}
@@ -361,7 +361,7 @@ def archive_groups(snapshot):
         parent = object_value(record.get("meta")).get("parent")
         kind = record.get("kind")
         group_id = parent if kind in {"post", "reel", "highlight"} and parent else record.get("id") or record.get("url") or path
-        if kind in {"live", "avatar", "profile"}:
+        if kind in {"live", "avatar", "header", "profile"}:
             group_id = path
         if not group_id:
             # Track unusable records separately so each contributes to diagnostics.
@@ -640,11 +640,15 @@ def build_catalog(root, state, stats):
             media.update(attachments)
             counts = Counter(post.value["kind"] for post in archived)
             latest = max((post.published for post in archived if post.published is not None
-                          and post.value["kind"] not in {"avatar", "profile"}), default=None)
+                          and post.value["kind"] not in {"avatar", "header", "profile"}), default=None)
             portrait = max((post for post in archived if post.value["kind"] in {"avatar", "profile"}
                             and any(item["type"] == "image" for item in post.value["media"])),
                            key=lambda post: (post.published is not None, _published_ts(post)), default=None)
             avatar = next((item["url"] for item in portrait.value["media"] if item["type"] == "image"), None) if portrait else None
+            banner_post = max((post for post in archived if post.value["kind"] == "header"
+                               and any(item["type"] == "image" for item in post.value["media"])),
+                              key=lambda post: (post.published is not None, _published_ts(post)), default=None)
+            header_url = next((item["url"] for item in banner_post.value["media"] if item["type"] == "image"), None) if banner_post else None
             display_name = text_value(row.get("displayName") or row.get("nickname"), 250)
             if not display_name and platform == "tt" and portrait:
                 caption = portrait.value["caption"]
@@ -655,8 +659,8 @@ def build_catalog(root, state, stats):
                 "targetId": target_id, "avatarUrl": avatar, "countsByKind": dict(counts), "totalArchived": len(archived),
                 "officialCounts": official_counts(row), "latestPostAt": timestamp(latest),
                 "hasRelationships": name in relationships, "health": account_health(platform, row),
-                **({"ownMediaPosts": sum(post.value["kind"] in {"post", "quote"}
-                                        and bool(post.media_types & {"image", "video"}) for post in archived)}
+                **({"headerUrl": header_url, "ownMediaPosts": sum(post.value["kind"] in {"post", "quote"}
+                                         and bool(post.media_types & {"image", "video"}) for post in archived)}
                    if platform == "x" else {}),
                 **({"liveNow": row.get("liveNow")} if platform == "tt" else {}),
             })

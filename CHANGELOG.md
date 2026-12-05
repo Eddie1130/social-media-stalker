@@ -4,6 +4,13 @@
 
 - Telegram 在送出媒體前遇到暫時性讀取錯誤時，沿用原本的媒體分組，在 1、3、6 秒後分別重試。讀取失敗日誌記錄安全的原因代碼，方便區分檔案一時找不到與權限問題。
 
+## 2026-12-05｜補齊 X／Twitter 頭像與橫幅（`header_photo`）版本追蹤與歷史封存
+
+- **頭像與橫幅模型及高畫質下載（`src/x/x-model.mjs`、`src/x/x-archive.mjs`）**：新增頭像（`validXAvatarUrl`、`isDefaultXAvatarUrl`、`originalXAvatarUrl`、`xAvatarCandidateUrls`、`xAvatarVersionId`、`extractFxAvatar`、`normalizeFxProfileAvatar`）與橫幅（`validXHeaderUrl`、`canonicalXHeaderUrl`、`xHeaderCandidateUrls`、`xHeaderVersionId`、`extractFxHeader`、`normalizeFxProfileHeader`）解析，以及 `XArchive.downloadAvatar`／`downloadHeader` 與 `writeAvatarHistory`／`writeHeaderHistory`。頭像僅允許 `pbs.twimg.com/profile_images/` 白名單並去除縮圖尺寸後綴抓取原圖（404 回退 `_400x400` 與原回應版本，略過預設頭像）；橫幅僅允許 `pbs.twimg.com/profile_banners/` 白名單並優先抓取 `/1500x500` 高畫質版本（404 依序回退 `/1080x360`、`/600x200` 與基礎網址，無橫幅則安全略過）。皆優先以路徑數字 ID、次以正規化路徑 SHA-256 去重，經 magic bytes 與不可變連結原子發布至 `downloads/x/{帳號}/{avatar,header}/`。
+- **日常零額外請求追蹤與補查（`src/x/x-watch.mjs`、`docker/compose.x.yml`、`.env.example`）**：新增 `X_AVATAR_ENABLED`／`X_AVATAR_INTERVAL_SECONDS` 與 `X_HEADER_ENABLED`／`X_HEADER_INTERVAL_SECONDS`（預設 `1`／`3600`）。有貼文帳號直接從日常 FxTwitter 時間軸回應提取頭像與橫幅零額外請求；無貼文或未帶個人資料欄位的帳號則共用一次 FxTwitter Profile API 查詢補查，錯誤獨立隔離於 `avatar.failures`／`header.failures` 不影響貼文監控與容器健康，採靜默歷史封存並記錄變更、回退與清除至各自 `history.json`。
+- **封存匯出與 Archive Viewer 整合（`export_service/snapshot.py`、`viewer/catalog_index.py`、`viewer/web/`）**：ZIP 封存匯出納入 `x/{帳號}/{avatar,header}/` 與 `history.json`（含零貼文純頭像／橫幅帳號）；Archive Viewer 索引 X `avatar` 與 `header` 類型，自動於 X 帳號頁頂部顯示真實封存頭像與橫幅並新增「頭像紀錄」與「橫幅紀錄」分頁（支援點擊頂部頭像／橫幅直達），且維持貼文官方口徑與媒體牆不計入頭像與橫幅。
+- **測試與文件**：新增 `test/node/x-avatar.test.mjs`，擴充 `test/node/viewer-x-view.test.mjs`、`test/runtime/runtime_export.py` 與 `test/python/test_viewer_index.py`，並更新 `docs/operations/x.md` 與 `docs/architecture/archive-viewer.md`。
+
 ## 2026-12-05｜修正 Archive Viewer X 貼文封存數對照口徑不一致
 
 - **統一 X 封存貼文分子口徑（`viewer/web/pages/home.js`、`viewer/web/pages/x.js`）**：修正 `/x` 平台列表頁（原本未計入 `repost`）與 `/x/{account}` 帳號頁（原本僅計入 `post + quote`、未計入 `reply` 與 `repost`）在對照官方 `statuses_count` 時的分子落差，統一改為 `post + quote + reply + repost`，與 `/status` 監控狀態頁之 `uniquePosts` 及 X 官方口徑一致，並於 `test/node/viewer-x-view.test.mjs` 補齊單元測試。

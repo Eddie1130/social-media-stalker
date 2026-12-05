@@ -1,10 +1,17 @@
+import { createHash } from 'node:crypto';
 import { isOfficialCount } from '../shared/official-counts.mjs';
 
 export const xKinds = ['post', 'repost', 'reply', 'quote'];
 export const validXUsername = name => typeof name === 'string' && /^[a-z0-9_]{1,15}$/.test(name);
+export const xAvatarIdOK = value => typeof value === 'string' && /^(?:\d{1,30}|sha256_[a-f0-9]{32})$/.test(value);
+export const xHeaderIdOK = xAvatarIdOK;
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const reserved = new Set(['home', 'explore', 'search', 'settings', 'messages', 'notifications', 'i', 'intent', 'login', 'logout', 'signup', 'share', 'compose', 'privacy', 'tos']);
 const handle = value => String(value || '').replace(/^@/, '').toLowerCase();
+const hasExplicitPort = value => /^https:\/\/[^/]+:\d+(?:\/|$)/i.test(value);
+const hasTraversal = pathname => pathname.split('/').some(part => part === '.' || part === '..') || /%2e/i.test(pathname);
+const avatarSizeSuffix = /_(?:normal|bigger|mini|x96|\d+x\d+)(?=\.[a-z0-9]+$)/i;
+const bannerSizeSuffix = /\/(?:1500x500|1080x360|600x200|300x100|web|web_retina|mobile|mobile_retina|ipad|ipad_retina)$/i;
 function id(value) {
   // Reject numeric IDs: precision might already have been lost by JSON parsing.
   if (typeof value !== 'string' || !/^[1-9]\d{0,24}$/.test(value)) throw Error('X_INVALID_STATUS_ID');
@@ -168,4 +175,217 @@ function historyMedia(record) {
   if (Array.isArray(raw?.media?.all) || Array.isArray(raw?.media?.ordered)) return raw.media;
   if (Array.isArray(raw?.extended_entities?.media)) return { all: raw.extended_entities.media.map(item => ({ ...item, url: item.media_url_https || item.media_url, variants: item.video_info?.variants })) };
   return record.media;
+}
+
+export function isDefaultXAvatarUrl(value) {
+  if (typeof value !== 'string' || !value || /[\s\0]/.test(value) || hasExplicitPort(value)) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && !url.port &&
+      ['abs.twimg.com', 'pbs.twimg.com'].includes(url.hostname) &&
+      !hasTraversal(url.pathname) && url.pathname.includes('/default_profile_images/');
+  } catch { return false; }
+}
+
+export function validXAvatarUrl(value) {
+  if (typeof value !== 'string' || !value || /[\s\0]/.test(value) || hasExplicitPort(value)) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && !url.port &&
+      url.hostname === 'pbs.twimg.com' && url.pathname.startsWith('/profile_images/') &&
+      !hasTraversal(url.pathname) && !url.pathname.includes('/default_profile_images/');
+  } catch { return false; }
+}
+
+export function originalXAvatarUrl(value) {
+  if (!validXAvatarUrl(value)) throw Error('X_UNEXPECTED_CDN_URL');
+  const url = new URL(value);
+  url.search = '';
+  url.hash = '';
+  url.pathname = url.pathname.replace(avatarSizeSuffix, '');
+  if (!validXAvatarUrl(url.href)) throw Error('X_UNEXPECTED_CDN_URL');
+  return url.href;
+}
+
+export function xAvatarCandidateUrls(value) {
+  const canonical = originalXAvatarUrl(value);
+  const clean = new URL(value);
+  clean.search = '';
+  clean.hash = '';
+  const sized400 = new URL(canonical);
+  const replaced = sized400.pathname.replace(/(\.[a-z0-9]+)$/i, '_400x400$1');
+  const list = [canonical];
+  if (replaced !== sized400.pathname) {
+    sized400.pathname = replaced;
+    if (validXAvatarUrl(sized400.href) && !list.includes(sized400.href)) list.push(sized400.href);
+  }
+  if (validXAvatarUrl(clean.href) && !list.includes(clean.href)) list.push(clean.href);
+  return list;
+}
+
+export function xAvatarVersionId(targetUsername, avatarUrl) {
+  const name = username(targetUsername);
+  const canonicalUrl = originalXAvatarUrl(avatarUrl);
+  const parsed = new URL(canonicalUrl);
+  const pathHash = createHash('sha256').update(`x-avatar:${name}:${parsed.pathname}`).digest('hex');
+  const match = /^\/profile_images\/([1-9]\d{0,29})\/[^/]+$/.exec(parsed.pathname);
+  if (match) {
+    return { versionId: match[1], versionSource: 'profile_image_id', pathHash, canonicalUrl };
+  }
+  return { versionId: `sha256_${pathHash.slice(0, 32)}`, versionSource: 'cdn_path_sha256', pathHash, canonicalUrl };
+}
+
+function buildAvatarCandidate(user, target, source) {
+  const rawUrl = typeof user?.avatar_url === 'string'
+    ? user.avatar_url.trim()
+    : typeof user?.profile_image_url_https === 'string'
+      ? user.profile_image_url_https.trim()
+      : '';
+  if (!rawUrl) return null;
+  const userId = typeof user?.id === 'string' && /^[1-9]\d{0,24}$/.test(user.id) ? user.id : null;
+  if (isDefaultXAvatarUrl(rawUrl)) return { isDefault: true, userId, source };
+  const { versionId, versionSource, pathHash, canonicalUrl } = xAvatarVersionId(target, rawUrl);
+  const candidates = xAvatarCandidateUrls(rawUrl);
+  return {
+    isDefault: false,
+    userId,
+    versionId,
+    versionSource,
+    pathHash,
+    mediaUrl: canonicalUrl,
+    fallbackUrls: candidates.slice(1),
+    source,
+  };
+}
+
+export function extractFxAvatar(rows, targetUsername) {
+  const target = username(targetUsername);
+  if (!Array.isArray(rows)) return null;
+  for (const field of ['author', 'reposted_by']) {
+    for (const row of rows) {
+      const user = row?.[field];
+      if (!object(user) || handle(user.screen_name) !== target) continue;
+      const candidate = buildAvatarCandidate(user, target, 'fxtwitter_timeline');
+      if (candidate) return candidate;
+    }
+  }
+  return null;
+}
+
+export function normalizeFxProfileAvatar(payload, targetUsername, observedAt = Date.now()) {
+  const target = username(targetUsername);
+  if (!object(payload) || (payload.code !== undefined && Number(payload.code) !== 200) || !object(payload.user)) {
+    throw Error('X_INVALID_PROFILE_RESPONSE');
+  }
+  if (username(payload.user.screen_name) !== target) throw Error('X_PROFILE_USER_MISMATCH');
+  const candidate = buildAvatarCandidate(payload.user, target, 'fxtwitter_profile');
+  if (!candidate) throw Error('X_AVATAR_URL_MISSING');
+  const officialCounts = fxOfficialCounts([{ author: payload.user }], target, observedAt);
+  return { ...candidate, ...(officialCounts ? { officialCounts } : {}) };
+}
+
+export function validXHeaderUrl(value) {
+  if (typeof value !== 'string' || !value || /[\s\0]/.test(value) || hasExplicitPort(value)) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && !url.port &&
+      url.hostname === 'pbs.twimg.com' && !hasTraversal(url.pathname) &&
+      /^\/profile_banners\/[^/]+\/[^/]+(?:\/[^/]+)?\/?$/.test(url.pathname);
+  } catch { return false; }
+}
+
+export function canonicalXHeaderUrl(value) {
+  if (!validXHeaderUrl(value)) throw Error('X_UNEXPECTED_CDN_URL');
+  const url = new URL(value);
+  url.search = '';
+  url.hash = '';
+  url.pathname = url.pathname.replace(/\/+$/, '').replace(bannerSizeSuffix, '');
+  if (!validXHeaderUrl(url.href)) throw Error('X_UNEXPECTED_CDN_URL');
+  return url.href;
+}
+
+export function xHeaderCandidateUrls(value) {
+  const canonical = canonicalXHeaderUrl(value);
+  const clean = new URL(value);
+  clean.search = '';
+  clean.hash = '';
+  clean.pathname = clean.pathname.replace(/\/+$/, '');
+  const candidates = [
+    `${canonical}/1500x500`,
+    `${canonical}/1080x360`,
+    `${canonical}/600x200`,
+    canonical,
+    clean.href,
+  ];
+  const list = [];
+  for (const candidate of candidates) {
+    if (validXHeaderUrl(candidate) && !list.includes(candidate)) list.push(candidate);
+  }
+  return list;
+}
+
+export function xHeaderVersionId(targetUsername, headerUrl) {
+  const name = username(targetUsername);
+  const canonicalUrl = canonicalXHeaderUrl(headerUrl);
+  const parsed = new URL(canonicalUrl);
+  const pathHash = createHash('sha256').update(`x-header:${name}:${parsed.pathname}`).digest('hex');
+  const match = /^\/profile_banners\/[1-9]\d{0,24}\/([1-9]\d{0,29})$/.exec(parsed.pathname);
+  if (match) {
+    return { versionId: match[1], versionSource: 'profile_banner_id', pathHash, canonicalUrl };
+  }
+  return { versionId: `sha256_${pathHash.slice(0, 32)}`, versionSource: 'cdn_path_sha256', pathHash, canonicalUrl };
+}
+
+function buildHeaderCandidate(user, target, source, { allowMissingKey = false } = {}) {
+  const hasProfileFields = object(user) && (
+    Object.hasOwn(user, 'banner_url') ||
+    Object.hasOwn(user, 'profile_banner_url') ||
+    Object.hasOwn(user, 'avatar_url') ||
+    Object.hasOwn(user, 'profile_image_url_https')
+  );
+  const raw = typeof user?.banner_url === 'string'
+    ? user.banner_url.trim()
+    : typeof user?.profile_banner_url === 'string'
+      ? user.profile_banner_url.trim()
+      : '';
+  const userId = typeof user?.id === 'string' && /^[1-9]\d{0,24}$/.test(user.id) ? user.id : null;
+  if (!raw) {
+    if (hasProfileFields || allowMissingKey) return { isEmpty: true, userId, source };
+    return null;
+  }
+  const { versionId, versionSource, pathHash } = xHeaderVersionId(target, raw);
+  const candidates = xHeaderCandidateUrls(raw);
+  return {
+    isEmpty: false,
+    userId,
+    versionId,
+    versionSource,
+    pathHash,
+    mediaUrl: candidates[0],
+    fallbackUrls: candidates.slice(1),
+    source,
+  };
+}
+
+export function extractFxHeader(rows, targetUsername) {
+  const target = username(targetUsername);
+  if (!Array.isArray(rows)) return null;
+  for (const field of ['author', 'reposted_by']) {
+    for (const row of rows) {
+      const user = row?.[field];
+      if (!object(user) || handle(user.screen_name) !== target) continue;
+      const candidate = buildHeaderCandidate(user, target, 'fxtwitter_timeline');
+      if (candidate) return candidate;
+    }
+  }
+  return null;
+}
+
+export function normalizeFxProfileHeader(payload, targetUsername) {
+  const target = username(targetUsername);
+  if (!object(payload) || (payload.code !== undefined && Number(payload.code) !== 200) || !object(payload.user)) {
+    throw Error('X_INVALID_PROFILE_RESPONSE');
+  }
+  if (username(payload.user.screen_name) !== target) throw Error('X_PROFILE_USER_MISMATCH');
+  return buildHeaderCandidate(payload.user, target, 'fxtwitter_profile', { allowMissingKey: true });
 }

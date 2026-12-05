@@ -498,9 +498,42 @@ class ExportFalseMissingTest(unittest.TestCase):
 
             x_posts = root / "x/alice/posts"
             x_media = root / "x/alice/media"
+            x_avatar = root / "x/alice/avatar"
+            x_header = root / "x/alice/header"
             x_posts.mkdir(parents=True)
             x_media.mkdir(parents=True)
+            x_avatar.mkdir(parents=True)
+            x_header.mkdir(parents=True)
             (x_media / "1001_01.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 16)
+            (x_avatar / "00001_20261205_150000_JST_1955359038532653056.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"1" * 16)
+            (x_avatar / "history.json").write_text(json.dumps({
+                "version": 1,
+                "platform": "x",
+                "username": "alice",
+                "currentVersion": "1955359038532653056",
+                "versions": [{
+                    "index": 1,
+                    "versionId": "1955359038532653056",
+                    "relativePath": "avatar/00001_20261205_150000_JST_1955359038532653056.jpg",
+                    "detectedAt": 1796450400000,
+                }],
+                "history": [],
+            }), encoding="utf-8")
+            (x_header / "00001_20261205_150100_JST_1690175171.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"2" * 16)
+            (x_header / "history.json").write_text(json.dumps({
+                "version": 1,
+                "platform": "x",
+                "kind": "header",
+                "username": "alice",
+                "currentVersion": "1690175171",
+                "versions": [{
+                    "index": 1,
+                    "versionId": "1690175171",
+                    "relativePath": "header/00001_20261205_150100_JST_1690175171.jpg",
+                    "detectedAt": 1796450460000,
+                }],
+                "history": [],
+            }), encoding="utf-8")
             (x_posts / "1001.json").write_text(json.dumps({
                 "version": 1,
                 "event": {
@@ -518,4 +551,31 @@ class ExportFalseMissingTest(unittest.TestCase):
                 },
             }), encoding="utf-8")
             x_snap = Snapshot(root, state, "x", "alice").collect()
-            self.assertEqual(x_snap["records"][0]["mediaAlt"], [{"file": "x/alice/media/1001_01.jpg", "altText": "Backfilled ALT"}])
+            x_paths = {f["path"] for f in x_snap["files"]}
+            self.assertIn("x/alice/avatar/00001_20261205_150000_JST_1955359038532653056.jpg", x_paths)
+            self.assertIn("x/alice/avatar/history.json", x_paths)
+            self.assertIn("x/alice/header/00001_20261205_150100_JST_1690175171.jpg", x_paths)
+            self.assertIn("x/alice/header/history.json", x_paths)
+            post_rec = next(r for r in x_snap["records"] if r["kind"] == "post")
+            self.assertEqual(post_rec["mediaAlt"], [{"file": "x/alice/media/1001_01.jpg", "altText": "Backfilled ALT"}])
+            x_avatar_rec = next(r for r in x_snap["records"] if r["kind"] == "avatar")
+            self.assertEqual(x_avatar_rec["url"], "https://x.com/alice")
+            self.assertEqual(x_avatar_rec["files"], ["x/alice/avatar/00001_20261205_150000_JST_1955359038532653056.jpg"])
+            x_header_rec = next(r for r in x_snap["records"] if r["kind"] == "header")
+            self.assertEqual(x_header_rec["url"], "https://x.com/alice")
+            self.assertEqual(x_header_rec["files"], ["x/alice/header/00001_20261205_150100_JST_1690175171.jpg"])
+
+            # Zero-post X account with archived avatar still exports cleanly.
+            zero_avatar = root / "x/bob/avatar"
+            zero_avatar.mkdir(parents=True)
+            (zero_avatar / "00001_20261205_150500_JST_777.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"2" * 16)
+            (zero_avatar / "history.json").write_text(json.dumps({
+                "version": 1,
+                "platform": "x",
+                "username": "bob",
+                "versions": [{"index": 1, "versionId": "777", "relativePath": "avatar/00001_20261205_150500_JST_777.png", "detectedAt": 1796450700000}],
+            }), encoding="utf-8")
+            bob_snap = Snapshot(root, state, "x", "bob").collect()
+            self.assertEqual(bob_snap["missing"], [])
+            self.assertEqual(len(bob_snap["records"]), 1)
+            self.assertEqual(bob_snap["records"][0]["kind"], "avatar")

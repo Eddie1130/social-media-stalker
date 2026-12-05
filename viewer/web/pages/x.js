@@ -9,10 +9,12 @@ export const xTabs = [
   { value: 'posts', label: '貼文', kinds: ['post', 'quote'] },
   { value: 'replies', label: '回覆', kinds: ['reply'] },
   { value: 'reposts', label: '轉發', kinds: ['repost'] },
-  { value: 'media', label: '媒體' },
+  { value: 'media', label: '媒體', kinds: ['post', 'quote', 'reply', 'repost'] },
+  { value: 'avatars', label: '頭像紀錄', kinds: ['avatar'] },
+  { value: 'headers', label: '橫幅紀錄', kinds: ['header'] },
   { value: 'all', label: '全部' },
 ];
-const kindLabels = { post: '貼文', quote: '引用', reply: '回覆', repost: '轉發' };
+const kindLabels = { post: '貼文', quote: '引用', reply: '回覆', repost: '轉發', avatar: '頭像', header: '橫幅' };
 const originLabels = { published: '發布時間', recorded: '錄製時間', file: '檔案時間', unknown: '時間來源不明' };
 
 export function gridSize(mediaCount) {
@@ -166,9 +168,24 @@ function mediaWall(body, items, context) {
   body.append(element('div', 'x-media-wall', tiles));
 }
 
+function profileMediaTimeline(body, items, context, { listClass, tileClass, title }) {
+  body.append(element('ol', listClass, items.map(item => {
+    const gallery = (item.media || []).filter(file => file.type === 'image');
+    const tile = button(element('span', '', thumbnail(gallery, title)), () => {
+      if (gallery.length) openLightbox(gallery, { index: 0, title, signal: context.routeSignal });
+    }, tileClass);
+    tile.setAttribute('aria-label', `檢視${title} · ${postTime(item).textContent}`);
+    return element('li', '', postTime(item), tile);
+  })));
+}
+
 function renderItems(body, items, context) {
   if (context.tab === 'media') {
     mediaWall(body, items, context);
+  } else if (context.tab === 'avatars') {
+    profileMediaTimeline(body, items, context, { listClass: 'x-avatar-timeline', tileClass: 'x-avatar-tile', title: '歷史頭像' });
+  } else if (context.tab === 'headers') {
+    profileMediaTimeline(body, items, context, { listClass: 'x-header-timeline', tileClass: 'x-header-tile', title: '歷史橫幅' });
   } else {
     body.append(element('div', 'x-timeline', items.map(item => postCard(item, context))));
   }
@@ -181,6 +198,8 @@ export async function renderPage(context) {
   await mountPlatform(context, {
     name: 'X / Twitter',
     tabs: xTabs,
+    avatarTab: 'avatars',
+    headerTab: 'headers',
     kinds: Object.entries(kindLabels).map(([value, label]) => ({ value, label })),
     extraControls: [{ value: 'hasAlt', label: '僅含 ALT 說明' }],
     transformParams: xMediaParams,
