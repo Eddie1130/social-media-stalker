@@ -33,7 +33,7 @@ flowchart LR
 
 | 文件 | 說明 |
 | --- | --- |
-| [Telegram 控制面與 Local Bot API](operations/telegram.md) | 私人選單、擁有者與白名單授權、多使用者收據、不確定傳送保護、Local Bot API 遷移與看門狗備援 |
+| [Telegram 控制面與 Local Bot API](operations/telegram.md) | 私人選單、白名單授權、多使用者收據、告警與恢復清理、不確定傳送保護、Local Bot API 遷移與看門狗備援 |
 | [Instagram 操作與封存細節](operations/instagram.md) | 封存目錄與舊版遷移、網路唯讀防護、手動下載與 DASH 合併、`checkpoint_required` 處理與追蹤關係 |
 | [X／Twitter 整合](operations/x.md) | FxTwitter／twscrape 雙引擎、缺口補抓決策、帳號池建立、圖片 ALT 擷取、歷史回補與故障排除 |
 | [TikTok 整合](operations/tiktok.md) | 共用 VPN、LIVE 錄影、Catalog 內容與追蹤關係、人工登入、`archive_links.py` 與 `rotate_recording.py` |

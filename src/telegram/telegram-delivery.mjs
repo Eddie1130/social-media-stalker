@@ -1,7 +1,7 @@
 import { updateNotice, validateNotices } from './telegram-notices.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { atomic, load } from '../shared/error-monitor.mjs';
+import { atomic, isRelationshipAlertKey, load } from '../shared/error-monitor.mjs';
 import { userTarget, subscribed, alertRecipients, alertText, validUsername, mediaEnabled } from './telegram-settings.mjs';
 import { mediaRequest, validMediaUrl } from '../instagram/story-media.mjs';
 import { validMediaDimensions } from '../shared/video-attributes.mjs';
@@ -59,7 +59,7 @@ export class PersonalDelivery {
     if (event?.version !== 1 || !Number.isFinite(event.at)) throw Error('TELEGRAM_EVENT_INVALID');
     if (event.type === 'alert') {
       if (typeof event.text !== 'string' || event.text.length > 3500 || typeof event.id !== 'string') throw Error('TELEGRAM_ALERT_INVALID');
-      if (event.kind === 'status') return; // Superseded by each user's daily preference.
+      if (event.kind === 'status' || (event.kind !== 'recovery' && isRelationshipAlertKey(event.issueKey))) return;
       const recipients = new Set(alertRecipients(s, event));
       if (event.kind === 'recovery') for (const id of s.allowedIds) if (this.state.notices?.[JSON.stringify([id, event.issueKey])]) recipients.add(id);
       for (const id of recipients) this.enqueue(`alert:${event.id}:${id}`, { userId: id, type: 'alert', scope: event,
@@ -135,7 +135,10 @@ export class PersonalDelivery {
   eligible(task) {
     const s = this.settings();
     if (!s.allowedIds.includes(task.userId)) return false;
-    if (task.type === 'alert') return task.scope.kind === 'recovery' || alertRecipients(s, task.scope).includes(task.userId);
+    if (task.type === 'alert') {
+      return task.scope.kind === 'recovery' ||
+        (!isRelationshipAlertKey(task.scope.issueKey) && alertRecipients(s, task.scope).includes(task.userId));
+    }
     if (task.type === 'summary') return s.users[task.userId]?.daily === true && task.day === localDay(Date.now());
     const sub = subscribed(s, task.userId, task.username);
     return mediaEnabled(s.users[task.userId], task.eligibilityAt) && sub?.generation === task.generation && sub.notifications[task.kind]?.enabled && task.eligibilityAt >= sub.notifications[task.kind].since;

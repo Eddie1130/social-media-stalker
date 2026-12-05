@@ -27,6 +27,37 @@ const post = (at, kind = 'post') => ({ version: 1, type: 'media', username: 'ali
 const message = (n, id, text, type = 'private') => ({ update_id: n, message: { from: { id }, chat: { id, type }, text } });
 const callback = (n, id, data) => ({ update_id: n, callback_query: { id: String(n), from: { id }, message: { chat: { id, type: 'private' } }, data } });
 
+test('retired Instagram background alerts leave the delivery queue before retry', async t => {
+  const { control, state, settings, delivery } = fixture(t);
+  const issueKey = 'event:IG_PROFILE_ENRICHMENT_FAILED';
+  const scope = { version: 1, type: 'alert', id: 'legacy-enrichment', at: 1000, kind: 'error', issueKey, text: 'Legacy alert' };
+  const key = 'alert:legacy-enrichment:200';
+  delivery.state.pending[key] = {
+    userId: '200', type: 'alert', scope, method: 'sendMessage',
+    body: { chat_id: '200', text: scope.text }, at: scope.at, failures: 250, retryAt: Date.now() + 300000,
+  };
+  const notice = { at: 999, messages: [123] };
+  delivery.state.notices = { [JSON.stringify(['100', issueKey])]: notice };
+  delivery.persist();
+
+  const restarted = new PersonalDelivery({ dir: control, stateDir: state, settings: () => settings });
+  assert.equal(await restarted.drain({ call: async () => assert.fail('obsolete delivery called Telegram') }), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(restarted.file)).pending, {});
+  assert.deepEqual(restarted.state.notices[JSON.stringify(['100', issueKey])], notice);
+
+  restarted.ingest(scope);
+  assert.deepEqual(restarted.state.pending, {});
+  restarted.ingest({ ...scope, kind: 'recovery', id: 'recovery', at: 1001 });
+  restarted.ingest({ ...scope, issueKey: 'shared-session', id: 'session', at: 1002 });
+  const calls = [];
+  const client = { call: async (method, body) => {
+    calls.push([method, body.chat_id]);
+    return { message_id: 124 };
+  } };
+  assert.equal(await restarted.drain(client), true);
+  assert.deepEqual(calls, [['deleteMessage', '100'], ['sendMessage', '100'], ['sendMessage', '200']]);
+});
+
 // Configuration and updates are local-only; all Telegram/Instagram network boundaries are fixtures.
 test('owner import happens once; independent users, revocation, and required state survive restart', t => {
   const f = fixture(t);

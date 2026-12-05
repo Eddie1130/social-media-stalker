@@ -7,6 +7,13 @@ import { randomUUID } from 'node:crypto';
 export const log = (event, data = {}) => console.log(JSON.stringify({ ts: new Date().toISOString(), event, ...data }));
 export const checkpointAlertReason = 'Instagram HTTP 400 checkpoint_required';
 export const checkpointAlertAction = '已暫停 Instagram 查詢。請手動完成 Instagram 驗證後恢復監控。';
+const relationshipAlertEvents = new Set([
+  'IG_RELATIONSHIP_FETCH_FAILED', 'IG_RELATIONSHIP_ARCHIVE_FAILED', 'IG_PROFILE_ENRICHMENT_FAILED',
+]);
+export function isRelationshipAlertKey(key) {
+  const event = /^(?:target:[^:]+:)?event:(.+)$/.exec(key || '')?.[1];
+  return relationshipAlertEvents.has(event);
+}
 export function atomic(file,value) {
  const started=performance.now();let outcome='error';
  try {
@@ -98,7 +105,7 @@ export class Issues {
   }
   clearRelationshipAlerts() {
     for (const key of Object.keys(this.state)) {
-      if (/^(?:target:[^:]+:)?event:(?:IG_RELATIONSHIP_(?:FETCH|ARCHIVE)_FAILED|IG_PROFILE_ENRICHMENT_FAILED)$/.test(key)) {
+      if (isRelationshipAlertKey(key)) {
         this.resolve(key, { notify: false });
       }
     }
@@ -116,8 +123,7 @@ export function staleReason(health, now = Date.now()) {
 }
 export function eventIssue(row) {
   const event = row?.event;
-  if (event === 'IG_RELATIONSHIP_FETCH_FAILED' || event === 'IG_RELATIONSHIP_ARCHIVE_FAILED' ||
-      event === 'IG_PROFILE_ENRICHMENT_FAILED') return null;
+  if (relationshipAlertEvents.has(event)) return null;
   if (event === 'WATCH_TARGET_FAILED') return ['target-runtime', row.reason || 'TARGET_RUNTIME_ERROR'];
   if (event === 'SHARED_SESSION_INVALID') return ['shared-session', row.checkpoint === true ? checkpointAlertReason : 'SESSION_INVALID_RELOGIN_REQUIRED'];
   if (event === 'CATALOG_CHECK_FAILED') return [`catalog-fetch:${safe(row.scope || row.group)}`, row.reason || 'CATALOG_FETCH_FAILED'];
