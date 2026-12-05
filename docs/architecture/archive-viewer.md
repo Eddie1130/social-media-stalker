@@ -53,7 +53,7 @@ python3 shared/relationship_export.py downloads/relationships/x.sqlite3 alice --
 
 ## Archive Viewer v2
 
-首頁提供 Instagram、X、TikTok 與監控狀態四個入口。選定平台後可依帳號瀏覽封存，貼文篩選條件與網址同步，日期以 JST 解讀。桌機採側欄導覽，手機採底部導覽與篩選抽屜。關係頁的 Viewed 標記保存在目前瀏覽器。
+首頁提供 Instagram、X、TikTok 與監控狀態四個入口。選定平台後可依帳號瀏覽封存，貼文工具列提供即時搜尋、快速排序選單、升降冪反轉按鈕與篩選抽屜，條件與網址參數同步，日期以 JST 解讀。貼文支援發布時間、檔案時間、檔案大小與媒體數量共 8 種雙向排序（缺失時間或無檔案項目排在最後並維持確定性次要排序）。桌機採側欄導覽，手機採底部導覽與篩選抽屜。關係頁的 Viewed 標記保存在目前瀏覽器。
 
 | 路徑 | 資料 |
 | --- | --- |

@@ -73,6 +73,10 @@ class ViewerIntegrationTest(unittest.TestCase):
 
         posts = self.read_json(conn, "/api/posts?platform=x&q=timeline&limit=1")
         post = posts["items"][0]
+        for sort in ("published_desc", "published_asc", "file_desc", "file_asc", "size_desc", "size_asc", "media_desc", "media_asc"):
+            sorted_posts = self.read_json(conn, f"/api/posts?platform=x&account=alice&sort={sort}")
+            self.assertGreaterEqual(sorted_posts["total"], 1)
+        self.response(conn, "/api/posts?platform=x&account=alice&sort=bad_sort", status=400)
         self.assertEqual(self.read_json(conn, "/api/posts/" + post["id"])["id"], post["id"])
         media = post["media"][0]["url"]
         reply, body = self.response(conn, media, status=206, headers={"Range": "bytes=0-3"})

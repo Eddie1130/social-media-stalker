@@ -1,13 +1,13 @@
 import { action, node } from '../lib/dom.js';
 import { formatNumber, jstDate } from '../lib/format.js';
-import { readFilters } from '../lib/router.js';
+import { postSorts, readFilters, toggleSortDirection } from '../lib/router.js';
 
 const defaults = () => readFilters(new URLSearchParams());
 const mediaTypes = [
   ['all', '全部媒體'], ['image', '圖片'], ['video', '影片'],
   ['carousel', '輪播'], ['text', '純文字'],
 ];
-const sorts = [['published_desc', '最新發布'], ['published_asc', '最舊發布'], ['file_desc', '檔案時間']];
+const sorts = postSorts;
 const labels = Object.fromEntries([...mediaTypes, ...sorts]);
 
 function options(values, selected) {
@@ -68,13 +68,23 @@ export function createFilterBar({ platform, kinds = [], extraControls = [], init
   drawer.addEventListener('click', (event) => {
     if (event.target === drawer) drawer.close();
   });
+  const sortGroup = node('div', 'filter-sort-group');
+  const quickSort = options(sorts, defaults().sort);
+  quickSort.className = 'filter-sort-select';
+  quickSort.setAttribute('aria-label', '排序方式');
+  quickSort.dataset.viewerSort = '';
+  const sortDirection = action('↓', () => {
+    commit({ ...state, sort: toggleSortDirection(state.sort) });
+  }, 'filter-sort-direction');
+  sortDirection.dataset.viewerSortDirection = '';
+  sortGroup.append(quickSort, sortDirection);
   const toggle = action('篩選', showFilters);
   toggle.dataset.viewerFilter = '';
   toggle.setAttribute('aria-haspopup', 'dialog');
   const chips = node('div', 'filter-chips');
   const results = node('output', 'filter-results');
   results.setAttribute('aria-live', 'polite');
-  row.append(search, searchClear, toggle);
+  row.append(search, searchClear, sortGroup, toggle);
   root.append(row, chips, results, drawer);
 
   let state = { ...defaults(), ...initialState };
@@ -82,6 +92,9 @@ export function createFilterBar({ platform, kinds = [], extraControls = [], init
   let timer;
   let clearQueryOnApply = false;
   search.value = state.q;
+  quickSort.addEventListener('change', () => {
+    commit({ ...state, sort: quickSort.value });
+  });
   search.addEventListener('input', () => {
     searchClear.hidden = !search.value && !state.q;
     clearTimeout(timer);
@@ -115,10 +128,20 @@ export function createFilterBar({ platform, kinds = [], extraControls = [], init
     drawer.close();
   });
 
+  function syncSortControls() {
+    quickSort.value = state.sort;
+    const ascending = state.sort.endsWith('_asc');
+    const opposite = toggleSortDirection(state.sort);
+    sortDirection.textContent = ascending ? '↑' : '↓';
+    sortDirection.title = `切換為${labels[opposite]}`;
+    sortDirection.setAttribute('aria-label', `目前為${labels[state.sort]}，切換為${labels[opposite]}`);
+  }
+
   function commit(next) {
     clearTimeout(timer);
     state = next;
     search.value = state.q;
+    syncSortControls();
     renderChips();
     if (!signal?.aborted) onChange?.(state);
   }
@@ -209,6 +232,7 @@ export function createFilterBar({ platform, kinds = [], extraControls = [], init
     results.textContent = total == null ? '' : `${formatNumber(total)} 筆符合`;
   };
   root.showFilters = showFilters;
+  syncSortControls();
   renderChips();
   return root;
 }

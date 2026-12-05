@@ -95,9 +95,16 @@ test('Viewer v2 in desktop and mobile viewports', { skip: !enabled, timeout: 900
         const search = page.getByRole('searchbox', { name: '搜尋封存內容' });
         await search.fill('archive');
         await page.waitForURL((url) => url.searchParams.get('q') === 'archive');
+        const sortSelect = page.locator('[data-viewer-sort]');
+        await sortSelect.selectOption('size_desc');
+        await page.waitForURL((url) => url.searchParams.get('sort') === 'size_desc');
+        await page.locator('[data-viewer-sort-direction]').click();
+        await page.waitForURL((url) => url.searchParams.get('sort') === 'size_asc');
+        assert.equal(await sortSelect.inputValue(), 'size_asc');
         await page.locator('[data-viewer-filter]').click();
         const dialog = page.getByRole('dialog', { name: '篩選封存內容' });
         await dialog.waitFor();
+        assert.equal(await dialog.locator('select[name="sort"]').inputValue(), 'size_asc');
         await dialog.getByRole('button', { name: '套用' }).click();
         await dialog.waitFor({ state: 'hidden' });
         await assertNoOverflow(page);

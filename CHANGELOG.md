@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-05｜Archive Viewer 貼文頁快速排序與多維度排序
+
+- **後端多維度與確定性排序（`viewer/catalog_index.py`）**：`/api/posts` 的 `sort` 參數由原本 3 種擴充至 8 種雙向排序——發布時間（`published_desc`／`published_asc`）、檔案時間（`file_desc`／`file_asc`）、檔案大小（`size_desc`／`size_asc`）與媒體數量（`media_desc`／`media_asc`）；於索引建置期預計算 `total_size` 與 `media_count`，缺失時間與無媒體檔案在大小排序中統一排在最後，並補齊次要排序鍵與無 `None` 比較風險，確保分頁穩定。
+- **前端主畫面快速排序與方向切換（`viewer/web/`）**：在 Instagram、X 與 TikTok 帳號封存頁的主工具列直接新增排序下拉選單與一鍵升降冪反轉按鈕，免開篩選抽屜即可即時切換，並與篩選抽屜、條件標籤及網址 `?sort=` 參數雙向同步；非法 `sort` 查詢值自動回退預設值。
+- **測試與文件**：於 `test/python/test_viewer_index.py`、`test/python/test_viewer_integration.py`、`test/node/viewer-frontend-core.test.mjs` 與 `test/node/viewer-e2e-smoke.test.mjs` 補齊單元、HTTP 與桌機／手機雙視口瀏覽器 E2E 驗證，並同步更新 `docs/architecture/archive-viewer.md`。
+
 ## 2026-12-05｜TikTok 追蹤關係兩項單一變數對照實驗與結論更正（Issue #4）
 
 - **更正前日過度斷言**：2026-12-04 將 `empty_response`（`HTTP 200 / 0 bytes`）歸因為「邊緣／風控層動態靜默限流」僅為排除法推論（`x-janus-mini-api-forward` 標頭為相關性而非因果證據），尚未取得直接因果證明；同步重開 Issue #4 並補充實測紀錄。

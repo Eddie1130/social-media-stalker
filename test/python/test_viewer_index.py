@@ -121,6 +121,83 @@ class CatalogTests(unittest.TestCase):
             with self.subTest(query=query), self.assertRaisesRegex(ValueError, "INVALID_"):
                 self.index.current.search({key: [value] for key, value in query.items()})
 
+    def test_post_sorts_cover_time_size_media_and_missing_values(self):
+        small = self.write(self.root, "x/alice/media/201_01.jpg", b"12")
+        large = self.write(self.root, "x/alice/media/202_01.mp4", b"x" * 100)
+        album_a = self.write(self.root, "x/alice/media/203_01.jpg", b"a" * 10)
+        album_b = self.write(self.root, "x/alice/media/203_02.jpg", b"b" * 10)
+        album_c = self.write(self.root, "x/alice/media/203_03.jpg", b"c" * 10)
+        os.utime(small, (1_700_000_300, 1_700_000_300))
+        os.utime(large, (1_700_000_100, 1_700_000_100))
+        for item in (album_a, album_b, album_c):
+            os.utime(item, (1_700_000_200, 1_700_000_200))
+
+        self.write(self.root, "x/alice/posts/201.json", {
+            "result": {"contentId": "201", "kind": "post", "caption": "small-newest-file",
+                       "files": [{"relativePath": "x/alice/media/201_01.jpg"}]},
+            "event": {"publishedAt": "2026-01-02T00:00:00Z"},
+        })
+        self.write(self.root, "x/alice/posts/202.json", {
+            "result": {"contentId": "202", "kind": "post", "caption": "large-oldest-published",
+                       "files": [{"relativePath": "x/alice/media/202_01.mp4"}]},
+            "event": {"publishedAt": "2026-01-01T00:00:00Z"},
+        })
+        self.write(self.root, "x/alice/posts/203.json", {
+            "result": {"contentId": "203", "kind": "post", "caption": "carousel-newest-published",
+                       "files": [{"relativePath": "x/alice/media/203_01.jpg"},
+                                 {"relativePath": "x/alice/media/203_02.jpg"},
+                                 {"relativePath": "x/alice/media/203_03.jpg"}]},
+            "event": {"publishedAt": "2026-01-03T00:00:00Z"},
+        })
+        self.write(self.root, "x/alice/posts/204.json", {
+            "result": {"contentId": "204", "kind": "post", "caption": "text-no-date-a", "files": []},
+            "event": {},
+        })
+        self.write(self.root, "x/alice/posts/205.json", {
+            "result": {"contentId": "205", "kind": "post", "caption": "text-no-date-b", "files": []},
+            "event": {},
+        })
+
+        self.assertTrue(self.index.refresh())
+        catalog = self.index.current
+
+        def captions(sort):
+            items = catalog.search({"platform": ["x"], "account": ["alice"], "sort": [sort]})["items"]
+            return [item["caption"] for item in items]
+
+        self.assertEqual(captions("published_desc")[:3], [
+            "carousel-newest-published", "small-newest-file", "large-oldest-published",
+        ])
+        self.assertEqual(set(captions("published_desc")[3:]), {"text-no-date-a", "text-no-date-b"})
+        self.assertEqual(captions("published_asc")[:3], [
+            "large-oldest-published", "small-newest-file", "carousel-newest-published",
+        ])
+        self.assertEqual(set(captions("published_asc")[3:]), {"text-no-date-a", "text-no-date-b"})
+        self.assertEqual(captions("file_desc")[:3], [
+            "small-newest-file", "carousel-newest-published", "large-oldest-published",
+        ])
+        self.assertEqual(set(captions("file_desc")[3:]), {"text-no-date-a", "text-no-date-b"})
+        self.assertEqual(captions("file_asc")[:3], [
+            "large-oldest-published", "carousel-newest-published", "small-newest-file",
+        ])
+        self.assertEqual(set(captions("file_asc")[3:]), {"text-no-date-a", "text-no-date-b"})
+        self.assertEqual(captions("size_desc")[:3], [
+            "large-oldest-published", "carousel-newest-published", "small-newest-file",
+        ])
+        self.assertEqual(set(captions("size_desc")[3:]), {"text-no-date-a", "text-no-date-b"})
+        self.assertEqual(captions("size_asc")[:3], [
+            "small-newest-file", "carousel-newest-published", "large-oldest-published",
+        ])
+        self.assertEqual(set(captions("size_asc")[3:]), {"text-no-date-a", "text-no-date-b"})
+        self.assertEqual(captions("media_desc")[:3], [
+            "carousel-newest-published", "large-oldest-published", "small-newest-file",
+        ])
+        self.assertEqual(set(captions("media_desc")[3:]), {"text-no-date-a", "text-no-date-b"})
+        self.assertEqual(set(captions("media_asc")[:2]), {"text-no-date-a", "text-no-date-b"})
+        self.assertEqual(captions("media_asc")[2:], [
+            "small-newest-file", "large-oldest-published", "carousel-newest-published",
+        ])
+
     def test_refresh_failure_keeps_previous_catalog(self):
         self.assertTrue(self.index.refresh())
         prior = self.index.current

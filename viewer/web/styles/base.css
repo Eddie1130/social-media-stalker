@@ -158,6 +158,24 @@ img, video { max-width: 100%; }
 }
 .filter-bar-row { min-width: 0; display: flex; flex-wrap: wrap; gap: 7px; }
 .filter-bar-row input { flex: 1 1 135px; min-width: 0; }
+.filter-sort-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.filter-sort-select {
+  min-width: 0;
+  max-width: 100%;
+}
+.filter-sort-direction {
+  flex: none;
+  min-width: 44px;
+  padding-inline: 10px;
+  font-weight: 700;
+}
 .filter-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .filter-chips:empty, .filter-results:empty { display: none; }
 .filter-chip { max-width: 100%; overflow-wrap: anywhere; color: var(--accent); background: var(--accent-soft); }

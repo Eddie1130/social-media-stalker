@@ -399,6 +399,24 @@ class IndexedPost:
     file_stamp: int | None
     media_types: set
     terms: str
+    total_size: int = 0
+    media_count: int = 0
+
+
+def _published_ts(post):
+    return post.published.timestamp() if post.published is not None else 0.0
+
+
+POST_SORTS = {
+    "published_desc": lambda post: (post.published is None, -_published_ts(post), -(post.file_stamp or 0), post.value["id"]),
+    "published_asc": lambda post: (post.published is None, _published_ts(post), post.file_stamp or 0, post.value["id"]),
+    "file_desc": lambda post: (post.file_stamp is None, -(post.file_stamp or 0), post.published is None, -_published_ts(post), post.value["id"]),
+    "file_asc": lambda post: (post.file_stamp is None, post.file_stamp or 0, post.published is None, _published_ts(post), post.value["id"]),
+    "size_desc": lambda post: (post.total_size == 0, -post.total_size, post.published is None, -_published_ts(post), post.value["id"]),
+    "size_asc": lambda post: (post.total_size == 0, post.total_size, post.published is None, -_published_ts(post), post.value["id"]),
+    "media_desc": lambda post: (-post.media_count, -post.total_size, post.published is None, -_published_ts(post), post.value["id"]),
+    "media_asc": lambda post: (post.media_count, post.total_size, post.published is None, -_published_ts(post), post.value["id"]),
+}
 
 
 def account_posts(snapshot, stats):
@@ -454,7 +472,8 @@ def account_posts(snapshot, stats):
         if len(attachments) > 1:
             types.add("carousel")
         terms = " ".join([title, caption, snapshot.name, *(item["alt"] for item in attachments)]).casefold()
-        posts.append(IndexedPost(value, when, file_stamp, types, terms))
+        total_size = sum(item["size"] for item in attachments)
+        posts.append(IndexedPost(value, when, file_stamp, types, terms, total_size, len(attachments)))
     return posts, media
 
 
@@ -497,7 +516,7 @@ class Catalog:
         if start is not None and end is not None and start >= end:
             raise ValueError("INVALID_DATE_RANGE")
         sort = first_value(query, "sort", "published_desc")
-        if sort not in {"published_desc", "published_asc", "file_desc"}:
+        if sort not in POST_SORTS:
             raise ValueError("INVALID_SORT")
         offset = query_int(query, "offset", 0, 0, 2**31 - 1)
         limit = query_int(query, "limit", 30, 1, 100)
@@ -524,10 +543,8 @@ class Catalog:
                 facet_media.update(post.media_types)
             if in_kind and in_media:
                 matched.append(post)
-        if sort == "file_desc":
-            matched.sort(key=lambda post: (post.file_stamp is not None, post.file_stamp), reverse=True)
-        elif sort == "published_asc":
-            matched.sort(key=lambda post: (post.published is None, post.published))
+        if sort != "published_desc":
+            matched.sort(key=POST_SORTS[sort])
         return {"total": len(matched), "offset": offset, "limit": limit, "hasMore": offset + limit < len(matched),
                 "facets": {"kinds": dict(facet_kinds), "mediaTypes": dict(facet_media)},
                 "items": [post.value for post in matched[offset:offset + limit]]}
@@ -626,7 +643,7 @@ def build_catalog(root, state, stats):
                           and post.value["kind"] not in {"avatar", "profile"}), default=None)
             portrait = max((post for post in archived if post.value["kind"] in {"avatar", "profile"}
                             and any(item["type"] == "image" for item in post.value["media"])),
-                           key=lambda post: (post.published is not None, post.published), default=None)
+                           key=lambda post: (post.published is not None, _published_ts(post)), default=None)
             avatar = next((item["url"] for item in portrait.value["media"] if item["type"] == "image"), None) if portrait else None
             display_name = text_value(row.get("displayName") or row.get("nickname"), 250)
             if not display_name and platform == "tt" and portrait:
@@ -643,7 +660,7 @@ def build_catalog(root, state, stats):
                    if platform == "x" else {}),
                 **({"liveNow": row.get("liveNow")} if platform == "tt" else {}),
             })
-    posts.sort(key=lambda post: (post.published is not None, post.published), reverse=True)
+    posts.sort(key=POST_SORTS["published_desc"])
     return Catalog(tuple(posts), tuple(accounts), media, {post.value["id"]: post.value for post in posts})
 
 

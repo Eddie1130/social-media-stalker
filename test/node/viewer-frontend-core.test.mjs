@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readdirSync } from 'node:fs';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { accountPath, parseRoute, readFilters, writeFilters } from '../../viewer/web/lib/router.js';
+import { accountPath, parseRoute, postSorts, readFilters, toggleSortDirection, writeFilters } from '../../viewer/web/lib/router.js';
 import { formatJst, formatNumber, formatRelative, jstDate } from '../../viewer/web/lib/format.js';
 
 test('every viewer browser module is valid JavaScript', () => {
@@ -41,6 +41,27 @@ test('archive filters round-trip with the existing view and omit defaults', () =
   assert.equal(query.get('kind'), 'tweet,quote');
   assert.equal(query.has('hasAlt'), false);
   assert.equal(writeFilters(query, readFilters(new URLSearchParams())).toString(), 'view=grid');
+});
+
+test('post sort options validate query values and toggle direction cleanly', () => {
+  assert.deepEqual(postSorts.map(([value]) => value), [
+    'published_desc', 'published_asc', 'file_desc', 'file_asc',
+    'size_desc', 'size_asc', 'media_desc', 'media_asc',
+  ]);
+  for (const [desc, asc] of [
+    ['published_desc', 'published_asc'],
+    ['file_desc', 'file_asc'],
+    ['size_desc', 'size_asc'],
+    ['media_desc', 'media_asc'],
+  ]) {
+    assert.equal(toggleSortDirection(desc), asc);
+    assert.equal(toggleSortDirection(asc), desc);
+    assert.equal(readFilters(new URLSearchParams(`sort=${asc}`)).sort, asc);
+  }
+  assert.equal(toggleSortDirection('unknown'), 'published_asc');
+  assert.equal(readFilters(new URLSearchParams('sort=invalid')).sort, 'published_desc');
+  assert.equal(writeFilters(new URLSearchParams(), { sort: 'invalid' }).has('sort'), false);
+  assert.equal(writeFilters(new URLSearchParams(), { sort: 'size_desc' }).get('sort'), 'size_desc');
 });
 
 test('formatters preserve JST day boundaries and render missing values', () => {
