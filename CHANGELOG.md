@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-05｜TikTok 追蹤關係兩項單一變數對照實驗與結論更正（Issue #4）
+
+- **更正前日過度斷言**：2026-12-04 將 `empty_response`（`HTTP 200 / 0 bytes`）歸因為「邊緣／風控層動態靜默限流」僅為排除法推論（`x-janus-mini-api-forward` 標頭為相關性而非因果證據），尚未取得直接因果證明；同步重開 Issue #4 並補充實測紀錄。
+- **實驗一（攔截重複預載請求對照，固定首爾出口）**：對 5 條公開追蹤名單進行 ABAB 交叉對照，`block_preload=0`（10 樣本：0 成功、10 次 `200 / 0 bytes`）與 `block_preload=1`（攔截網頁自動發出的 `/api/post/item_list/` 與點擊前 `/api/user/list/`；10 樣本：0 成功、10 次 `200 / 0 bytes`）無差異，排除單純重複預載請求為原因。
+- **實驗二（VPN 出口對照，固定 `block_preload=0` 與同一登入 Profile，不切換正式 VPN）**：以獨立臨時日本東京出口（`37.19.205.168`）對照現行首爾出口（`61.97.243.108`），兩出口之同場匿名 `post` 均為 4/4 成功，但登入態追蹤關係名單於東京出口為 0/10 成功（10 次 `200 / 0 bytes`）、首爾出口為 0/15 成功（15 次 `200 / 0 bytes`），排除單純首爾出口 IP 被封為原因，問題範圍縮小至登入工作階段／帳號層或 `/api/user/list/` 端點本身的風控與請求節奏。
+
 ## 2026-12-05｜Archive Viewer v2（Issue #11）
 
 - 新增獨立的唯讀 Archive Viewer 服務，透過 Cloudflare Access 驗證頁面、API 與媒體，提供可篩選的封存索引與 Range 串流。
@@ -14,7 +20,7 @@
 
 ## 2026-12-04｜修正 TikTok 追蹤關係持久化退避、每日掃描上限與隨機抖動（Issue #4）
 
-- **實地對照結論（Round A vs Round B）**：透過 `RelationshipTrace` 實測證實 `empty_response`（`HTTP 200 / 0 bytes`）與簽章、CAPTCHA（零驗證訊號）、Cookie TTL 或 Telemetry POST 阻斷無關，亦非單純瀏覽器複用劣化（複用第 6 次掃描仍完整跑完 39 頁，強制重開 `FRESH_BROWSER=1` 仍有 58.3% 空回應），屬 TikTok 邊緣／風控層的動態靜默限流（`x-janus-mini-api-forward` 標頭短路且無 `bd-tt-error-code`）。
+- **實地對照觀察（Round A vs Round B）**：透過 `RelationshipTrace` 排除簽章缺失、CAPTCHA（零驗證訊號）、Cookie 過期、Telemetry POST 差異與單純瀏覽器複用劣化（複用第 6 次掃描仍完整跑完 39 頁，強制重開 `FRESH_BROWSER=1` 仍有 58.3% 空回應）；當時推測為平台邊緣／風控層靜默限流（空回應均帶 `x-janus-mini-api-forward` 且缺 `bd-tt-error-code`），但屬推論而非已證實根因（續見 2026-12-05 兩項對照實驗）。
 - **持久化退避與每日掃描上限**：於 `tiktok/catalog_relationships.py` 新增 `restore_stream_state()` 與 `TRANSIENT_BACKOFF_STEPS`（`5m → 15m → 1h → 3h → 6h → 12h`），於容器重啟時從 `downloads/relationships/tiktok.sqlite3` 唯讀恢復連續空回應／逾時退避、已完成串流之 24 小時冷卻、7 天私密重查與過去 24 小時掃描次數；於 `tiktok/catalog_worker.py`、`docker/compose.tiktok.yml`、`.env.example` 與 `.env.tiktok.example` 接入 `TIKTOK_RELATIONSHIP_MAX_DAILY_SCANS`（預設 `4`）與 0–15% 隨機抖動，避免重啟或連續空回應時每小時高頻撞擊風控，並維持部分／空快照不產生錯誤移除事件之保證。
 
 ## 2026-12-04｜新增 TikTok 追蹤關係去識別化網路與 DOM 追蹤及全新瀏覽器 A/B 開關
