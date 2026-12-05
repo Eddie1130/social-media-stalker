@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { gridSize, textTokens, xMediaParams } from '../../viewer/web/pages/x.js';
+import { coverageFor } from '../../viewer/web/pages/home.js';
+import { gridSize, textTokens, xArchivedPostCount, xMediaParams } from '../../viewer/web/pages/x.js';
 
 test('X media collage uses all four layouts and omits a pure-text placeholder', () => {
   assert.deepEqual([0, 1, 2, 3, 4, 5].map(gridSize), [0, 1, 2, 3, 4, 4]);
@@ -18,4 +19,15 @@ test('X Media wall requests visual posts, respects narrower filters, and exclude
   assert.equal(xMediaParams(new URLSearchParams('mediaType=carousel'), 'media').get('mediaType'), 'carousel');
   assert.equal(xMediaParams(new URLSearchParams('mediaType=text'), 'media'), null);
   assert.equal(xMediaParams(new URLSearchParams('mediaType=text'), 'posts').get('mediaType'), 'text');
+});
+
+test('X archived post counts match official statuses_count scope across list and account views', () => {
+  const countsByKind = { post: 4000, quote: 283, reply: 5374, repost: 399 };
+  const total = xArchivedPostCount(countsByKind);
+  assert.equal(total, 10056);
+  assert.deepEqual(
+    coverageFor({ platform: 'x', countsByKind, officialCounts: { posts: 10186 } }),
+    { total: 10186, archivedPosts: total },
+  );
+  assert.equal(xArchivedPostCount({}), 0);
 });

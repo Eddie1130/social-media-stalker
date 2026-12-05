@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-05｜修正 Archive Viewer X 貼文封存數對照口徑不一致
+
+- **統一 X 封存貼文分子口徑（`viewer/web/pages/home.js`、`viewer/web/pages/x.js`）**：修正 `/x` 平台列表頁（原本未計入 `repost`）與 `/x/{account}` 帳號頁（原本僅計入 `post + quote`、未計入 `reply` 與 `repost`）在對照官方 `statuses_count` 時的分子落差，統一改為 `post + quote + reply + repost`，與 `/status` 監控狀態頁之 `uniquePosts` 及 X 官方口徑一致，並於 `test/node/viewer-x-view.test.mjs` 補齊單元測試。
+
 ## 2026-12-05｜Archive Viewer 貼文頁快速排序與多維度排序
 
 - **後端多維度與確定性排序（`viewer/catalog_index.py`）**：`/api/posts` 的 `sort` 參數由原本 3 種擴充至 8 種雙向排序——發布時間（`published_desc`／`published_asc`）、檔案時間（`file_desc`／`file_asc`）、檔案大小（`size_desc`／`size_asc`）與媒體數量（`media_desc`／`media_asc`）；於索引建置期預計算 `total_size` 與 `media_count`，缺失時間與無媒體檔案在大小排序中統一排在最後，並補齊次要排序鍵與無 `None` 比較風險，確保分頁穩定。

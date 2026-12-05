@@ -27,6 +27,10 @@ export function textTokens(text) {
     }));
 }
 
+export function xArchivedPostCount(counts = {}) {
+  return (counts.post || 0) + (counts.quote || 0) + (counts.reply || 0) + (counts.repost || 0);
+}
+
 export function xMediaParams(params, tab) {
   if (tab !== 'media') return params;
   const type = params.get('mediaType');
@@ -182,7 +186,7 @@ export async function renderPage(context) {
     transformParams: xMediaParams,
     stats: account => [
       stat('貼文（封存／官方）',
-        archiveCount((account.countsByKind.post || 0) + (account.countsByKind.quote || 0), account.officialCounts?.posts)),
+        archiveCount(xArchivedPostCount(account.countsByKind), account.officialCounts?.posts)),
       stat('自有媒體貼文', Number.isFinite(account.ownMediaPosts) ? formatNumber(account.ownMediaPosts) : '—'),
       stat('轉發', formatNumber(account.countsByKind.repost || 0)),
     ],

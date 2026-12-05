@@ -101,14 +101,14 @@ async function renderOverview(container, signal) {
   await Promise.all([accountsTask, statusTask]);
 }
 
-function coverageFor(account) {
+export function coverageFor(account) {
   const counts = account.countsByKind || {};
   const official = account.officialCounts || {};
   const archivedPosts = account.platform === 'ig'
     ? (counts.post ?? counts.posts ?? 0) + (counts.reel ?? counts.reels ?? 0)
     : account.platform === 'tt'
       ? (counts.video ?? counts.videos ?? counts.post ?? counts.posts ?? 0)
-      : (counts.post ?? 0) + (counts.reply ?? 0) + (counts.quote ?? 0);
+      : (counts.post ?? 0) + (counts.reply ?? 0) + (counts.quote ?? 0) + (counts.repost ?? 0);
   const total = official.posts ?? official.postCount ?? official.tweets ?? official.videos ?? official.statuses;
   return Number.isFinite(total) && total > 0 ? { total, archivedPosts } : null;
 }
