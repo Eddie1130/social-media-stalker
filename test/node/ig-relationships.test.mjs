@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { relationshipPage, relationshipRequest, relationshipProfileRequest, exactRelationshipCount, InstagramRelationships, fetchRelationshipBatch, relationshipObservation } from '../../src/instagram/ig-relationships.mjs';
 import { installCatalogGuard } from '../../src/instagram/catalog-api.mjs';
-import { classifyEnrichmentFailure, fetchProfileEnrichmentBatch, InstagramProfileEnrichment, profileEnrichmentDetails, validateEnrichmentPlan } from '../../src/instagram/ig-profile-enrichment.mjs';
+import { classifyEnrichmentFailure, estimateInterruptedAttempts, fetchProfileEnrichmentBatch, InstagramProfileEnrichment, profileEnrichmentDetails, validateEnrichmentPlan } from '../../src/instagram/ig-profile-enrichment.mjs';
 
 test('Instagram uses the server cursor and preserves string account IDs', () => {
   const page = relationshipPage({ status: 'ok', users: [{ pk_id: '90071992547409999', username: 'name' }], next_max_id: 'a+/=' });
@@ -401,4 +401,57 @@ test('Instagram enrichment classifies fetch, validation, state, and SQLite error
   assert.deepEqual(classifyEnrichmentFailure('bogus', { message: 'token=xyz', code: 'bad code', name: 'CustomError' }, { candidateCount: -1 }), {
     stage: 'unknown', reason: 'IG_PROFILE_ENRICH_UNEXPECTED_ERROR',
   });
+});
+
+test('Instagram enrichment supports high daily limits and refunds unused budget on yield', async t => {
+  assert.equal(estimateInterruptedAttempts(0, 2000, 10), 0);
+  assert.equal(estimateInterruptedAttempts(4000, 2000, 10), 3);
+  assert.equal(estimateInterruptedAttempts(60000, 2000, 10), 10);
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ig-profile-yield-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  let clock = 1780000000000;
+  let manualDue = false;
+  const list = Array.from({ length: 10 }, (_, i) => candidate(String(i + 1)));
+
+  // 1. Pre-launch yield refunds entire reserved batch
+  const preYield = new InstagramProfileEnrichment({
+    root: dir, stateDir: dir,
+    env: { IG_PROFILE_ENRICH_DAILY_LIMIT: '40000', IG_PROFILE_ENRICH_DELAY_MS: '2000', IG_PROFILE_ENRICH_BATCH_SIZE: '50' },
+    control: { signal: new AbortController().signal },
+    now: () => clock, pressure: () => ({ allowHistoricalDiscovery: true }),
+    log: () => {},
+    archive: async () => list,
+    fetcher: async () => { throw Error('SHOULD_NOT_LAUNCH'); },
+  });
+  assert.equal(preYield.dailyLimit, 40000);
+  assert.equal(preYield.delay, 2000);
+  assert.equal(preYield.batchSize, 50);
+  const origCheckpoint = preYield.checkpoint.bind(preYield);
+  preYield.checkpoint = async state => {
+    await origCheckpoint(state);
+    manualDue = true;
+  };
+  await preYield.tick({ names: ['account'], until: clock + 100000, yieldToManual: () => manualDue });
+  let saved = JSON.parse(await fs.readFile(preYield.file, 'utf8'));
+  assert.equal(saved.attemptedToday, 0);
+
+  // 2. Mid-fetch abort refunds unelapsed slots using conservative lower-bound delay
+  manualDue = false;
+  const midYield = new InstagramProfileEnrichment({
+    root: dir, stateDir: dir,
+    env: { IG_PROFILE_ENRICH_DAILY_LIMIT: '40000', IG_PROFILE_ENRICH_DELAY_MS: '2000' },
+    control: { signal: new AbortController().signal },
+    now: () => clock, pressure: () => ({ allowHistoricalDiscovery: true }),
+    log: () => {},
+    archive: async () => list,
+    fetcher: async (_plan, { signal }) => new Promise((_resolve, reject) => {
+      clock += 4000;
+      manualDue = true;
+      signal.addEventListener('abort', () => reject(Error('ABORTED')), { once: true });
+    }),
+  });
+  await midYield.tick({ names: ['account'], until: clock + 100000, yieldToManual: () => manualDue });
+  saved = JSON.parse(await fs.readFile(midYield.file, 'utf8'));
+  assert.equal(saved.attemptedToday, 3);
 });

@@ -10,10 +10,17 @@ import { boundedInt, relationshipArchive, relationshipMember, relationshipProfil
 const MINUTE_MS = 60000;
 const DAY_MS = 24 * 60 * MINUTE_MS;
 const REQUEST_TIMEOUT = 12000;
-const MAX_BATCH = 20;
+const MAX_BATCH = 50;
+const MAX_DAILY_LIMIT = 50000;
 const MIN_IDLE_TIME = 22000;
 const MAX_IDLE_TIME = 105000;
 const STRUCTURE_FAILURES = 3;
+
+export function estimateInterruptedAttempts(elapsedMs, delayMs, maxAttempts) {
+  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0 || !Number.isSafeInteger(maxAttempts) || maxAttempts <= 0) return 0;
+  const minStep = Math.max(1000, Math.floor(delayMs * 0.75));
+  return Math.min(maxAttempts, 1 + Math.floor(elapsedMs / minStep));
+}
 const candidateId = value => typeof value === 'string' && /^[1-9]\d{0,29}$/.test(value);
 const validCandidate = candidate => candidateId(candidate?.id) && validRelationshipUsername(candidate.username) &&
   candidate.is_private === false;
@@ -122,7 +129,7 @@ export class InstagramProfileEnrichment {
     this.file = path.join(stateDir, 'relationships', 'instagram-profile-enrichment.json');
     this.batchSize = boundedInt(env.IG_PROFILE_ENRICH_BATCH_SIZE, 20, 1, MAX_BATCH);
     this.delay = boundedInt(env.IG_PROFILE_ENRICH_DELAY_MS, 8000, 1000, MINUTE_MS);
-    this.dailyLimit = boundedInt(env.IG_PROFILE_ENRICH_DAILY_LIMIT, 400, 1, 1000);
+    this.dailyLimit = boundedInt(env.IG_PROFILE_ENRICH_DAILY_LIMIT, 400, 1, MAX_DAILY_LIMIT);
     this.ttlMs = boundedInt(env.IG_PROFILE_ENRICH_TTL_DAYS, 30, 1, 365) * DAY_MS;
     this.cooldownMs = boundedInt(env.IG_PROFILE_ENRICH_COOLDOWN_MINUTES, 360, 1, 10080) * MINUTE_MS;
     this.next = 0;
@@ -188,14 +195,20 @@ export class InstagramProfileEnrichment {
         preference.abort();
       }, 1000);
       let result;
+      let fetchStartedAt = null;
       stage = 'fetch';
       try {
         if (!eligible()) throw Error('IG_PROFILE_ENRICH_YIELDED');
+        fetchStartedAt = this.now();
         result = await this.fetcher({ kind: 'profile-enrich', candidates, deadline, delayMs: this.delay,
           structureErrors: state.structureErrors }, { signal, onChild: this.control.onChild, env: this.env });
       } catch (error) {
         if (breakerReason(error?.message)) {
           stage = 'state_save';
+          const estimated = fetchStartedAt === null
+            ? 0
+            : Math.max(1, estimateInterruptedAttempts(this.now() - fetchStartedAt, this.delay, candidates.length));
+          state.attemptedToday = Math.max(0, state.attemptedToday - (candidates.length - estimated));
           state.cooldownUntil = this.now() + this.cooldownMs;
           state.structureErrors = 0;
           await this.checkpoint(state);
@@ -204,7 +217,20 @@ export class InstagramProfileEnrichment {
             avgDelayMs: 0, tripReason: error.message });
           return;
         }
-        if (signal.aborted || error?.message === 'IG_PROFILE_ENRICH_YIELDED') return;
+        if (signal.aborted || error?.message === 'IG_PROFILE_ENRICH_YIELDED') {
+          const estimated = fetchStartedAt === null
+            ? 0
+            : estimateInterruptedAttempts(this.now() - fetchStartedAt, this.delay, candidates.length);
+          const refund = candidates.length - estimated;
+          if (refund > 0) {
+            state.attemptedToday = Math.max(0, state.attemptedToday - refund);
+            if (!this.control.signal.aborted) {
+              stage = 'state_save';
+              try { await this.checkpoint(state); } catch { /* Best-effort refund after yielding to foreground work. */ }
+            }
+          }
+          return;
+        }
         throw error;
       } finally { clearInterval(poll); }
 
