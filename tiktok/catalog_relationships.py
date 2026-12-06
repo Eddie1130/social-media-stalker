@@ -1,5 +1,6 @@
 """Collect, classify and archive read-only TikTok relationship observations."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 from pathlib import Path
@@ -25,11 +26,14 @@ else:
 from relationship_archive import DAY, KINDS, account_id, archive_path, open_writer, save
 
 
-PLATFORM_CAP = 5000
+PLATFORM_CAP = 10000
 PRIVACY_RECHECK = 7 * DAY
-MAX_PROFILE_BYTES = 4 * 1024 * 1024
-TRANSIENT_RETRY = {"empty_response", "timeout"}
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_PROFILE_BYTES = 16 * 1024 * 1024
+TRANSIENT_RETRY = {"empty_response", "timeout", "session_bootstrap_failed", "network_error"}
 TRANSIENT_BACKOFF_STEPS = (300, 900, 3600, 10800, 21600, 43200)
+LARGE_PARTIAL_MIN_PAGES = 50
+LARGE_PARTIAL_MIN_BACKOFF = 900
 DEFAULT_MAX_DAILY_SCANS = 4
 TIKTOK_NEAR_COMPLETE_RATIO = 0.95
 DEFAULT_COOLDOWN_SECONDS = 180
@@ -130,6 +134,8 @@ def response_cursors(data, query=False):
                 return None
             value = value[0]
         value = str(value)
+        if not query and key == "maxCursor" and value == "-1":
+            value = "0"
         if not CURSOR.fullmatch(value):
             return None
         cursors.append(value)
@@ -189,7 +195,7 @@ class RelationshipScan:
                 trace.set_bytes(self.response_bytes)
             if not body.strip():
                 return "empty_response"
-            if self.response_bytes > MAX_PROFILE_BYTES:
+            if self.response_bytes > MAX_RESPONSE_BYTES:
                 return "response_budget"
             data = json.loads(body)
         except (ValueError, TypeError):
@@ -262,7 +268,7 @@ class RelationshipScan:
     def result(self, target, expected, reason):
         if reason == "end_of_list" and self.rejected_rows:
             reason = "invalid_member"
-        cap_floor = max(1, PLATFORM_CAP - min(100, PLATFORM_CAP // 20))
+        cap_floor = max(1, PLATFORM_CAP - min(500, PLATFORM_CAP // 20))
         if reason == "end_of_list" and self.raw_rows >= cap_floor and len(self.rows) < expected:
             reason = "platform_cap"
         if reason == "end_of_list" and expected > 0 and not self.rows:
@@ -376,15 +382,120 @@ def store_stream_state(root, key, wall_offset, due, streak, recent):
 
 
 class TikTokRelationships:
-    def __init__(self, cooldown_seconds=0, *, max_daily_scans=0, jitter_ratio=0.0):
+    def __init__(self, cooldown_seconds=0, *, max_daily_scans=0, jitter_ratio=0.0, background=False):
         self.streams = {}
         self.transient_attempts = {}
         self.recent_scans = {}
         self.cooldown_seconds = max(0, int(cooldown_seconds))
         self.max_daily_scans = max(0, int(max_daily_scans))
         self.jitter_ratio = max(0.0, min(0.5, float(jitter_ratio)))
+        self.background = bool(background)
         self.cooldown_until = 0
         self.restore_retry_at = 0
+        self._executor = None
+        self._inflight = None
+
+    def close(self, root=None, now=None, log=None):
+        inflight = self._inflight
+        executor = self._executor
+        self._executor = None
+        self._inflight = None
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+        if inflight is not None and root is not None:
+            key, future, recent, attempt = inflight
+            current = time.monotonic() if now is None else now
+            wall_offset = time.time() - current
+            emit = log or (lambda *_args, **_kwargs: None)
+            try:
+                future.result()
+            except Exception as error:
+                if str(error) == "TIKTOK_STOPPING":
+                    self._handle_fetch_error(key, error, root, current, wall_offset, attempt, recent, emit)
+
+    def _handle_fetch_error(self, key, error, root, now, wall_offset, attempt, recent, log):
+        name, kind = key
+        if str(error) == "TIKTOK_STOPPING":
+            restored = recent[:-1] if recent else []
+            try:
+                store_stream_state(root, key, wall_offset, now, attempt, restored)
+            except (OSError, sqlite3.Error):
+                log("TIKTOK_RELATIONSHIP_BACKOFF_WRITE_FAILED", name, kind)
+            self.recent_scans[key] = restored
+            if key in self.streams:
+                self.streams[key] = (now, None)
+            return False
+        failure = classify_failure(error)
+        diagnostic = getattr(error, "browser_diagnostic", None) or safe_diagnostic(error)
+        log("TIKTOK_RELATIONSHIP_FETCH_FAILED", name, kind, reason=failure.safe_code,
+            exception=diagnostic.get("exception"), networkError=diagnostic.get("networkError"),
+            frames=diagnostic.get("frames", [])[-5:])
+        next_due = now + max(DAY, getattr(error, "retry_after", 0) or 0)
+        if next_due > now + DAY:
+            try:
+                store_stream_state(root, key, wall_offset, next_due, attempt, recent)
+            except (OSError, sqlite3.Error):
+                log("TIKTOK_RELATIONSHIP_BACKOFF_WRITE_FAILED", name, kind)
+        if key in self.streams:
+            self.streams[key] = (next_due, None)
+        if self.cooldown_seconds > 0:
+            self.cooldown_until = max(self.cooldown_until, now + min(60, self.cooldown_seconds))
+        return True
+
+    def _build_pending(self, result, now, attempt):
+        delay = PRIVACY_RECHECK if result["scanStatus"] == "privacy_restricted" else DAY
+        streak = 0
+        diagnostics = result["diagnostics"]
+        if diagnostics.get("reason") in TRANSIENT_RETRY:
+            delay = TRANSIENT_BACKOFF_STEPS[min(len(TRANSIENT_BACKOFF_STEPS) - 1, attempt)]
+            if diagnostics.get("pages", 0) >= LARGE_PARTIAL_MIN_PAGES:
+                delay = max(delay, LARGE_PARTIAL_MIN_BACKOFF)
+            streak = min(len(TRANSIENT_BACKOFF_STEPS), attempt + 1)
+        if self.jitter_ratio > 0:
+            delay += int(delay * random.uniform(0, self.jitter_ratio))
+        return (result, now + max(delay, result["retryAfter"]), streak)
+
+    def _persist_pending(self, key, pending, root, now, wall_offset, recent, log):
+        name, kind = key
+        result, next_due, streak = pending
+        try:
+            store_stream_state(root, key, wall_offset, next_due, streak, recent)
+        except (OSError, sqlite3.Error):
+            log("TIKTOK_RELATIONSHIP_BACKOFF_WRITE_FAILED", name, kind)
+            if key in self.streams:
+                self.streams[key] = (now + 60, pending)
+            return True
+        diagnostics = result["diagnostics"]
+        try:
+            complete = save(root, "tiktok", name, kind, result["userId"], result["expected"],
+                            result["rows"], diagnostics=diagnostics, profiles=result["profiles"],
+                            observation_id=result["observationId"], scan_status=result["scanStatus"],
+                            near_complete_ratio=TIKTOK_NEAR_COMPLETE_RATIO,
+                            near_complete_only=diagnostics.get("expectedApproximate", False))
+        except (OSError, ValueError, sqlite3.Error):
+            log("TIKTOK_RELATIONSHIP_ARCHIVE_FAILED", name, kind)
+            if key in self.streams:
+                self.streams[key] = (now + 60, pending)
+            return True
+        self.transient_attempts[key] = streak
+        if self.max_daily_scans and len(recent) >= self.max_daily_scans:
+            next_due = max(next_due, recent[-self.max_daily_scans] + DAY)
+        if key in self.streams:
+            self.streams[key] = (next_due, None)
+        if self.cooldown_seconds > 0:
+            pages = diagnostics.get("pages", 0)
+            heavy = pages > 1 or diagnostics.get("reason") in (*TRANSIENT_RETRY, "rate_limited")
+            extra_page_breather = min(300, pages * 3) if pages > 1 else 0
+            breather = (
+                max(self.cooldown_seconds + extra_page_breather, result["retryAfter"])
+                if heavy
+                else min(30, self.cooldown_seconds)
+            )
+            self.cooldown_until = max(self.cooldown_until, now + breather)
+        log("TIKTOK_RELATIONSHIP_SNAPSHOT", name, kind, complete=complete,
+            count=len(result["rows"]), expected=result["expected"], scanStatus=result["scanStatus"],
+            **diagnostics)
+        return True
 
     def tick(self, names, fetcher, root, now, log):
         keys = {(name, kind) for name in names for kind in KINDS}
@@ -410,6 +521,17 @@ class TikTokRelationships:
                     self.streams[key] = (due, None)
                 self.transient_attempts.update(restored_attempts)
                 self.recent_scans.update(restored_recent)
+        if self._inflight is not None:
+            key, future, recent, attempt = self._inflight
+            if not future.done():
+                return False
+            self._inflight = None
+            try:
+                result = future.result()
+            except Exception as error:
+                return self._handle_fetch_error(key, error, root, now, wall_offset, attempt, recent, log)
+            pending = self._build_pending(result, now, attempt)
+            return self._persist_pending(key, pending, root, now, wall_offset, recent, log)
         if not self.streams:
             return False
         key, (due, pending) = min(self.streams.items(), key=lambda item: (item[1][0], item[0]))
@@ -433,66 +555,15 @@ class TikTokRelationships:
                 self.streams[key] = (now + 60, None)
                 return False
             self.recent_scans[key] = recent
+            if self.background:
+                if self._executor is None:
+                    self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tiktok-rel")
+                self._inflight = (key, self._executor.submit(fetcher, name, kind), recent, attempt)
+                return True
             try:
                 result = fetcher(name, kind)
             except Exception as error:
-                failure = classify_failure(error)
-                diagnostic = getattr(error, "browser_diagnostic", None) or safe_diagnostic(error)
-                log("TIKTOK_RELATIONSHIP_FETCH_FAILED", name, kind, reason=failure.safe_code,
-                    exception=diagnostic.get("exception"), networkError=diagnostic.get("networkError"),
-                    frames=diagnostic.get("frames", [])[-5:])
-                next_due = now + max(DAY, getattr(error, "retry_after", 0) or 0)
-                if next_due > now + DAY:
-                    try:
-                        store_stream_state(root, key, wall_offset, next_due, attempt, recent)
-                    except (OSError, sqlite3.Error):
-                        log("TIKTOK_RELATIONSHIP_BACKOFF_WRITE_FAILED", name, kind)
-                self.streams[key] = (next_due, None)
-                if self.cooldown_seconds > 0:
-                    self.cooldown_until = max(self.cooldown_until, now + min(60, self.cooldown_seconds))
-                return True
-            delay = PRIVACY_RECHECK if result["scanStatus"] == "privacy_restricted" else DAY
-            streak = 0
-            if result["diagnostics"].get("reason") in TRANSIENT_RETRY:
-                delay = TRANSIENT_BACKOFF_STEPS[min(len(TRANSIENT_BACKOFF_STEPS) - 1, attempt)]
-                streak = min(len(TRANSIENT_BACKOFF_STEPS), attempt + 1)
-            if self.jitter_ratio > 0:
-                delay += int(delay * random.uniform(0, self.jitter_ratio))
-            pending = (result, now + max(delay, result["retryAfter"]), streak)
+                return self._handle_fetch_error(key, error, root, now, wall_offset, attempt, recent, log)
+            pending = self._build_pending(result, now, attempt)
 
-        result, next_due, streak = pending
-        try:
-            store_stream_state(root, key, wall_offset, next_due, streak, recent)
-        except (OSError, sqlite3.Error):
-            log("TIKTOK_RELATIONSHIP_BACKOFF_WRITE_FAILED", name, kind)
-            self.streams[key] = (now + 60, pending)
-            return True
-        diagnostics = result["diagnostics"]
-        try:
-            complete = save(root, "tiktok", name, kind, result["userId"], result["expected"],
-                            result["rows"], diagnostics=diagnostics, profiles=result["profiles"],
-                            observation_id=result["observationId"], scan_status=result["scanStatus"],
-                            near_complete_ratio=TIKTOK_NEAR_COMPLETE_RATIO,
-                            near_complete_only=diagnostics.get("expectedApproximate", False))
-        except (OSError, ValueError, sqlite3.Error):
-            log("TIKTOK_RELATIONSHIP_ARCHIVE_FAILED", name, kind)
-            self.streams[key] = (now + 60, pending)
-            return True
-        self.transient_attempts[key] = streak
-        if self.max_daily_scans and len(recent) >= self.max_daily_scans:
-            next_due = max(next_due, recent[-self.max_daily_scans] + DAY)
-        self.streams[key] = (next_due, None)
-        if self.cooldown_seconds > 0:
-            pages = diagnostics.get("pages", 0)
-            heavy = pages > 1 or diagnostics.get("reason") in (*TRANSIENT_RETRY, "rate_limited")
-            extra_page_breather = min(300, pages * 3) if pages > 1 else 0
-            breather = (
-                max(self.cooldown_seconds + extra_page_breather, result["retryAfter"])
-                if heavy
-                else min(30, self.cooldown_seconds)
-            )
-            self.cooldown_until = max(self.cooldown_until, now + breather)
-        log("TIKTOK_RELATIONSHIP_SNAPSHOT", name, kind, complete=complete,
-            count=len(result["rows"]), expected=result["expected"], scanStatus=result["scanStatus"],
-            **diagnostics)
-        return True
+        return self._persist_pending(key, pending, root, now, wall_offset, recent, log)

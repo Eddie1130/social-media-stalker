@@ -421,6 +421,7 @@ class Catalog:
             Path(control),
         )
         self.fetcher, self.downloader, self.clock = fetcher, downloader, clock
+        self.relationship_fetcher = None
         self._next_post_poll_at = 0
         self.active_names = None
         self.health_snapshot = {"targets": {}, "pending": 0, "phase": "running"}
@@ -1303,9 +1304,12 @@ class Catalog:
         print(json.dumps({"event": event, "username": name, "kind": kind, **counts}), flush=True)
 
     def tick_relationships(self):
-        if os.getenv("TIKTOK_RELATIONSHIPS_ENABLED") != "1" or STOP.is_set() or self.fetcher.manual_required:
+        if os.getenv("TIKTOK_RELATIONSHIPS_ENABLED") != "1" or STOP.is_set():
             return
-        return self.relationships.tick(self.active_names, self.fetcher, self.root,
+        fetcher = self.relationship_fetcher or self.fetcher
+        if fetcher is self.fetcher and getattr(self.fetcher, "manual_required", False):
+            return
+        return self.relationships.tick(self.active_names, fetcher, self.root,
                                        time.monotonic(), self.log_relationship)
 
     def tick(self):
@@ -1319,7 +1323,9 @@ class Catalog:
                 selected=select_stream(self,settings,self.clock())
                 if selected:
                     self.poll(*selected,settings)
-                elif not self.coordinator.refresh:
+                if getattr(getattr(self, "relationships", None), "background", False):
+                    self.tick_relationships()
+                elif not selected and not self.coordinator.refresh:
                     self.tick_relationships()
                 self.coordinator.refresh_one(settings)
                 self.repair(settings)
@@ -1398,12 +1404,18 @@ def main():
         fetcher=session,
     )
 
+    rel_mode = (os.getenv("TIKTOK_RELATIONSHIP_MODE") or "anonymous").strip().lower()
+    use_anonymous_rel = rel_mode != "browser"
+    if use_anonymous_rel:
+        from catalog_relationship_client import AnonymousRelationshipClient
+        catalog.relationship_fetcher = AnonymousRelationshipClient(stop_event=STOP)
     cooldown_seconds = int(os.getenv("TIKTOK_RELATIONSHIPS_COOLDOWN_SECONDS", str(DEFAULT_COOLDOWN_SECONDS)))
     max_daily_scans = int(os.getenv("TIKTOK_RELATIONSHIP_MAX_DAILY_SCANS", str(DEFAULT_MAX_DAILY_SCANS)))
     catalog.relationships = TikTokRelationships(
         cooldown_seconds=max(0, min(3600, cooldown_seconds)),
         max_daily_scans=max(0, min(24, max_daily_scans)),
         jitter_ratio=0.15,
+        background=use_anonymous_rel,
     )
     catalog.coordinator = ArchiveCoordinator(catalog, STOP)
     session.pump = lambda: catalog.coordinator.pump(catalog.read_settings())
@@ -1420,6 +1432,7 @@ def main():
         STOP.set()
         heartbeat.join(timeout=2)
         try:
+            catalog.relationships.close(root=catalog.root, now=time.monotonic(), log=catalog.log_relationship)
             session.close()
             catalog.coordinator.close(catalog.read_settings())
         finally:

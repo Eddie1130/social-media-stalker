@@ -21,8 +21,11 @@ flowchart TB
         Persist["持久登入 Context<br/>保留人工登入 Session 與裝置 Token"]
     end
 
+    AnonRel["匿名關係掃描執行緒<br/>純 Python 簽章＋curl_cffi Chrome TLS<br/>跨工作階段游標接續（不觸碰登入態）"]
+
     Catalog -->|"公開貼文清單／單篇補查"| Anon
-    Catalog -->|"Story／Repost／Profile／Like／Relationships"| Persist
+    Catalog -->|"Story／Repost／Profile／Like"| Persist
+    Catalog -->|"公開 Relationships（預設 anonymous）"| AnonRel
     Catalog -->|"SQLite BUSY 退避＋交易 rollback 保護"| DB["data/watch/tiktok/catalog/catalog.sqlite"]
 ```
 
@@ -33,7 +36,7 @@ flowchart TB
 - **SQLite 鎖退避與交易保護**：遇到 `BUSY`／`LOCKED` 以 1–30 秒可取消退避重試；寫入失敗先 rollback 再記錄錯誤，避免把未提交頁面的新 cursor／baseline 誤寫入狀態；非 busy DB 錯誤明確上拋。健康檢查納入 `storageBlocked`，不會掩蓋本機儲存阻塞。
 - **停止預算與資源邊界**：Compose 停止寬限為 `2m`（高於 `ffprobe` 60 秒上限及 browser reap／checkpoint 所需時間）。NAS 不支援 CPU CFS quota 時維持 `TIKTOK_CATALOG_CPU_LIMIT=0`。
 - **HTTP Cache 實體硬上限**：當 profile 下 `Default/Cache` 與 `Default/Code Cache` 皆為掛載點時（NAS 各設 32 MiB tmpfs），普通 transport 直接使用該處作為 cache root，避免 `/tmp` 被快取塞滿。
-- **追蹤關係排程節流**：`tiktok/catalog_relationships.py` 每次排程輪次只抓取一頁關係名單並間隔至少 5 秒、完成一輪後間隔 24 小時，共用持久登入 Context，不搶佔主內容監控；必要時可於 `.env` 設 `TIKTOK_RELATIONSHIPS_ENABLED=0` 獨立停用。
+- **追蹤關係排程節流**：`tiktok/catalog_relationships.py` 預設採 `TIKTOK_RELATIONSHIP_MODE=anonymous`（由 `catalog_relationship_client.py` 與 `catalog_tiktok_signer.py` 透過 `curl_cffi` Chrome TLS impersonation 於單一背景執行緒執行純唯讀匿名查詢，不觸碰登入 Cookie 或常駐 Chromium，主執行緒維持 `tiktok.sqlite3` 單一寫入者邊界）；遇到單頁上游 `HTTP 200 / 0 bytes` 空本文時自動換新匿名工作階段重試原游標，成功讀取即歸零，同一游標連續兩次回空、真實上游 `HTTP 429`、明確私密（`10222`）或游標停滯即立即停止，確保部分快照絕不產生錯誤取消追蹤事件。必要時可於 `.env` 設 `TIKTOK_RELATIONSHIP_MODE=browser` 回退舊版登入瀏覽器對話框模式，或設 `TIKTOK_RELATIONSHIPS_ENABLED=0` 獨立停用。
 - **安全診斷日誌**：失敗日誌輸出結構化 `failureCode`／`failureCategory`、子程序例外類型與來源位置，以及 `browserDiagnostic.postResponse`（`stage`、`status`、`declaredBytes`、`readBytes`、`providerChars`），絕不輸出原始 payload、URL 或 cookies。
 
 ### Catalog 核心調校參數速查
@@ -48,8 +51,17 @@ flowchart TB
 | `TIKTOK_CATALOG_POST_REQUEST_GAP_SECONDS` | `0` | 全帳號兩次排程貼文查詢最短間隔（例如設 `120` 放慢查詢） |
 | `TIKTOK_CATALOG_POST_POLL_TEST_SECONDS` | `0` | 單帳號貼文輪詢測試間隔（`0` 沿用預設 300 秒） |
 | `TIKTOK_RELATIONSHIPS_ENABLED` | `1` | 每日追蹤關係收集開關 |
-| `TIKTOK_RELATIONSHIP_TRACE` | `1` | 關係掃描期間於診斷記錄去識別化網路／DOM 追蹤摘要（`1` 啟用、`0` 停用） |
-| `TIKTOK_RELATIONSHIP_FRESH_BROWSER` | `0` | 每次關係掃描前強制關閉重開全新 Chromium（`0` 沿用工作階段、`1` 強制重建；診斷對照用） |
+| `TIKTOK_RELATIONSHIP_MODE` | `anonymous` | 追蹤關係抓取模式：`anonymous`（無瀏覽器匿名簽章＋跨工作階段游標接續，背景執行緒不阻塞主內容監控）或 `browser`（既有登入對話框捲動回退） |
+| `TIKTOK_RELATIONSHIP_PAGE_SIZE` | `20` | 匿名關係分頁單頁請求筆數（允許 `1–30`；實測超過 `30` 上游固定回 `100002`） |
+| `TIKTOK_RELATIONSHIP_PAGE_DELAY_SECONDS` | `1.5` | 匿名關係相鄰分頁最短間隔秒數（自動附加 `0–0.5s` 隨機抖動） |
+| `TIKTOK_RELATIONSHIP_ROTATE_DELAY_SECONDS` | `1.0` | 遇空本文切換新匿名工作階段前的短暫緩衝秒數 |
+| `TIKTOK_RELATIONSHIP_MAX_PAGES` | `550` | 單次匿名關係掃描頁數上限（預設 `20 × 550` 足夠涵蓋約 `10,000` 筆公開分頁窗口） |
+| `TIKTOK_RELATIONSHIP_MAX_SESSION_ROTATIONS` | `40` | 單次掃描因空本文最多切換匿名工作階段次數（同一游標連續兩次回空仍立即停止） |
+| `TIKTOK_RELATIONSHIP_SCAN_TIMEOUT_SECONDS` | `1800` | 單次匿名關係掃描總時間上限（秒） |
+| `TIKTOK_RELATIONSHIP_REGION` | `US` | 匿名工作階段初始化的預設地區碼（頁面 `app-context` 有提供時自動覆蓋） |
+| `TIKTOK_RELATIONSHIPS_COOLDOWN_SECONDS` | `180` | 跨方向／跨帳號追蹤關係掃描全域冷卻（秒） |
+| `TIKTOK_RELATIONSHIP_TRACE` | `1` | 關係掃描期間於診斷記錄去識別化網路／DOM 追蹤摘要（`1` 啟用、`0` 停用；`browser` 模式適用） |
+| `TIKTOK_RELATIONSHIP_FRESH_BROWSER` | `0` | 每次關係掃描前強制關閉重開全新 Chromium（`0` 沿用工作階段、`1` 強制重建；`browser` 模式診斷對照用） |
 | `TIKTOK_RELATIONSHIP_MAX_DAILY_SCANS` | `4` | 單一帳號單方向每 24 小時最多關係掃描次數（於主 `.env` 設定，`0` 停用次數上限，完成與私密重查的冷卻仍適用） |
 
 ---
@@ -131,8 +143,8 @@ flowchart TD
 - Docker `unhealthy` 不會觸發 restart policy，`unless-stopped` 也不會恢復手動停止的容器。
 - 判斷服務是否真正刷新，須核對各串流 `lastSuccess` 前進、`consecutiveFailures=0`、`pending` 消化與 `manualRequired=false`，不可只看容器心跳燈號。
 - 健康資料保存各帳號的 `officialCounts` 與各類內容 `ready`、`pending`、`unresolved` 計數。作品數及公開讚好數可對照 `post` 與 `like`，官方數字優先取自 `statsV2`。
-- 追蹤關係由既有登入瀏覽器開啟名單對話框，透過正常捲動取得唯讀分頁。碰到時間或頁數預算時保留部分結果與診斷，明確私密的方向七天後重查。核對 `downloads/relationships/tiktok.sqlite3` 的成員筆數、快照完整度與錯誤分類，確認正常出現非空名單。
-- 關係名單掃描會先 `park()` 開啟乾淨分頁再載入目標個人頁，並在該次查詢期間放行圖片、字型與頁面預熱用的白名單唯讀 GET（`/api/post/item_list/` 與點擊前 `/api/user/list/`，使前端正常刷新 `X-Ms-Token`；進入對話框掃描後仍嚴格限定目標與方向，全程封鎖 `media`、所有非 GET 與非白名單 `/api/*`），點開彈窗前等待初始化 7 秒；捲動時透過最後一筆項目 `scrollIntoView`、1.2 秒節流與滑鼠滾輪事件觸發官方簽章分頁（單頁等候上限 20 秒、點擊上限 20 秒、單次掃描時間預算 420 秒／查詢子程序上限 510 秒），冪等略過前端重複送出的同游標請求，區分官方刪除佔位項（`id=0` 記為 `unavailableRows`），支援直接辨識 TikTok 隱私碼 `statusCode=10222` 與嵌套雙 `[role="dialog"]` 提示；當完整翻完到底（`end_of_list`、零異常成員）且覆蓋率達 95% 以上時評定為 `near_complete` 以啟用後續異動比對；完成或結束後一律 `park()` 並恢復預設防護。跨帳號／方向間預設設有全域冷卻間隔（`TIKTOK_RELATIONSHIPS_COOLDOWN_SECONDS`，預設 180 秒；多頁掃描或遇空本文／逾時後冷卻 180 秒，單頁明確私密則冷卻 30 秒），避免背靠背掃描觸發 TikTok 軟限流；空本文或逾時會保留部分結果（不產生錯誤移除事件），退避階梯為 5m → 15m → 1h → 3h → 6h → 12h（含 0–15% 隨機抖動）。下次允許掃描的時間（含抖動、`Retry-After`、已完成與私密冷卻）與最近 24 小時的掃描嘗試記錄寫入 `tiktok.sqlite3`。容器重啟時恢復記錄，並於每次送出掃描前檢查目前上限（預設 4 次）。掃描已開始後即計入，包含逾時與封存寫入失敗。
+- **追蹤關係抓取（預設 `anonymous` 模式）**：由 `tiktok/catalog_relationship_client.py` 搭配純 Python 簽章模組 `tiktok/catalog_tiktok_signer.py` 與 `curl_cffi`（Chrome TLS impersonation），經由 `tiktok-vpn` 出口以完全匿名的新工作階段呼叫白名單唯讀端點（`/api/user/detail/`、`/api/user/list/`），絕不觸碰登入 Cookie 或常駐 Chromium，且於單一背景執行緒非阻塞執行、由主執行緒統一寫入 `downloads/relationships/tiktok.sqlite3`。同一游標首次遇 `HTTP 200 / 0 bytes` 空本文或無資料封套時立即切換新匿名工作階段接續原游標，成功讀取即歸零；同一游標連續兩次回空、真實上游 `HTTP 429`、WAF challenge、明確私密（`statusCode=10222`，7 天重查）或游標停滯即立即停止。診斷額外記錄去識別化欄位 `mode`、`pageSize`、`sessionsUsed`、`sessionRotations`、`emptyRecoveries` 與 `durationMs`。公開分頁窗口上限設為 `10,000` 筆（`PLATFORM_CAP=10000`，累計 profile 記憶體上限 `16 MiB`），觸頂標記為 `capped`；完整讀到底且覆蓋率達 `95%` 以上才標記為 `near_complete` 參與異動比對，其餘部分／未達標覆蓋快照僅補充已見成員與 `member_profiles`，絕不產生誤刪事件。
+- **追蹤關係回退（`TIKTOK_RELATIONSHIP_MODE=browser`）**：保留既有登入瀏覽器對話框捲動路徑作為回退選項：掃描前 `park()` 開啟乾淨分頁、放行圖片／字型／預熱白名單 GET、點開前等待初始化 7 秒、捲動觸發官方簽章分頁，結束後 `park()` 並恢復預設防護。跨方向／跨帳號皆共用全域冷卻（預設 `180` 秒）、持久退避階梯（`5m → 15m → 1h → 3h → 6h → 12h`，大型部分掃描至少 `15m`，含 `0–15%` 抖動）與每 24 小時上限（預設 `4` 次）。
 - noVNC 畫面看到 `Something went wrong` 可能是因為 catalog 為避免重複查詢而主動攔截網頁自身的清單請求，應以 catalog 自身送出的清單回應與各帳號 `lastSuccess` 為準。
 - 切換 VPN 出口重建容器後，請確認 `tiktok-catalog`、`tiktok-watch`、`tiktok-browser-resolver` 均指向新 VPN 容器 ID；若遇到舊 hostname 的 Chromium 鎖定，依 [NAS 執行環境：搬遷後瀏覽器無法啟動](nas.md#tiktok-catalog-搬遷後瀏覽器無法啟動) 清理失效 symlink。
 
