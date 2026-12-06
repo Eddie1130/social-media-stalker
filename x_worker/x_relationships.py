@@ -1,5 +1,6 @@
 """Archive X relationships using the existing twscrape account pool."""
 
+import argparse
 import asyncio
 from contextlib import aclosing, closing, redirect_stdout, redirect_stderr
 from datetime import datetime, timezone
@@ -7,6 +8,7 @@ from email.utils import parsedate_to_datetime
 import json
 import os
 from pathlib import Path
+import random
 import re
 import sqlite3
 import sys
@@ -20,9 +22,43 @@ for _candidate in (Path(__file__).resolve().parent.parent / "shared", Path("/app
 from relationship_archive import DAY, KINDS, account_id, normalize_profile, save
 
 MAX_EMPTY_TAIL_RESUMES = 3
-CHECKPOINT_TTL = 3 * DAY
+CHECKPOINT_TTL = 7 * DAY
 CHECKPOINT_INTERVAL = 120
+DEFAULT_FOLLOWING_INTERVAL = DAY
+DEFAULT_FOLLOWERS_INTERVAL = 7 * DAY
 POOL_EXHAUSTED = object()
+DAILY_BUDGET_REACHED = object()
+ACCOUNT_SUSPECTED_BANNED = object()
+
+
+def _is_suspected_ban_error(error):
+    return type(error).__name__ in ("AbortReqError", "XClIdParseError")
+
+
+def _utc_day():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def load_daily_budget(directory, limit):
+    today = _utc_day()
+    if not directory or limit <= 0:
+        return {"day": today, "pages": 0, "limit": max(0, int(limit))}
+    budget_file = Path(directory) / "daily-budget.json"
+    if budget_file.exists():
+        try:
+            data = json.loads(budget_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("day") == today and isinstance(data.get("pages"), int):
+                return {"day": today, "pages": max(0, data["pages"]), "limit": int(limit)}
+        except (OSError, ValueError):
+            pass
+    return {"day": today, "pages": 0, "limit": int(limit)}
+
+
+def save_daily_budget(directory, budget):
+    if not directory or not budget or budget.get("limit", 0) <= 0:
+        return
+    budget_file = Path(directory) / "daily-budget.json"
+    write_checkpoint(budget_file, {"day": budget["day"], "pages": int(budget["pages"])})
 
 
 def mapping(value):
@@ -218,22 +254,30 @@ def resume_checkpoint(file):
     return data
 
 
-def recent_finished_directions(root, uid):
+def recent_finished_directions(root, uid, intervals=None):
     """A rate-limited direction must not cause a completed direction to run again."""
     file = Path(root) / "relationships" / "x.sqlite3"
     if not file.exists():
         return {}
+    limits = intervals or {"following": DEFAULT_FOLLOWING_INTERVAL, "followers": DEFAULT_FOLLOWERS_INTERVAL}
+    now = int(time.time())
     with closing(sqlite3.connect(file.absolute().as_uri() + "?mode=ro", uri=True, timeout=8)) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='snapshot_diagnostics'").fetchone():
             return {}
         rows = db.execute("""
-            SELECT s.kind, s.complete, d.details
+            SELECT s.kind, s.complete, s.observed_at, d.details
             FROM snapshots s JOIN snapshot_diagnostics d ON d.snapshot_id=s.id
-            WHERE s.target_id=? AND s.observed_at>?
+            WHERE s.target_id=?
               AND s.id IN (SELECT max(id) FROM snapshots WHERE target_id=? GROUP BY kind)
-        """, (uid, int(time.time()) - DAY, uid)).fetchall()
-    return {kind: bool(complete) for kind, complete, details in rows
-            if json.loads(details).get("reason") in ("explicit_end", "end_of_list")}
+        """, (uid, uid)).fetchall()
+    result = {}
+    for kind, complete, observed_at, details in rows:
+        window = limits.get(kind, DAY)
+        if window <= 0:
+            continue
+        if observed_at > now - window and json.loads(details).get("reason") in ("explicit_end", "end_of_list"):
+            result[kind] = bool(complete)
+    return result
 
 
 def commit_observation(root, name, kind, uid, checkpoint, *files):
@@ -248,7 +292,21 @@ def commit_observation(root, name, kind, uid, checkpoint, *files):
     return complete
 
 
-async def scan_direction(api, root, name, kind, uid, expected, file, pending_file, checkpoint, timeout, page_size):
+async def scan_direction(
+    api,
+    root,
+    name,
+    kind,
+    uid,
+    expected,
+    file,
+    pending_file,
+    checkpoint,
+    timeout,
+    page_size,
+    page_delay=(0.0, 0.0),
+    daily_budget=None,
+):
     cursor = checkpoint.get("cursor")
     rows = checkpoint.get("rows", {})
     profiles = checkpoint.get("profiles", {})
@@ -262,6 +320,7 @@ async def scan_direction(api, root, name, kind, uid, expected, file, pending_fil
             "explicitEnd": False, "repeatedCursor": False, "hadErrors": had_errors,
             "lastHasErrors": False, "lastHasCursor": False, "lastHasTimeline": False}
     observed = hasattr(api, "relationship_wire")
+    delay_min, delay_max = page_delay
 
     def progress():
         return {"expected": expected, "cursor": cursor, "rows": rows, "profiles": profiles,
@@ -269,8 +328,13 @@ async def scan_direction(api, root, name, kind, uid, expected, file, pending_fil
                 "endSeen": end_seen or wire["earlierExplicitEnd"] or wire["explicitEnd"],
                 "hadErrors": had_errors or wire["hadErrors"], "lastProgressAt": last_progress}
 
+    def budget_exhausted():
+        return bool(daily_budget and daily_budget.get("limit", 0) > 0 and daily_budget["pages"] >= daily_budget["limit"])
+
     retry = None
     finished = False
+    if budget_exhausted():
+        return None, DAILY_BUDGET_REACHED
     try:
         if observed:
             api.relationship_wire = wire
@@ -292,6 +356,8 @@ async def scan_direction(api, root, name, kind, uid, expected, file, pending_fil
                     members = list(relationship_entries(data, profiles=profiles))
                     diagnostics["pages"] += 1
                     diagnostics["rawRows"] += len(members)
+                    if daily_budget is not None:
+                        daily_budget["pages"] += 1
                     old_count = len(rows)
                     for key, username in members:
                         if username is not None or key not in rows:
@@ -308,6 +374,13 @@ async def scan_direction(api, root, name, kind, uid, expected, file, pending_fil
                     if empty_after_end or end_seen and not cursor:
                         # Handle duplicate pages even if the client yields their raw response.
                         break
+                    if cursor and budget_exhausted():
+                        retry = DAILY_BUDGET_REACHED
+                        break
+                    if delay_max > 0:
+                        await asyncio.sleep(random.uniform(delay_min, delay_max))
+            if retry is DAILY_BUDGET_REACHED:
+                break
             terminal = (explicit_end(wire) if wire["responses"] else empty_after_end or end_seen and not cursor)
             if terminal or not observed or wire["filteredTail"] < 3 or wire["repeatedCursor"] or wire["lastHasErrors"]:
                 break
@@ -321,32 +394,41 @@ async def scan_direction(api, root, name, kind, uid, expected, file, pending_fil
             wire["emptyTailResumes"] = attempt + 1
         if observed:
             api.relationship_wire = None
-        refreshed = await asyncio.wait_for(api.user_by_login(name), timeout=60)
-        if refreshed and str(refreshed.id) == uid:
-            expected = refreshed.followersCount if kind == "followers" else refreshed.friendsCount
-            has_more = wire["lastHasCursor"] if wire["responses"] else bool(cursor)
-            valid_tail = not observed or wire["lastHasTimeline"]
-            finished = terminal or (diagnostics["pages"] > 0 and not has_more and valid_tail)
-            # An empty response paired with a known zero is meaningful only when its shape is valid.
-            finished = finished or (expected == 0 and not rows and not has_more and valid_tail)
-            reason = "explicit_end" if terminal else "end_of_list" if finished else "cursor_unconfirmed"
-            if not finished and wire["responses"]:
-                if wire["repeatedCursor"]:
-                    reason = "cursor_repeated"
-                elif wire["filteredTail"] >= 3 and has_more:
-                    reason = "empty_pages_with_cursor"
-                elif wire["filteredTail"] and not has_more:
-                    reason = "cursorless_filtered_response"
+        if retry is DAILY_BUDGET_REACHED:
+            reason = "daily_budget_reached"
         else:
-            reason = "profile_unconfirmed"
+            refreshed = await asyncio.wait_for(api.user_by_login(name), timeout=60)
+            if refreshed and str(refreshed.id) == uid:
+                expected = refreshed.followersCount if kind == "followers" else refreshed.friendsCount
+                has_more = wire["lastHasCursor"] if wire["responses"] else bool(cursor)
+                valid_tail = not observed or wire["lastHasTimeline"]
+                finished = terminal or (diagnostics["pages"] > 0 and not has_more and valid_tail)
+                # An empty response paired with a known zero is meaningful only when its shape is valid.
+                finished = finished or (expected == 0 and not rows and not has_more and valid_tail)
+                reason = "explicit_end" if terminal else "end_of_list" if finished else "cursor_unconfirmed"
+                if not finished and wire["responses"]:
+                    if wire["repeatedCursor"]:
+                        reason = "cursor_repeated"
+                    elif wire["filteredTail"] >= 3 and has_more:
+                        reason = "empty_pages_with_cursor"
+                    elif wire["filteredTail"] and not has_more:
+                        reason = "cursorless_filtered_response"
+            else:
+                reason = "profile_unconfirmed"
     except Exception as error:
         if type(error).__name__ == "NoAccountError":
             retry = POOL_EXHAUSTED
+        elif _is_suspected_ban_error(error):
+            retry = ACCOUNT_SUSPECTED_BANNED
         elif isinstance(error, TimeoutError) or type(error).__name__ == "DeadlineExceeded":
             retry = "timeout"
         elif isinstance(error, (OSError, sqlite3.Error)):
             raise
-        reason = "account_pool_unavailable" if retry is POOL_EXHAUSTED else retry or "fetch_failed"
+        reason = (
+            "account_pool_unavailable" if retry is POOL_EXHAUSTED else
+            "account_suspected_banned" if retry is ACCOUNT_SUSPECTED_BANNED else
+            retry or "fetch_failed"
+        )
     finally:
         if observed:
             api.relationship_wire = None
@@ -356,7 +438,7 @@ async def scan_direction(api, root, name, kind, uid, expected, file, pending_fil
     checkpoint = progress()
     if retry and file and cursor:
         write_checkpoint(file, checkpoint)
-    if retry and (not rows or file and cursor):
+    if retry and (retry in (DAILY_BUDGET_REACHED, ACCOUNT_SUSPECTED_BANNED) or not rows or file and cursor):
         return None, retry
     checkpoint["observation"] = {
         "id": observation_id,
@@ -372,10 +454,31 @@ async def scan_direction(api, root, name, kind, uid, expected, file, pending_fil
     return commit_observation(root, name, kind, uid, checkpoint, file, pending_file), retry
 
 
-async def collect(api, root, name, timeout=90, state=None, page_size=20):
+async def collect(
+    api,
+    root,
+    name,
+    timeout=90,
+    state=None,
+    page_size=20,
+    *,
+    kinds=None,
+    following_interval=DEFAULT_FOLLOWING_INTERVAL,
+    followers_interval=DEFAULT_FOLLOWERS_INTERVAL,
+    page_delay=(0.0, 0.0),
+    daily_page_budget=0,
+):
     if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", name):
         raise ValueError("X_RELATIONSHIP_TARGET_INVALID")
     directory = Path(state) / "relationships" if state else None
+    explicit_kinds = tuple(k for k in kinds if k in KINDS) if kinds is not None else None
+    if explicit_kinds is not None:
+        selected_kinds = explicit_kinds
+    else:
+        selected_kinds = tuple(
+            kind for kind in KINDS
+            if (following_interval > 0 if kind == "following" else followers_interval > 0)
+        )
     pending_files = {}
     replayed = {}
     if directory:
@@ -387,42 +490,83 @@ async def collect(api, root, name, timeout=90, state=None, page_size=20):
                 uid = account_id(checkpoint["target"])
                 complete = commit_observation(root, name, kind, uid, checkpoint, directory / f"{uid}-{kind}.json", file)
                 replayed[kind] = (uid, complete)
-    target = await asyncio.wait_for(api.user_by_login(name), timeout=60)
+    if not selected_kinds:
+        return True
+    try:
+        target = await asyncio.wait_for(api.user_by_login(name), timeout=60)
+    except Exception as error:
+        if _is_suspected_ban_error(error):
+            return ACCOUNT_SUSPECTED_BANNED
+        raise
     if target is None or target.username.lower() != name.lower():
         raise ValueError("X_RELATIONSHIP_TARGET_UNAVAILABLE")
     uid = account_id(target.id)
     success = True
     deferred = False
     pool_exhausted = False
-    finished_today = recent_finished_directions(root, uid) if state else {}
-    for kind in KINDS:
-        if kind in replayed and replayed[kind][0] == uid:
-            success = success and replayed[kind][1]
-            continue
-        expected = target.followersCount if kind == "followers" else target.friendsCount
-        file = directory / f"{uid}-{kind}.json" if directory else None
-        checkpoint = resume_checkpoint(file)
-        if "observation" in checkpoint:
-            complete = commit_observation(root, name, kind, uid, checkpoint, file)
-            success = success and complete
-            continue
-        if not checkpoint.get("cursor") and kind in finished_today:
-            success = success and finished_today[kind]
-            continue
-        complete, retry = await scan_direction(api, root, name, kind, uid, expected, file,
-                                               pending_files.get(kind), checkpoint, timeout, page_size)
-        success = success and bool(complete)
-        deferred = deferred or retry is not None
-        pool_exhausted = pool_exhausted or retry is POOL_EXHAUSTED
+    budget_reached = False
+    suspected_banned = False
+    intervals = {"following": following_interval, "followers": followers_interval}
+    finished_recently = recent_finished_directions(root, uid, intervals=intervals) if (state and explicit_kinds is None) else {}
+    daily_budget = load_daily_budget(directory, daily_page_budget) if daily_page_budget > 0 else None
+    try:
+        for kind in selected_kinds:
+            if kind in replayed and replayed[kind][0] == uid:
+                success = success and replayed[kind][1]
+                continue
+            expected = target.followersCount if kind == "followers" else target.friendsCount
+            file = directory / f"{uid}-{kind}.json" if directory else None
+            checkpoint = resume_checkpoint(file)
+            if "observation" in checkpoint:
+                complete = commit_observation(root, name, kind, uid, checkpoint, file)
+                success = success and complete
+                continue
+            if explicit_kinds is None and not checkpoint.get("cursor") and kind in finished_recently:
+                success = success and finished_recently[kind]
+                continue
+            complete, retry = await scan_direction(
+                api, root, name, kind, uid, expected, file,
+                pending_files.get(kind), checkpoint, timeout, page_size,
+                page_delay=page_delay, daily_budget=daily_budget,
+            )
+            success = success and bool(complete)
+            deferred = deferred or retry is not None
+            pool_exhausted = pool_exhausted or retry is POOL_EXHAUSTED
+            budget_reached = budget_reached or retry is DAILY_BUDGET_REACHED
+            suspected_banned = suspected_banned or retry is ACCOUNT_SUSPECTED_BANNED
+            if suspected_banned or budget_reached:
+                break
+    finally:
+        save_daily_budget(directory, daily_budget)
+    if suspected_banned:
+        return ACCOUNT_SUSPECTED_BANNED
+    if budget_reached and state:
+        return DAILY_BUDGET_REACHED
     if deferred and state:
         return POOL_EXHAUSTED if pool_exhausted else None
     return success
 
 
-def main():
-    name, root, accounts, state = sys.argv[1:]
-    if not os.path.isfile(accounts):
+def _parse_cli(argv):
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("name")
+    cli.add_argument("root")
+    cli.add_argument("accounts")
+    cli.add_argument("state")
+    cli.add_argument("--kinds", help="Optional comma-separated directions (following,followers); overrides interval skip for manual runs")
+    return cli.parse_args(argv)
+
+
+def main(argv=None):
+    args = _parse_cli(sys.argv[1:] if argv is None else argv)
+    if not os.path.isfile(args.accounts):
         return 1
+    kinds = None
+    if args.kinds:
+        parts = [part.strip().lower() for part in args.kinds.split(",") if part.strip()]
+        if not parts or any(part not in KINDS for part in parts):
+            return 1
+        kinds = tuple(dict.fromkeys(parts))
     os.environ.update(TWS_LOG_LEVEL="CRITICAL", TWS_TELEMETRY="0")
     with open(os.devnull, "w") as quiet, redirect_stdout(quiet), redirect_stderr(quiet):
         from twscrape import API
@@ -430,14 +574,40 @@ def main():
             page_size = int(os.environ.get("X_RELATIONSHIP_PAGE_SIZE", "20"))
             if not 1 <= page_size <= 100:
                 return 1
-            api = observed_api(API)(accounts, raise_when_no_account=True, wait_timeout=30, wait_interval=5)
-            result = asyncio.run(collect(api, root, name, state=state, page_size=page_size))
+            following_interval = int(os.environ.get("X_FOLLOWING_INTERVAL_SECONDS", str(DEFAULT_FOLLOWING_INTERVAL)))
+            followers_interval = int(os.environ.get("X_FOLLOWERS_INTERVAL_SECONDS", str(DEFAULT_FOLLOWERS_INTERVAL)))
+            delay_min = float(os.environ.get("X_RELATIONSHIP_PAGE_DELAY_MIN", "3.0"))
+            delay_max = float(os.environ.get("X_RELATIONSHIP_PAGE_DELAY_MAX", "7.0"))
+            daily_budget = int(os.environ.get("X_RELATIONSHIP_DAILY_PAGE_BUDGET", "300"))
+            if following_interval < 0 or followers_interval < 0 or delay_min < 0 or delay_max < delay_min or daily_budget < 0:
+                return 1
+            api = observed_api(API)(args.accounts, raise_when_no_account=True, wait_timeout=30, wait_interval=5)
+            result = asyncio.run(
+                collect(
+                    api,
+                    args.root,
+                    args.name,
+                    state=args.state,
+                    page_size=page_size,
+                    kinds=kinds,
+                    following_interval=following_interval,
+                    followers_interval=followers_interval,
+                    page_delay=(delay_min, delay_max),
+                    daily_page_budget=daily_budget,
+                )
+            )
+            if result is ACCOUNT_SUSPECTED_BANNED:
+                return 7
+            if result is DAILY_BUDGET_REACHED:
+                return 6
             if result is POOL_EXHAUSTED:
                 return 4
             return 3 if result is None else 0 if result else 2
         except Exception as error:
             if type(error).__name__ == "NoAccountError":
                 return 4
+            if _is_suspected_ban_error(error):
+                return 7
             if isinstance(error, TimeoutError) or type(error).__name__ == "DeadlineExceeded":
                 return 3
             return 5 if isinstance(error, (sqlite3.Error, OSError)) else 1

@@ -110,9 +110,29 @@ def resolve_start(start: date | None, target: Any, end: date) -> date:
     return start
 
 
+def is_suspected_ban_error(error: BaseException) -> bool:
+    """Detect upstream 404/XClIdGen/Cloudflare abort signals that indicate read-only bans or blocks."""
+    name = type(error).__name__
+    if name in ("AbortReqError", "XClIdParseError"):
+        return True
+    if isinstance(error, ValueError) and str(error) in (
+        "X_ACCOUNT_SUSPECTED_BANNED",
+        "X_SEARCH_CIRCUIT_OPEN",
+        "X_UPSTREAM_BLOCKED",
+    ):
+        return True
+    return False
+
+
 def failure_reason(error: BaseException) -> str:
-    if type(error).__name__ == "NoAccountError":
+    name = type(error).__name__
+    if name == "NoAccountError":
         return "X_NO_ACCOUNT_AVAILABLE"
+    if name in ("AbortReqError", "XClIdParseError"):
+        message = str(error)
+        if "Blocked by Cloudflare" in message or "Blocked by HTML" in message:
+            return "X_UPSTREAM_BLOCKED"
+        return "X_ACCOUNT_SUSPECTED_BANNED"
     if isinstance(error, ValueError) and re.fullmatch(r"X_[A-Z_]+", str(error)):
         return str(error)
     if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
@@ -296,6 +316,7 @@ class ArchiveDB:
         self.timeline_failures = []
         self.failure = None
         self.job_scoped = False
+        self.consecutive_search_failures = 0
         self._init_schema()
         stored = self.conn.execute("SELECT value FROM meta WHERE key='official_counts'").fetchone()
         self.official_counts = json.loads(stored[0]) if stored else {}
@@ -1043,7 +1064,7 @@ async def run_timeline_passes(
         )
         print(f"  fetched={fetched:,}  new={new:,}  archive={db.count():,}")
     except Exception as e:
-        if type(e).__name__ == "NoAccountError":
+        if type(e).__name__ == "NoAccountError" or is_suspected_ban_error(e):
             raise
         failures.append("user_tweets_and_replies")
         print(f"  timeline warning: {failure_reason(e)}", file=sys.stderr)
@@ -1059,7 +1080,7 @@ async def run_timeline_passes(
         )
         print(f"  fetched={fetched:,}  new={new:,}  archive={db.count():,}")
     except Exception as e:
-        if type(e).__name__ == "NoAccountError":
+        if type(e).__name__ == "NoAccountError" or is_suspected_ban_error(e):
             raise
         failures.append("user_media")
         print(f"  media timeline warning: {failure_reason(e)}", file=sys.stderr)
@@ -1170,6 +1191,7 @@ async def process_search_window(
     max_retries: int,
     jitter_min: float,
     jitter_max: float,
+    max_consecutive_failures: int = 3,
 ):
     key = window_key(pass_name, start, end)
     db.track_window(key)
@@ -1189,12 +1211,12 @@ async def process_search_window(
         await process_search_window(
             api, db, username, target_user_id, pass_name,
             start, mid, suffix, search_limit, max_retries,
-            jitter_min, jitter_max,
+            jitter_min, jitter_max, max_consecutive_failures,
         )
         await process_search_window(
             api, db, username, target_user_id, pass_name,
             mid, end, suffix, search_limit, max_retries,
-            jitter_min, jitter_max,
+            jitter_min, jitter_max, max_consecutive_failures,
         )
         return
 
@@ -1206,8 +1228,6 @@ async def process_search_window(
             suffix.strip(),
         ] if x
     )
-
-    last_error = None
 
     for attempt in range(1, max_retries + 1):
         try:
@@ -1222,6 +1242,7 @@ async def process_search_window(
                 suffix=suffix,
                 search_limit=search_limit,
             )
+            db.consecutive_search_failures = 0
 
             print(
                 f"  {pass_name:<16} {start} -> {end}  "
@@ -1248,12 +1269,12 @@ async def process_search_window(
                 await process_search_window(
                     api, db, username, target_user_id, pass_name,
                     start, mid, suffix, search_limit, max_retries,
-                    jitter_min, jitter_max,
+                    jitter_min, jitter_max, max_consecutive_failures,
                 )
                 await process_search_window(
                     api, db, username, target_user_id, pass_name,
                     mid, end, suffix, search_limit, max_retries,
-                    jitter_min, jitter_max,
+                    jitter_min, jitter_max, max_consecutive_failures,
                 )
                 return
 
@@ -1278,7 +1299,7 @@ async def process_search_window(
         except KeyboardInterrupt:
             raise
         except Exception as e:
-            if type(e).__name__ == "NoAccountError":
+            if type(e).__name__ == "NoAccountError" or is_suspected_ban_error(e):
                 raise
             last_error = failure_reason(e)
             db.mark_window(
@@ -1303,30 +1324,11 @@ async def process_search_window(
                 # network/GraphQL failures.
                 await asyncio.sleep(min(60, 5 * (3 ** (attempt - 1))))
 
-    # Persistent error: smaller date window often avoids problematic
-    # SearchTimeline pages. Split until one-day granularity.
-    if (end - start).days > 1:
-        db.mark_window(
-            key,
-            pass_name,
-            start,
-            end,
-            query,
-            "split",
-            attempts=max_retries,
-            note=f"Persistent error; split after: {last_error}",
-        )
-        mid = split_midpoint(start, end)
-        await process_search_window(
-            api, db, username, target_user_id, pass_name,
-            start, mid, suffix, search_limit, max_retries,
-            jitter_min, jitter_max,
-        )
-        await process_search_window(
-            api, db, username, target_user_id, pass_name,
-            mid, end, suffix, search_limit, max_retries,
-            jitter_min, jitter_max,
-        )
+    # Never recursively split windows on upstream/transport errors: a silent 404 ban
+    # would otherwise amplify one 28-day window into dozens of retry loops.
+    db.consecutive_search_failures += 1
+    if max_consecutive_failures > 0 and db.consecutive_search_failures >= max_consecutive_failures:
+        raise ValueError("X_SEARCH_CIRCUIT_OPEN")
 
 
 async def run_search_pass(
@@ -1344,6 +1346,7 @@ async def run_search_pass(
     jitter_min: float,
     jitter_max: float,
     offset_days: int = 0,
+    max_consecutive_failures: int = 3,
 ):
     print(
         f"\n[{pass_name}] days={days}, offset={offset_days}, "
@@ -1364,6 +1367,7 @@ async def run_search_pass(
             max_retries=max_retries,
             jitter_min=jitter_min,
             jitter_max=jitter_max,
+            max_consecutive_failures=max_consecutive_failures,
         )
 
 
@@ -1456,16 +1460,22 @@ def make_parser():
         help="Retries for thrown errors, not rate-limit waits (default: 3)",
     )
     p.add_argument(
+        "--max-consecutive-failures",
+        type=int,
+        default=3,
+        help="Abort search after N consecutive failed windows (0 disables; default: 3)",
+    )
+    p.add_argument(
         "--jitter-min",
         type=float,
-        default=0.4,
-        help="Minimum polite delay between completed search windows",
+        default=1.5,
+        help="Minimum polite delay between completed search windows (default: 1.5s)",
     )
     p.add_argument(
         "--jitter-max",
         type=float,
-        default=1.2,
-        help="Maximum polite delay between completed search windows",
+        default=3.5,
+        help="Maximum polite delay between completed search windows (default: 3.5s)",
     )
     p.add_argument(
         "--export-only",
@@ -1592,6 +1602,8 @@ async def async_main(args):
         )
         progress()
 
+        max_consecutive_failures = getattr(args, "max_consecutive_failures", 3)
+
         # Main historical pass: includes authored replies in normal search.
         await run_search_pass(
             api, db, username, target_user_id,
@@ -1603,6 +1615,7 @@ async def async_main(args):
             args.max_retries,
             args.jitter_min,
             args.jitter_max,
+            max_consecutive_failures=max_consecutive_failures,
         )
 
         if args.mode in ("balanced", "deep"):
@@ -1618,6 +1631,7 @@ async def async_main(args):
                 args.max_retries,
                 args.jitter_min,
                 args.jitter_max,
+                max_consecutive_failures=max_consecutive_failures,
             )
 
             # Dedicated media pass: helps recover image/video posts omitted
@@ -1632,6 +1646,7 @@ async def async_main(args):
                 args.max_retries,
                 args.jitter_min,
                 args.jitter_max,
+                max_consecutive_failures=max_consecutive_failures,
             )
 
         if args.mode == "deep":
@@ -1650,6 +1665,7 @@ async def async_main(args):
                 args.jitter_min,
                 args.jitter_max,
                 offset_days=offset,
+                max_consecutive_failures=max_consecutive_failures,
             )
 
         progress(stage="export")

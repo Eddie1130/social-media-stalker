@@ -413,5 +413,128 @@ class AltBackfillTests(unittest.TestCase):
             self.assertEqual(p.read_text(encoding="utf-8"), orig[p.name])
 
 
+class AntiBanCircuitBreakerAndProxyTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.db_path = self.root / "accounts.db"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_abort_req_error_triggers_suspected_ban_without_retrying_or_splitting(self):
+        class AbortReqError(Exception):
+            pass
+
+        calls = 0
+
+        async def failing_search(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            raise AbortReqError("Failed to get XClIdGen")
+            yield  # pragma: no cover
+
+        api = types.SimpleNamespace(search=failing_search)
+        archive_db = archive.ArchiveDB(self.root / "alice_archive.sqlite")
+        try:
+            with self.assertRaises(AbortReqError) as ctx:
+                asyncio.run(
+                    archive.process_search_window(
+                        api=api,
+                        db=archive_db,
+                        username="alice",
+                        target_user_id=42,
+                        pass_name="search_media",
+                        start=datetime(2026, 6, 1, tzinfo=timezone.utc).date(),
+                        end=datetime(2026, 6, 29, tzinfo=timezone.utc).date(),
+                        suffix="filter:media",
+                        search_limit=5000,
+                        max_retries=3,
+                        jitter_min=0.0,
+                        jitter_max=0.0,
+                    )
+                )
+            self.assertEqual(archive.failure_reason(ctx.exception), "X_ACCOUNT_SUSPECTED_BANNED")
+            self.assertEqual(calls, 1)
+            self.assertEqual(archive_db.conn.execute("SELECT COUNT(*) FROM windows").fetchone()[0], 0)
+        finally:
+            archive_db.close()
+
+    def test_consecutive_window_errors_open_circuit_without_recursive_splitting(self):
+        calls = 0
+
+        async def broken_search(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("upstream 500")
+            yield  # pragma: no cover
+
+        api = types.SimpleNamespace(search=broken_search)
+        archive_db = archive.ArchiveDB(self.root / "alice_archive.sqlite")
+        try:
+            with self.assertRaisesRegex(ValueError, "X_SEARCH_CIRCUIT_OPEN"):
+                asyncio.run(
+                    archive.run_search_pass(
+                        api=api,
+                        db=archive_db,
+                        username="alice",
+                        target_user_id=42,
+                        pass_name="search_media",
+                        start=datetime(2026, 1, 1, tzinfo=timezone.utc).date(),
+                        end=datetime(2026, 5, 1, tzinfo=timezone.utc).date(),
+                        days=28,
+                        suffix="filter:media",
+                        search_limit=5000,
+                        max_retries=1,
+                        jitter_min=0.0,
+                        jitter_max=0.0,
+                        max_consecutive_failures=3,
+                    )
+                )
+            # Only 3 root windows attempted; zero recursive split children created
+            self.assertEqual(calls, 3)
+            statuses = archive_db.conn.execute("SELECT status, COUNT(*) FROM windows GROUP BY status").fetchall()
+            self.assertEqual(statuses, [("failed", 3)])
+        finally:
+            archive_db.close()
+
+    def test_import_cookie_supports_proxy_and_user_agent_without_leaking_credentials(self):
+        proxy_url = "http://proxyuser:secretpass@198.51.100.10:8080"
+        ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/142.0.0.0"
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "x_history_worker.py",
+                "import-cookie",
+                "--accounts-db",
+                str(self.db_path),
+                "--account",
+                "archive01",
+                "--proxy",
+                proxy_url,
+                "--user-agent",
+                ua,
+            ],
+        ), patch.object(sys, "stdin", io.StringIO("auth_token=tok; ct0=ct")), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = worker.main()
+        self.assertEqual(code, 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["status"], "ok")
+        self.assertTrue(payload["hasProxy"])
+        self.assertNotIn("secretpass", out.getvalue())
+
+        with sqlite3.connect(self.db_path) as conn:
+            saved_proxy, saved_ua = conn.execute("SELECT proxy, user_agent FROM accounts WHERE username='archive01'").fetchone()
+        self.assertEqual(saved_proxy, proxy_url)
+        self.assertEqual(saved_ua, ua)
+
+        # Clearing proxy with 'none' removes proxy while rejecting invalid schemes
+        cleared = pool_mod.upsert_account_cookies(self.db_path, "archive01", "auth_token=tok; ct0=ct", proxy="none")
+        self.assertFalse(cleared["hasProxy"])
+        with self.assertRaisesRegex(ValueError, "X_PROXY_INVALID"):
+            pool_mod.upsert_account_cookies(self.db_path, "archive01", "auth_token=tok; ct0=ct", proxy="ftp://invalid.example:21")
+
+
 if __name__ == "__main__":
     unittest.main()

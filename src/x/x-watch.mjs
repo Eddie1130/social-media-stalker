@@ -31,6 +31,7 @@ const nextDay = now => new Date(now + 86400000).toISOString().slice(0,10);
 const day = now => new Date(now).toISOString().slice(0,10);
 const active = status => ['queued','working','importing','retry'].includes(status);
 const safeReason = error => /^[A-Z][A-Z0-9_]{1,90}$/.test(error?.message || '') ? error.message : 'X_OPERATION_FAILED';
+const circuitBreakerReason = reason => /^(X_ACCOUNT_SUSPECTED_BANNED|X_SEARCH_CIRCUIT_OPEN|X_UPSTREAM_BLOCKED)$/.test(reason || '');
 const recoverable = reason => /^(X_HTTP_(404|408|429|5\d\d)|X_NETWORK_ERROR|X_MEDIA_DOWNLOAD_INCOMPLETE|X_HISTORY_PROCESS_FAILED|X_HISTORY_TIMEOUT)$/.test(reason);
 const pythonScript = name => fileURLToPath(new URL('../../x_worker/' + name, import.meta.url));
 const poolCheckpoint = state => JSON.stringify({
@@ -60,12 +61,20 @@ export class XWatcher {
     const tick=Number(env.X_WORK_INTERVAL_SECONDS||5);
     if(!Number.isInteger(tick)||tick<1||tick>60)throw Error('X_INVALID_WORK_INTERVAL');
     this.workInterval=tick*1000;
+    const relInterval = Number(env.X_FOLLOWING_INTERVAL_SECONDS || 86400);
+    if (!Number.isInteger(relInterval) || relInterval < 300 || relInterval > 30 * 86400) throw Error('X_INVALID_RELATIONSHIP_INTERVAL');
+    this.relationshipInterval = relInterval * 1000;
     this.relationshipDue = new Map();
     this.relationshipPoolRetryAt = 0;
     if (fs.existsSync(this.file+'.required') && !fs.existsSync(this.file)) throw Error('X_WORKER_HISTORY_MISSING');
     this.state = load(this.file,{version:1,accounts:{},history:{},requests:{},pool:{active:0,locked:0}});
     if (![1,2].includes(this.state?.version) || !this.state.accounts || !this.state.history || !this.state.requests ||
         [this.state.accounts,this.state.history,this.state.requests].some(v=>typeof v!=='object'||Array.isArray(v))) throw Error('X_WORKER_HISTORY_INVALID');
+    if (this.state.relationshipDue && typeof this.state.relationshipDue === 'object' && !Array.isArray(this.state.relationshipDue)) {
+      for (const [name, dueAt] of Object.entries(this.state.relationshipDue)) {
+        if (validXUsername(name) && Number.isFinite(dueAt) && dueAt >= 0) this.relationshipDue.set(name, dueAt);
+      }
+    }
     for (const [name,a] of Object.entries(this.state.accounts)) {
       if (!validXUsername(name) || !a || typeof a.baseline!=='boolean' || !a.seen || !a.pending || !a.generations ||
           [a.seen,a.pending,a.generations].some(v=>typeof v!=='object'||Array.isArray(v))) throw Error('X_WORKER_HISTORY_INVALID');
@@ -779,8 +788,25 @@ export class XWatcher {
       job.cancelRequested=true;this.childProcess?.kill('SIGTERM');
     }
   }
+  setRelationshipDue(name, dueAt, persist = false) {
+    this.relationshipDue.set(name, dueAt);
+    this.state.relationshipDue ||= {};
+    if (this.state.relationshipDue[name] !== dueAt) {
+      this.state.relationshipDue[name] = dueAt;
+      if (persist) this.persist();
+    }
+  }
+  hasRunnableHistory(now) {
+    if (this.historyTask) return true;
+    if (this.env.X_HISTORY_ENABLED !== '1') return false;
+    const job = Object.values(this.state.history).sort((a, b) => a.at - b.at)
+      .find(j => ['queued', 'retry'].includes(j.status) && now >= (j.retryAt || 0) && !j.cancelRequested && this.historyAllowed(j));
+    if (!job) return false;
+    if (this.state.pool.active > 0 && this.state.pool.available === 0 && this.state.pool.nextAvailableAt > now) return false;
+    return true;
+  }
   startNextHistory(now) {
-    if(this.historyTask||this.stopping||this.env.X_HISTORY_ENABLED!=='1')return;
+    if(this.historyTask||this.relationshipProcess||this.stopping||this.env.X_HISTORY_ENABLED!=='1')return;
     const job=Object.values(this.state.history).sort((a,b)=>a.at-b.at).find(j=>['queued','retry'].includes(j.status)&&now>=(j.retryAt||0));
     if(!job)return;
     if(job.cancelRequested||!this.historyAllowed(job)) {job.status='cancelled';this.persist();this.writeJob(job);return;}
@@ -818,9 +844,13 @@ export class XWatcher {
         job.reason=safeReason(error);
         // Rate locks/session refresh are waiting states, not exhausted scraping attempts.
         if(job.reason==='X_NO_ACCOUNT_AVAILABLE') {job.attempts--;job.status='retry';}
+        else if(circuitBreakerReason(job.reason)) {job.status='failed';}
         else job.status=job.attempts<(recoverable(job.reason)?6:3)?'retry':'failed';
         job.retryAt=Date.now()+Math.min(3600000,300000*2**Math.max(0,job.attempts-1));
-        if(job.status==='failed')this.notice(`X @${job.username} 歷史回補失敗：${job.reason}`,job.username,`${job.id}:error:${job.attempts}`,job.userIds,{noticeKey:`history:${job.id}`,noticeKind:'progress'});
+        if(job.status==='failed') {
+          const hint = circuitBreakerReason(job.reason) ? '（已觸發防封熔斷，請先檢查 X 帳號狀態再手動重試）' : '';
+          this.notice(`X @${job.username} 歷史回補失敗：${job.reason}${hint}`,job.username,`${job.id}:error:${job.attempts}`,job.userIds,{noticeKey:`history:${job.id}`,noticeKind:'progress'});
+        }
       } finally {this.persist();this.writeJob(job);this.historyTask=null;}
     })();
   }
@@ -914,10 +944,15 @@ export class XWatcher {
     if(this.poolDirty||rescheduled||poolCheckpoint(this.state)!==this.persistedPoolCheckpoint){this.poolDirty=true;this.persist();}
   }
   pollRelationships(now) {
-    if (this.env.X_RELATIONSHIPS_ENABLED !== '1' || this.relationshipProcess || this.stopping) return;
+    // Strictly mutually exclusive with history scraping: never contend for the same X account pool.
+    if (this.env.X_RELATIONSHIPS_ENABLED !== '1' || this.relationshipProcess || this.hasRunnableHistory(now) || this.stopping) return;
     const poolRetryAt = at => {
       const until = this.state.pool?.nextAvailableAt;
       return Number.isFinite(until) && until > at ? until + 1000 : null;
+    };
+    const nextUtcMidnight = at => {
+      const d = new Date(at);
+      return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 1, 0);
     };
     const wait = this.relationshipPoolWait;
     if (wait && this.state.pool?.checkedAt > wait.checkedAt) {
@@ -937,27 +972,50 @@ export class XWatcher {
     const due = name => this.relationshipDue.get(name) ?? 0;
     const name = this.names().filter(name => now >= due(name)).sort((a, b) => due(a) - due(b))[0];
     if (!name) return;
-    this.relationshipDue.set(name, now + 86400000);
+    this.relationshipDue.set(name, now + this.relationshipInterval);
     const child = this.spawnRelationship(name);
     this.relationshipProcess = child;
     child.on('error', () => log('X_RELATIONSHIP_PROCESS_FAILED', {}));
     child.on('close', code => {
       this.relationshipProcess = null;
       if (this.stopping) return;
-      const reason = { 3: 'timeout', 4: 'account_pool_unavailable', 5: 'checkpoint_commit_failed' }[code];
+      const reason = {
+        3: 'timeout',
+        4: 'account_pool_unavailable',
+        5: 'checkpoint_commit_failed',
+        6: 'daily_budget_reached',
+        7: 'account_suspected_banned',
+      }[code];
       let retryAt;
       if (reason) {
         const finishedAt = Date.now();
-        const unlock = code === 4 ? poolRetryAt(finishedAt) : null;
-        retryAt = unlock ?? finishedAt + 900000;
-        this.relationshipDue.set(name, retryAt);
-        if (code === 4) {
+        if (code === 6) {
+          retryAt = Math.max(finishedAt + 3600000, nextUtcMidnight(finishedAt));
           this.relationshipPoolRetryAt = retryAt;
-          this.relationshipPoolWait = { name, checkedAt: this.state.pool?.checkedAt ?? 0, knownUnlock: unlock !== null };
-          this.state.poolNextAt = 0;
+          this.setRelationshipDue(name, retryAt, true);
+        } else if (code === 7) {
+          retryAt = finishedAt + 6 * 3600000;
+          this.relationshipPoolRetryAt = retryAt;
+          this.setRelationshipDue(name, retryAt, true);
+          this.notice(
+            'X 追蹤關係掃描偵測到疑似帳號停權或搜尋封鎖（404/AbortReqError），已熔斷暫停 6 小時，請檢查帳號池狀態。',
+            null,
+            `rel-suspected-ban:${finishedAt}`,
+            undefined,
+            { noticeKey: 'pool', noticeKind: 'error' },
+          );
+        } else {
+          const unlock = code === 4 ? poolRetryAt(finishedAt) : null;
+          retryAt = unlock ?? finishedAt + 900000;
+          this.relationshipDue.set(name, retryAt);
+          if (code === 4) {
+            this.relationshipPoolRetryAt = retryAt;
+            this.relationshipPoolWait = { name, checkedAt: this.state.pool?.checkedAt ?? 0, knownUnlock: unlock !== null };
+            this.state.poolNextAt = 0;
+          }
         }
       } else if (code === 0 || code === 2) {
-        this.relationshipDue.set(name, Date.now() + 86400000);
+        this.setRelationshipDue(name, Date.now() + this.relationshipInterval, true);
       }
       log('X_RELATIONSHIP_SCAN', {
         status: code === 0 ? 'complete' : code === 2 ? 'partial' : reason ? 'deferred' : 'failed',

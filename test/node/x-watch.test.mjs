@@ -678,3 +678,99 @@ test('pool retry decisions remain dirty after checkpoint failure and are saved o
  assert.equal(JSON.parse(fs.readFileSync(f.watcher.file)).history[job.id].retryAt,31000);
  assert.equal(f.watcher.poolDirty,false);
 });
+
+test('X history and relationship scans are strictly mutually exclusive', async t => {
+  const f = fixture(t);
+  f.env.X_HISTORY_ENABLED = '1';
+  f.env.X_RELATIONSHIPS_ENABLED = '1';
+  const relStarts = [];
+  let releaseHistory;
+  f.watcher.spawnRelationship = name => {
+    relStarts.push(name);
+    return new EventEmitter();
+  };
+  f.watcher.historyRunner = () => new Promise(resolve => { releaseHistory = resolve; });
+
+  // Active history task blocks relationship scan
+  f.watcher.enqueueHistory({ username: 'alice', userId: '100', requestId: '100-10-0' }, 1000);
+  f.watcher.startNextHistory(1000);
+  assert.ok(f.watcher.historyTask);
+  f.watcher.pollRelationships(1000);
+  assert.deepEqual(relStarts, []);
+
+  // Even a queued runnable history job takes precedence over relationships
+  releaseHistory({ status: 'failed', reason: 'X_ACCOUNT_SUSPECTED_BANNED' });
+  await f.watcher.historyTask;
+
+  // Running relationship scan blocks history start until finished
+  f.watcher.pollRelationships(2000);
+  assert.deepEqual(relStarts, ['alice']);
+  assert.ok(f.watcher.relationshipProcess);
+  const job2 = f.watcher.enqueueHistory({ username: 'alice', userId: '100', requestId: '100-11-0' }, 2000);
+  f.watcher.startNextHistory(2000);
+  assert.equal(job2.status, 'queued');
+  assert.equal(f.watcher.historyTask, null);
+
+  f.watcher.relationshipProcess.emit('close', 0);
+  assert.equal(f.watcher.relationshipProcess, null);
+  f.watcher.startNextHistory(3000);
+  assert.equal(job2.status, 'working');
+  releaseHistory({ status: 'failed', reason: 'X_SEARCH_CIRCUIT_OPEN' });
+  await f.watcher.historyTask;
+});
+
+test('X relationship schedules persist across restarts and handle budget and ban exit codes', t => {
+  const f = fixture(t);
+  f.env.X_RELATIONSHIPS_ENABLED = '1';
+  const starts = [];
+  f.watcher.spawnRelationship = name => {
+    starts.push(name);
+    return new EventEmitter();
+  };
+
+  const now = Date.now();
+  f.watcher.pollRelationships(now);
+  assert.deepEqual(starts, ['alice']);
+  f.watcher.relationshipProcess.emit('close', 0);
+
+  // Restarted watcher loads persisted relationshipDue and does not re-scan immediately
+  const restarted = new XWatcher({ ...f, settings: () => f.settings });
+  restarted.spawnRelationship = name => {
+    starts.push(name);
+    return new EventEmitter();
+  };
+  restarted.pollRelationships(now + 1000);
+  assert.deepEqual(starts, ['alice']);
+
+  // Daily budget reached (exit code 6) defers cleanly until next window
+  restarted.relationshipDue.set('alice', now);
+  restarted.pollRelationships(now + 2000);
+  assert.deepEqual(starts, ['alice', 'alice']);
+  restarted.relationshipProcess.emit('close', 6);
+  assert.ok(restarted.relationshipPoolRetryAt >= Date.now() + 3500000);
+
+  // Suspected ban (exit code 7) backs off 6h and emits a Telegram alert notice
+  restarted.relationshipPoolRetryAt = 0;
+  restarted.relationshipDue.set('alice', 0);
+  restarted.pollRelationships(now + 3000);
+  restarted.relationshipProcess.emit('close', 7);
+  assert.ok(restarted.relationshipPoolRetryAt >= Date.now() + 5 * 3600000);
+  const eventsDir = path.join(f.stateDir, 'x', 'events');
+  const notices = fs.readdirSync(eventsDir).map(name => JSON.parse(fs.readFileSync(path.join(eventsDir, name), 'utf8')));
+  assert.ok(notices.some(n => n.type === 'notice' && n.text.includes('404/AbortReqError')));
+});
+
+test('X history circuit-breaker errors fail immediately without retry loops', async t => {
+  const f = fixture(t);
+  f.env.X_HISTORY_ENABLED = '1';
+  f.watcher.historyRunner = async () => ({ status: 'failed', reason: 'X_ACCOUNT_SUSPECTED_BANNED' });
+  const job = f.watcher.enqueueHistory({ username: 'alice', userId: '100', requestId: '100-99-0' }, 1000);
+  f.watcher.startNextHistory(1000);
+  await f.watcher.historyTask;
+  assert.equal(job.status, 'failed');
+  assert.equal(job.reason, 'X_ACCOUNT_SUSPECTED_BANNED');
+  assert.equal(job.attempts, 1);
+  const eventsDir = path.join(f.stateDir, 'x', 'events');
+  const notices = fs.readdirSync(eventsDir).map(name => JSON.parse(fs.readFileSync(path.join(eventsDir, name), 'utf8')));
+  assert.ok(notices.some(n => n.type === 'notice' && n.text.includes('防封熔斷')));
+});

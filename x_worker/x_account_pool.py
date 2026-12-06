@@ -11,11 +11,45 @@ from pathlib import Path
 import re
 import sqlite3
 import tempfile
+from urllib.parse import urlsplit
 import uuid
 
 
 ACCOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 ALLOWED_COOKIE_DOMAINS = {"x.com", "twitter.com"}
+ALLOWED_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
+
+
+def _validate_proxy(proxy: str | None) -> tuple[bool, str | None]:
+    """Validate an optional per-account proxy URL. Returns (should_update, value)."""
+    if proxy is None:
+        return False, None
+    if not isinstance(proxy, str):
+        raise ValueError("X_PROXY_INVALID")
+    text = proxy.strip()
+    if not text or text.lower() in {"none", "null", "off", "direct"}:
+        return True, None
+    if any(ch.isspace() or ord(ch) < 32 for ch in text):
+        raise ValueError("X_PROXY_INVALID")
+    parsed = urlsplit(text)
+    if parsed.scheme.lower() not in ALLOWED_PROXY_SCHEMES or not parsed.hostname:
+        raise ValueError("X_PROXY_INVALID")
+    try:
+        _ = parsed.port
+    except ValueError as error:
+        raise ValueError("X_PROXY_INVALID") from error
+    return True, text
+
+
+def _validate_user_agent(user_agent: str | None) -> tuple[bool, str | None]:
+    if user_agent is None:
+        return False, None
+    if not isinstance(user_agent, str):
+        raise ValueError("X_USER_AGENT_INVALID")
+    text = user_agent.strip()
+    if not text or len(text) > 512 or any(ord(ch) < 32 for ch in text):
+        raise ValueError("X_USER_AGENT_INVALID")
+    return True, text
 
 
 def _validate_path(path: Path | str, *, must_exist: bool = False) -> Path:
@@ -138,12 +172,16 @@ def upsert_account_cookies(
     *,
     reactivate: bool = True,
     now: datetime | None = None,
+    proxy: str | None = None,
+    user_agent: str | None = None,
 ) -> dict:
     """Update account cookies while explicitly preserving existing endpoint locks."""
     account_name = _validate_account_name(username)
     parsed = parse_cookie_input(cookies) if isinstance(cookies, str) else dict(cookies)
     if not isinstance(parsed, dict) or not parsed.get("auth_token") or not parsed.get("ct0"):
         raise ValueError("X_COOKIES_INVALID")
+    update_proxy, proxy_value = _validate_proxy(proxy)
+    update_ua, ua_value = _validate_user_agent(user_agent)
     path = _validate_path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     now = now or datetime.now(timezone.utc)
@@ -155,14 +193,18 @@ def upsert_account_cookies(
         if not {"username", "active", "locks", "cookies"}.issubset(columns):
             raise ValueError("X_ACCOUNTS_DB_INVALID")
 
+        select_cols = ["active", "locks"]
+        if "proxy" in columns:
+            select_cols.append("proxy")
         existing = conn.execute(
-            "SELECT active, locks FROM accounts WHERE username = ? COLLATE NOCASE",
+            f"SELECT {', '.join(select_cols)} FROM accounts WHERE username = ? COLLATE NOCASE",
             (account_name,),
         ).fetchone()
         serialized = json.dumps(parsed, sort_keys=True)
 
         if existing is not None:
-            prev_active, locks_raw = existing
+            prev_active, locks_raw = existing[0], existing[1]
+            prev_proxy = existing[2] if len(existing) > 2 else None
             preserved_locks, active_locks = _count_locks(locks_raw, now)
             updates = ["cookies = ?"]
             params: list[object] = [serialized]
@@ -174,6 +216,12 @@ def upsert_account_cookies(
                 updates.append("error_msg = NULL")
             if "inactive_reason" in columns and reactivate:
                 updates.append("inactive_reason = NULL")
+            if update_proxy and "proxy" in columns:
+                updates.append("proxy = ?")
+                params.append(proxy_value)
+            if update_ua and "user_agent" in columns:
+                updates.append("user_agent = ?")
+                params.append(ua_value)
             params.append(account_name)
             # Never touch `locks` or `stats`: persisted endpoint rate-limit cooldowns remain authoritative.
             conn.execute(
@@ -182,6 +230,7 @@ def upsert_account_cookies(
             )
             created = False
             final_active = True if reactivate else bool(prev_active)
+            final_has_proxy = bool(proxy_value) if update_proxy else bool(prev_proxy)
         else:
             preserved_locks, active_locks = 0, 0
             insert_cols = ["username", "cookies", "active", "locks"]
@@ -190,9 +239,10 @@ def upsert_account_cookies(
                 "password": "_",
                 "email": "_",
                 "email_password": "_",
-                "user_agent": "@chrome",
+                "user_agent": ua_value if update_ua else "@chrome",
                 "stats": "{}",
                 "headers": "{}",
+                "proxy": proxy_value if update_proxy else None,
             }
             for col, default in defaults.items():
                 if col in columns:
@@ -205,6 +255,7 @@ def upsert_account_cookies(
             )
             created = True
             final_active = bool(reactivate)
+            final_has_proxy = bool(proxy_value) if update_proxy else False
 
         conn.commit()
     except sqlite3.Error as error:
@@ -224,6 +275,7 @@ def upsert_account_cookies(
         "active": final_active,
         "preservedLocks": preserved_locks,
         "activeLocks": active_locks,
+        "hasProxy": final_has_proxy,
     }
 
 

@@ -1,9 +1,21 @@
 # Changelog
 
+## 2026-12-06｜X 防封機制補強：歷史／關係嚴格互斥、分級週期、熔斷與獨立代理綁定
+
+- **歷史回補與追蹤關係嚴格互斥與排程持久化（`src/x/x-watch.mjs`、`test/node/x-watch.test.mjs`）**：修正先前歷史回補與追蹤關係掃描同時並發搶佔同一個 `accounts.db` 帳號池的問題，改由 `x-watch` 全域互斥排程（歷史回補優先，不拖延回補進度）；同步將關係排程 `relationshipDue` 持久化至 `worker.json` 避免容器重啟重打，並新增關係 exit code `6`（每日頁數預算達標延至隔日）與 `7`（疑似停權退避 6 小時並發 Telegram 告警），歷史作業收到防封熔斷錯誤碼即刻中止不再自動空撞。
+- **歷史搜尋防封熔斷與移除錯誤遞迴拆窗（`x_worker/x_archive.py`、`x_worker/x_history_worker.py`、`test/python/test_x_enhancements.py`）**：移除未分類錯誤觸發的遞迴二元拆窗（保留資料異常拆窗），新增 `X_ACCOUNT_SUSPECTED_BANNED`（攔截 `AbortReqError`／`XClIdParseError` 如停權帳號於 `SearchTimeline` 回空 404）與 `X_SEARCH_CIRCUIT_OPEN`（預設連續 3 視窗失敗即熔斷）；將視窗預設延遲微調為 `1.5–3.5` 秒（可透過 `X_HISTORY_MODE`、`X_HISTORY_JITTER_MIN`／`MAX`、`X_HISTORY_MAX_CONSECUTIVE_FAILURES` 調整）。
+- **追蹤關係分級掃描、每頁隨機延遲與每日頁數預算（`x_worker/x_relationships.py`、`test/python/test_x_relationships.py`）**：預設每日僅自動掃描低消耗的 `following`（`X_FOLLOWING_INTERVAL_SECONDS=86400`），大型 `followers` 改為每 7 天自動掃描一次（`X_FOLLOWERS_INTERVAL_SECONDS=604800`，設 `0` 僅支援 `--kinds followers` 手動觸發）；新增每頁 `3–7` 秒隨機停頓（`X_RELATIONSHIP_PAGE_DELAY_MIN`／`MAX`）、UTC 單日全域頁數上限（`X_RELATIONSHIP_DAILY_PAGE_BUDGET=300`，超額保留 checkpoint 隔日續傳）與 `AbortReqError` 停權熔斷（exit code `7`）。
+- **帳號池獨立 Proxy 與 User-Agent 綁定（`x_worker/x_account_pool.py`、`x_worker/x_history_worker.py`、`docker/compose.x.yml`、`.env.example`、`docs/operations/x.md`）**：`import-cookie` 擴充選用 `--proxy`（驗證 `http`/`https`/`socks5`/`socks5h` 或 `none` 清除，絕不輸出帳密）與 `--user-agent`，同步更新 Compose 變數與營運文件。
+
 ## 2026-12-06｜IG 公開帳號追查配額上限與讓步退額修正，及三平台可選 SQLite 頭像本機封存
 
 - **IG 公開帳號詳情追查放寬上限與修正 `yield` 配額預扣（`src/instagram/ig-profile-enrichment.mjs`、`test/node/ig-relationships.test.mjs`、`docs/operations/instagram.md`）**：完成 Issue #6 48 小時零風控驗收結案後，將 `IG_PROFILE_ENRICH_DAILY_LIMIT` 程式硬上限由 `1,000` 放寬至 `50,000`（`IG_PROFILE_ENRICH_BATCH_SIZE` 上限放寬至 `50`，預設值仍維持保守安全基準），並修正背景追查因前景輪詢、手動下載或背壓讓步中斷（`yield`）時整批預扣不退回的問題：未啟動瀏覽器前讓步全額退還，抓取中途讓步則依實際經過時間與下界延遲保守退回未執行配額。
 - **三平台可選 SQLite 本機頭像封存（`viewer/avatar_store.py`、`viewer/relationships_api.py`、`viewer/server.py`、`docker/compose.viewer.yml`、`.env.example`、`docs/architecture/archive-viewer.md`、`test/python/test_viewer_avatar_store.py`）**：新增選用開關 `AVATAR_LOCAL_ARCHIVE_ENABLED=1`（預設 `0` 維持原散檔 LRU 快取）；啟用後由 `archive-viewer` 作為單一寫入者建立 `/cache/avatars.sqlite3`（WAL 模式），跨 Instagram、X 與 TikTok 唯讀關係庫背景低速補抓有效頭像（優先追蹤中與異動成員，以去簽章路徑雜湊去重且不保存原始帶簽章網址，連續暫時錯誤自動退避），同時於 `/api/avatar/{platform}/{id}` 直接秒讀 SQLite 避免 CDN 簽章過期破圖並免除十餘萬碎檔 I/O 與備份負擔。
+
+## 2026-12-06｜TikTok 樣本 C 每頁 30 筆與 1 筆成員對照（Issue #4）
+
+- 同一 NAS VPN 出口下，每頁 30 筆在第 334 頁收到 `hasMore=false`，取得 9,969 名。每頁 1 筆依使用者指示停在第 5,313 頁，已取得 5,300 名，且全部出現在 30 筆結果中。1 筆這輪尚未讀到末頁，不能判斷整份成員集合是否一致。
+- 每頁 1 筆有 13 頁回報 `hasMore=true` 並提供可前進的游標，但省略成員清單。測試逐頁標記缺口後接續。停止位置、成員 ID 與統計保存在本機，未寫入正式封存。
 
 ## 2026-12-06｜Archive Viewer v2 GUI 美觀與雙端互動細節打磨（Issue #11）
 

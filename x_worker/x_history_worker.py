@@ -74,6 +74,8 @@ def parser() -> argparse.ArgumentParser:
     import_cookie.add_argument("--accounts-db", required=True)
     import_cookie.add_argument("--account", required=True, help="Local pool account identifier (e.g. archive01)")
     import_cookie.add_argument("--cookie-file", help="Path to Netscape/JSON/header cookie file; reads stdin if omitted")
+    import_cookie.add_argument("--proxy", help="Optional per-account proxy URL (http/https/socks5/socks5h) or 'none' to clear")
+    import_cookie.add_argument("--user-agent", dest="user_agent", help="Optional fixed User-Agent string for this account")
     history = commands.add_parser("history", help="Resume date-windowed historical metadata scraping")
     history.add_argument("--username", required=True)
     history.add_argument("--accounts-db", required=True)
@@ -98,23 +100,42 @@ def parser() -> argparse.ArgumentParser:
 
 def run_import_cookie(args) -> int:
     try:
+        proxy = getattr(args, "proxy", None)
+        user_agent = getattr(args, "user_agent", None)
         if args.cookie_file:
-            result = x_account_pool.sync_cookie_file(
-                args.accounts_db,
-                args.cookie_file,
-                username=args.account,
-            )
+            if proxy is None and user_agent is None:
+                result = x_account_pool.sync_cookie_file(
+                    args.accounts_db,
+                    args.cookie_file,
+                    username=args.account,
+                )
+            else:
+                result = {"updated": False}
             if not result.get("updated"):
                 # Explicit CLI import always refreshes cookies while preserving locks.
                 raw = Path(args.cookie_file).expanduser().read_text(encoding="utf-8")
-                result = x_account_pool.upsert_account_cookies(args.accounts_db, args.account, raw, reactivate=True)
+                result = x_account_pool.upsert_account_cookies(
+                    args.accounts_db,
+                    args.account,
+                    raw,
+                    reactivate=True,
+                    proxy=proxy,
+                    user_agent=user_agent,
+                )
         else:
             raw = (
                 getpass.getpass("cookies (auth_token=...; ct0=...): ")
                 if sys.stdin.isatty()
                 else sys.stdin.read()
             )
-            result = x_account_pool.upsert_account_cookies(args.accounts_db, args.account, raw, reactivate=True)
+            result = x_account_pool.upsert_account_cookies(
+                args.accounts_db,
+                args.account,
+                raw,
+                reactivate=True,
+                proxy=proxy,
+                user_agent=user_agent,
+            )
         print(json.dumps(result))
         return 0
     except (OSError, ValueError) as error:
@@ -134,6 +155,14 @@ def run_history(args) -> int:
                 "--progress", args.progress, "--end", args.end]
     if args.start:
         cli_args.extend(["--start", args.start])
+    if os.environ.get("X_HISTORY_MODE"):
+        cli_args.extend(["--mode", os.environ["X_HISTORY_MODE"]])
+    if os.environ.get("X_HISTORY_JITTER_MIN"):
+        cli_args.extend(["--jitter-min", os.environ["X_HISTORY_JITTER_MIN"]])
+    if os.environ.get("X_HISTORY_JITTER_MAX"):
+        cli_args.extend(["--jitter-max", os.environ["X_HISTORY_JITTER_MAX"]])
+    if os.environ.get("X_HISTORY_MAX_CONSECUTIVE_FAILURES"):
+        cli_args.extend(["--max-consecutive-failures", os.environ["X_HISTORY_MAX_CONSECUTIVE_FAILURES"]])
     archive_args = x_archive.make_parser().parse_args(cli_args)
     try:
         cookie_file = os.environ.get("X_COOKIE_FILE")

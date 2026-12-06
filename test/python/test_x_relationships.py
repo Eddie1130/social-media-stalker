@@ -205,3 +205,78 @@ class XRelationshipTest(unittest.TestCase):
         success, _ = self.collect([], expected=0)
         self.assertFalse(success)
         self.assertEqual(self.query("SELECT completeness FROM snapshots WHERE kind='followers'"), [("partial",)])
+
+    def test_independent_following_daily_and_followers_weekly_or_manual_intervals(self):
+        member = user(1, core={"screen_name": "alice"})
+        success, _ = self.collect([page(member, end=True)], expected=1)
+        self.assertTrue(success)
+        self.assertEqual(len(self.query("SELECT id FROM snapshots WHERE kind='followers'")), 1)
+        self.assertEqual(len(self.query("SELECT id FROM snapshots WHERE kind='following'")), 1)
+
+        # Simulate 25 hours later: following is due again, followers is still within 7-day window
+        two_days_ago = int(relationships.time.time()) - 25 * 3600
+        with closing(sqlite3.connect(self.database)) as db:
+            db.execute("UPDATE snapshots SET observed_at = ?", (two_days_ago,))
+            db.commit()
+        api = relationships.observed_api(FakeAPI)([page(member, end=True)], expected=1)
+        result = asyncio.run(
+            relationships.collect(
+                api, self.root, "watched", state=self.state,
+                following_interval=relationships.DAY,
+                followers_interval=7 * relationships.DAY,
+            )
+        )
+        self.assertTrue(result)
+        self.assertEqual(api.requests, [])  # followers skipped; only following ran
+        self.assertEqual(len(self.query("SELECT id FROM snapshots WHERE kind='followers'")), 1)
+        self.assertEqual(len(self.query("SELECT id FROM snapshots WHERE kind='following'")), 2)
+
+        # followers_interval=0 disables automatic followers scans, while explicit kinds=('followers',) runs manually
+        api_auto = relationships.observed_api(FakeAPI)([page(member, end=True)], expected=1)
+        self.assertTrue(asyncio.run(relationships.collect(api_auto, self.root, "watched", state=self.state, followers_interval=0)))
+        self.assertEqual(api_auto.requests, [])
+        api_manual = relationships.observed_api(FakeAPI)([page(member, end=True)], expected=1)
+        self.assertTrue(asyncio.run(relationships.collect(api_manual, self.root, "watched", state=self.state, kinds=("followers",), followers_interval=0)))
+        self.assertEqual(len(api_manual.requests), 1)
+        self.assertEqual(len(self.query("SELECT id FROM snapshots WHERE kind='followers'")), 2)
+
+    def test_daily_page_budget_checkpoints_and_resumes_cleanly(self):
+        first = user(1, core={"screen_name": "alice"})
+        second = user(2, core={"screen_name": "bob"})
+        api = relationships.observed_api(FakeAPI)(
+            [page(first, cursor="c1"), page(second, end=True)],
+            expected=2,
+        )
+        result = asyncio.run(
+            relationships.collect(
+                api, self.root, "watched", state=self.state,
+                kinds=("followers",), daily_page_budget=1,
+            )
+        )
+        self.assertIs(result, relationships.DAILY_BUDGET_REACHED)
+        self.assertTrue(self.checkpoint.exists())
+        saved = json.loads(self.checkpoint.read_text())
+        self.assertEqual(saved["cursor"], "c1")
+        self.assertEqual(saved["rows"], {"1": "alice"})
+
+        # Next day (higher budget): resumes from c1 and completes exact snapshot
+        api2 = relationships.observed_api(FakeAPI)([page(second, end=True)], expected=2)
+        result2 = asyncio.run(
+            relationships.collect(
+                api2, self.root, "watched", state=self.state,
+                kinds=("followers",), daily_page_budget=10,
+            )
+        )
+        self.assertTrue(result2)
+        self.assertEqual(api2.requests, [{"cursor": "c1"}])
+        self.assertFalse(self.checkpoint.exists())
+
+    def test_abort_req_error_signals_suspected_ban(self):
+        class AbortReqError(Exception):
+            pass
+
+        api = relationships.observed_api(FakeAPI)([AbortReqError("Failed to get XClIdGen")], expected=1)
+        result = asyncio.run(
+            relationships.collect(api, self.root, "watched", state=self.state, kinds=("followers",))
+        )
+        self.assertIs(result, relationships.ACCOUNT_SUSPECTED_BANNED)

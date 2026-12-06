@@ -56,7 +56,14 @@ flowchart TD
 | `X_HEADER_ENABLED`／`X_HEADER_INTERVAL_SECONDS` | `1`／`3600` | 橫幅（`header_photo`）1500×500 高畫質版本追蹤與靜默歷史封存開關與補查間隔（`300–86400` 秒） |
 | `X_WORK_INTERVAL_SECONDS` | `5` | 內部工作迴圈間隔（`1–60` 秒），不影響輪詢週期 |
 | `X_HISTORY_ENABLED` | `1` | 設為 `0` 暫停歷史回補任務並保留佇列；日常監控照常運行 |
-| `X_RELATIONSHIPS_ENABLED` | `1` | 設為 `0` 暫停每日追蹤者／追蹤中快照 |
+| `X_HISTORY_MODE` | `deep` | 歷史搜尋模式（`deep`、`balanced`、`fast`） |
+| `X_HISTORY_JITTER_MIN`／`X_HISTORY_JITTER_MAX` | `1.5`／`3.5` | 完成每個搜尋視窗後的隨機間隔（秒），降低連發風控且不大幅拖延進度 |
+| `X_HISTORY_MAX_CONSECUTIVE_FAILURES` | `3` | 連續失敗視窗上限（達標即觸發 `X_SEARCH_CIRCUIT_OPEN` 熔斷中止；`0` 停用） |
+| `X_RELATIONSHIPS_ENABLED` | `1` | 設為 `0` 暫停追蹤者／追蹤中快照 |
+| `X_FOLLOWING_INTERVAL_SECONDS` | `86400` | 自動掃描 `following` 間隔（預設 1 天；僅數百筆、風險低） |
+| `X_FOLLOWERS_INTERVAL_SECONDS` | `604800` | 自動掃描 `followers` 間隔（預設 7 天；設 `0` 僅限手動觸發） |
+| `X_RELATIONSHIP_PAGE_DELAY_MIN`／`MAX` | `3.0`／`7.0` | 追蹤關係每頁之間的隨機停頓（秒），避免零延遲連發數百頁 |
+| `X_RELATIONSHIP_DAILY_PAGE_BUDGET` | `300` | 追蹤關係 UTC 單日全域頁數上限（達標即保存游標至隔日續傳；`0` 不限制） |
 | `X_ACCOUNTS_DIR` | `./data/x-accounts` | 主機端 `twscrape` 帳號池目錄（內含 `accounts.db`） |
 | `X_CPU_LIMIT` | `0.5` | X 容器 CPU 核心上限（NAS 不支援 CFS quota 時須設為 `0`） |
 | `X_MEMORY_LIMIT` | `768m` | 整個 X 容器（含 Python 子程序）的記憶體上限 |
@@ -107,6 +114,7 @@ flowchart TD
 ```
 
 - `archive01` 為本機帳號池識別名稱；互動提示（或 `--cookie-file` 支援 Netscape／JSON／Cookie header 格式）需提供 `auth_token` 與 `ct0`，切勿放入命令列參數或 Git。
+- **獨立代理與固定 User-Agent 綁定（選用）**：`import-cookie` 支援 `--proxy <http|https|socks5|socks5h URL|none>` 與 `--user-agent "<UA>"`，可為每個帳號綁定獨立的靜態住宅／ISP 代理與固定指紋（請勿使用免費公開代理，以免遭竊 Cookie 或秒封；輸出 JSON 僅顯示 `hasProxy` 不外洩帳密）。
 - **保留端點冷卻鎖**：重匯 Cookie（`import-cookie` 或 `X_COOKIE_FILE` 同步）與子程序重啟皆明確保留 `accounts.db` 既有的各端點 rate-limit `locks`，不解鎖冷卻中端點以避免立即再觸發 429；`X_COOKIE_FILE` 透過內容＋`mtime_ns` 雜湊標記防止子程序重啟誤將已失效 Cookie 重新啟用。
 - **過濾內嵌貼文避免污染分頁**：`x_archive.py` 透過 `PrimaryTweetAPI` 解析 `twscrape` 原始回應，僅將 `TimelineTweet` 主貼文 ID 納入搜尋結果與 `limit` 計數（若回應缺主貼文結構則 fail-closed 報錯），避免內嵌的 quote／parent 貼文誤算為該頁結果或觸發假分頁上限。
 - 帳號池計數每 30 秒唯讀更新。所有帳號限流或暫無可用帳號時，回補會保留 SQLite 進度安靜等待（`X_NO_ACCOUNT_AVAILABLE` 不消耗重試次數、不發暫停通知），帳號恢復後自動續跑。
@@ -116,15 +124,22 @@ flowchart TD
 
 ## 五、歷史回補、追蹤關係與故障恢復
 
-### 歷史回補行為
-- 全系統同時只執行一個 Python 回補作業；相同目標且已涵蓋日期範圍的進行中任務會共用，其餘排隊。日期範圍於入列時固定（UTC），中斷重啟不會悄悄延長。
+### 歷史回補行為與防封熔斷
+- 全系統同時只執行一個使用 `accounts.db` 的 Python 作業：**歷史回補與追蹤關係掃描嚴格互斥**（歷史回補優先，絕不並發搶帳號池）。相同目標且已涵蓋日期範圍的進行中任務會共用，其餘排隊。日期範圍於入列時固定（UTC），中斷重啟不會悄悄延長。
 - 使用者申請的回補會在**同一則通知**更新開始、進度（至少間隔 1 分鐘）與最終結果；進度頁顯示四輪搜尋完成數、日期視窗百分比與後續封存待處理**貼文篇數**（搜尋 100% 不等於媒體下載完畢）。限流或資料不足時 ETA 顯示「暫時無法估算」。
 - 網路／HTTP 暫時錯誤、搜尋逾時或子程序失敗最多重試 6 次，其餘錯誤 3 次（退避上限 1 小時）；自動缺口回補不發開始／成功通知，僅於最終失敗、部分完成或缺少建立日期時提醒。
+- **防封熔斷與禁止錯誤拆窗**：只有資料品質警示（如接近視窗上限或高重複率）才二元拆窗；若遇到 `AbortReqError`／`XClIdParseError`（如 X 停權帳號於 `SearchTimeline` 回傳空 HTTP 404 導致交易 ID 失敗，歸類為 `X_ACCOUNT_SUSPECTED_BANNED`）或連續失敗達 `X_HISTORY_MAX_CONSECUTIVE_FAILURES`（`X_SEARCH_CIRCUIT_OPEN`），立刻熔斷停止並通知管理員，絕不再拆窗或自動循環空撞。
 - 「搜尋完成」不保證 X 歷史完全無缺：搜尋不可見、已刪除、受保護帳號或 API 缺頁等可能導致部分區段無法補齊，系統會標示「部分完成」。
 - `x/health.json` 回報去重貼文、純轉發與自有媒體貼文數，並保存從既有查詢取得的官方計數。歷史作業也在 SQLite `meta` 與摘要 JSON 保存計數。官方 Posts 包含原創、回覆、引用與轉發，Telegram 用它作為覆蓋率參考。
 
-### 每日追蹤關係封存
-- 啟用 `X_RELATIONSHIPS_ENABLED=1`（預設）時，`x_worker/x_relationships.py` 會透過 `twscrape` 帳號池為已訂閱帳號掃描 `followers` 與 `following`，並經 [`shared/relationship_archive.py`](../../shared/relationship_archive.py) 寫入 `downloads/relationships/x.sqlite3`，完成一輪後約 24 小時再掃描。
+### 分級追蹤關係封存
+- 啟用 `X_RELATIONSHIPS_ENABLED=1`（預設）時，`x_worker/x_relationships.py` 會透過 `twscrape` 帳號池為已訂閱帳號掃描追蹤關係，並經 [`shared/relationship_archive.py`](../../shared/relationship_archive.py) 寫入 `downloads/relationships/x.sqlite3`。排程到期時間持久化於 `worker.json`，容器重啟不會重複觸發。
+- **分級週期與每日預算**：預設每日自動掃描 `following`（`X_FOLLOWING_INTERVAL_SECONDS=86400`）、每 7 天自動掃描 `followers`（`X_FOLLOWERS_INTERVAL_SECONDS=604800`，設 `0` 可改為僅手動觸發）；每頁之間隨機停頓 `3–7` 秒，且受 `X_RELATIONSHIP_DAILY_PAGE_BUDGET=300` 保護，超額即保存 checkpoint 於隔日 UTC 續傳（exit code `6`）。若遇疑似停權熔斷（exit code `7`）會退避 6 小時並透過 Telegram 告警。
+- 若需針對特定目標手動執行一次 `followers` 快照（不受週期或 `X_FOLLOWERS_INTERVAL_SECONDS=0` 限制）：
+  ```sh
+  ./igctl exec -T x-watch python3 /app/x_worker/x_relationships.py \
+    alice /downloads /app/x-accounts/accounts.db /app/state/x --kinds followers
+  ```
 - 終止訊號後遇到空尾頁即可結束。GraphQL 錯誤跨續跑保留，限流或暫時逾時時保留可用游標，由帳號池排程恢復。最終觀測經 SQLite 交易提交後才清除 checkpoint。`X_RELATIONSHIP_PAGE_SIZE` 可設 1–100，預設 20。調高前可用一輪實測比較各頁筆數與帳號池冷卻狀況。
 
 ### 錯誤退避與常見故障排除
