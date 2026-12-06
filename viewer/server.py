@@ -242,6 +242,8 @@ class ViewerServer(ThreadingHTTPServer):
         if self.relationships is not None:
             cache = self.relationships.health()
             health["avatarCache"] = {name: cache.get(name) for name in ("files", "bytes", "lastPruneAt")}
+            if cache.get("mode") == "sqlite":
+                health["avatarArchive"] = {"mode": "sqlite", "byPlatform": cache.get("byPlatform", {})}
         return health
 
     def start_index(self):
@@ -279,7 +281,7 @@ def build_server(env=None, address=None, *, web_root=WEB_ROOT, attach_extensions
         from .relationships_api import RelationshipsAPI
         from .status_collector import StatusCollector
 
-        relationships = RelationshipsAPI(index.root, root("CACHE", "/cache"), index.state)
+        relationships = RelationshipsAPI(index.root, root("CACHE", "/cache"), index.state, env=env)
         status = StatusCollector(index.state, root("CONTROL", "/control"), root("WATCHDOG", "/watchdog-state"),
                                  root("EXPORT", "/exports"), index.root, index.health, relationships.health)
     try:

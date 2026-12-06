@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-06｜IG 公開帳號追查配額上限與讓步退額修正，及三平台可選 SQLite 頭像本機封存
+
+- **IG 公開帳號詳情追查放寬上限與修正 `yield` 配額預扣（`src/instagram/ig-profile-enrichment.mjs`、`test/node/ig-relationships.test.mjs`、`docs/operations/instagram.md`）**：完成 Issue #6 48 小時零風控驗收結案後，將 `IG_PROFILE_ENRICH_DAILY_LIMIT` 程式硬上限由 `1,000` 放寬至 `50,000`（`IG_PROFILE_ENRICH_BATCH_SIZE` 上限放寬至 `50`，預設值仍維持保守安全基準），並修正背景追查因前景輪詢、手動下載或背壓讓步中斷（`yield`）時整批預扣不退回的問題：未啟動瀏覽器前讓步全額退還，抓取中途讓步則依實際經過時間與下界延遲保守退回未執行配額。
+- **三平台可選 SQLite 本機頭像封存（`viewer/avatar_store.py`、`viewer/relationships_api.py`、`viewer/server.py`、`docker/compose.viewer.yml`、`.env.example`、`docs/architecture/archive-viewer.md`、`test/python/test_viewer_avatar_store.py`）**：新增選用開關 `AVATAR_LOCAL_ARCHIVE_ENABLED=1`（預設 `0` 維持原散檔 LRU 快取）；啟用後由 `archive-viewer` 作為單一寫入者建立 `/cache/avatars.sqlite3`（WAL 模式），跨 Instagram、X 與 TikTok 唯讀關係庫背景低速補抓有效頭像（優先追蹤中與異動成員，以去簽章路徑雜湊去重且不保存原始帶簽章網址，連續暫時錯誤自動退避），同時於 `/api/avatar/{platform}/{id}` 直接秒讀 SQLite 避免 CDN 簽章過期破圖並免除十餘萬碎檔 I/O 與備份負擔。
+
 ## 2026-12-06｜Archive Viewer v2 GUI 美觀與雙端互動細節打磨（Issue #11）
 
 - **設計系統、圖示與雙端殼層（`viewer/web/styles/{tokens,base}.css`、`viewer/web/lib/icons.js`、`viewer/web/components/{shell,filter-bar}.js`）**：改用系統現代無襯線字體與收斂標題字重消除英文字重黏連；以純 DOM inline SVG 圖示取代風格不一的 Unicode 符號；統一全站 `<select>` 自訂箭頭與內距、按鈕／超連結微過渡回饋與圓角帳號選單；實作主題三態圖示（跟隨系統／淺色／深色）並於桌機側欄收合時保留切換鈕；手機版底部導覽改採輕量圖示膠囊、隱藏重複返回／入口按鈕並取消整塊雙排篩選列 sticky 釋放可視空間，桌機篩選面板改為右側完整抽屜並以分隔線整理分組。

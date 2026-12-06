@@ -15,6 +15,7 @@ from shared.relationship_export import (
     find_target, open_database, read_avatar, read_profiles, read_relationships, read_snapshots, render_csv,
 )
 from .avatar_cache import AvatarCache, TYPES
+from .avatar_store import AvatarSQLiteArchive, local_archive_enabled
 from .profile_lookup import CARD_FIELDS, MAX_BATCH, ProfileLookup, merge_details
 
 
@@ -100,10 +101,13 @@ def coverage(db, snapshots):
 
 
 class RelationshipsAPI:
-    def __init__(self, downloads_root, cache_root, watch_root="/watch"):
+    def __init__(self, downloads_root, cache_root, watch_root="/watch", *, env=None):
         self.downloads = Path(downloads_root)
         self.lookup = ProfileLookup(watch_root)
-        self.avatars = AvatarCache(Path(cache_root) / "avatars")
+        if local_archive_enabled(env):
+            self.avatars = AvatarSQLiteArchive(Path(cache_root) / "avatars.sqlite3", self.downloads, env=env)
+        else:
+            self.avatars = AvatarCache(Path(cache_root) / "avatars")
 
     def close(self):
         self.avatars.close()

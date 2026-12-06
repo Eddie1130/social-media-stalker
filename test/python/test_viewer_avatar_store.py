@@ -1,0 +1,196 @@
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock
+
+from shared.relationship_archive import main as save_snapshot
+from viewer.avatar_cache import AvatarCache
+from viewer.avatar_store import AvatarSQLiteArchive, url_identity
+from viewer.relationships_api import RelationshipsAPI
+
+
+JPEG_A = b"\xff\xd8\xffavatar-a"
+JPEG_B = b"\xff\xd8\xffavatar-b"
+PNG_A = b"\x89PNG\r\n\x1a\navatar-p"
+
+
+class ViewerAvatarStoreTest(TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.downloads = self.root / "downloads"
+        self.cache = self.root / "cache"
+        self.downloads.mkdir()
+        self.cache.mkdir()
+
+    def _seed_platform(self, platform, target_id, username, kind, rows, profiles):
+        save_snapshot({
+            "root": str(self.downloads),
+            "platform": platform,
+            "name": username,
+            "kind": kind,
+            "target": target_id,
+            "expected": len(rows),
+            "rows": rows,
+            "profiles": profiles,
+            "complete": True,
+        })
+
+    def test_sync_archives_three_platforms_with_priority_and_dedup(self):
+        self._seed_platform(
+            "instagram", "100", "alice", "followers",
+            {"1": "follower_one", "2": "mutual_two", "3": "no_avatar", "4": "bad_host"},
+            {
+                "1": {"username": "follower_one", "avatar": "https://cdn.cdninstagram.com/pic1.jpg?oe=111", "has_avatar": True},
+                "2": {"username": "mutual_two", "avatar": "https://cdn.cdninstagram.com/pic2.jpg?oe=111", "has_avatar": True},
+                "3": {"username": "no_avatar", "avatar": "https://cdn.cdninstagram.com/default.jpg", "has_avatar": False},
+                "4": {"username": "bad_host", "avatar": "https://evil.example.com/pic4.jpg", "has_avatar": True},
+            },
+        )
+        self._seed_platform(
+            "instagram", "100", "alice", "following",
+            {"2": "mutual_two"},
+            {"2": {"username": "mutual_two", "avatar": "https://cdn.cdninstagram.com/pic2.jpg?oe=111", "has_avatar": True}},
+        )
+        self._seed_platform(
+            "x", "200", "bob", "following",
+            {"10": "x_friend"},
+            {"10": {"username": "x_friend", "avatar": "https://pbs.twimg.com/profile_images/10/a.jpg", "has_avatar": True}},
+        )
+        self._seed_platform(
+            "tiktok", "300", "carol", "followers",
+            {"20": "tt_fan"},
+            {"20": {"username": "tt_fan", "avatar": "https://p16.tiktokcdn.com/tos/20.png?x-expires=1", "has_avatar": True}},
+        )
+
+        fetched = []
+
+        def fake_download(platform, url):
+            fetched.append((platform, url))
+            if platform == "tiktok":
+                return (PNG_A, "png"), False
+            return (JPEG_A, "jpg"), False
+
+        store = AvatarSQLiteArchive(
+            self.cache / "avatars.sqlite3", self.downloads,
+            delay_ms=0, batch_size=3, background=False, downloader=fake_download,
+        )
+        self.addCleanup(store.close)
+
+        # First batch of 3 picks one per platform: IG priority member '2' before '1', plus X '10' and TikTok '20'.
+        first = store.sync_once(now=1700000000)
+        self.assertEqual(first, {"saved": 3, "failed": 0})
+        self.assertEqual([item[0] for item in fetched], ["instagram", "x", "tiktok"])
+        self.assertIn("pic2.jpg", fetched[0][1])
+
+        # Second batch picks remaining IG follower '1' and skips has_avatar=False and disallowed host.
+        second = store.sync_once(now=1700000100)
+        self.assertEqual(second, {"saved": 1, "failed": 0})
+        self.assertEqual(len(fetched), 4)
+        self.assertIn("pic1.jpg", fetched[3][1])
+
+        # Rotating signed query parameters do not trigger re-download.
+        self._seed_platform(
+            "instagram", "100", "alice", "following",
+            {"2": "mutual_two"},
+            {"2": {"username": "mutual_two", "avatar": "https://cdn.cdninstagram.com/pic2.jpg?oe=222&sig=new", "has_avatar": True}},
+        )
+        third = store.sync_once(now=1700000200)
+        self.assertEqual(third, {"saved": 0, "failed": 0})
+        self.assertEqual(len(fetched), 4)
+
+        # Raw signed URL is never persisted in SQLite.
+        with closing(sqlite3.connect(self.cache / "avatars.sqlite3")) as db:
+            keys = [row[0] for row in db.execute("SELECT source_key FROM avatars")]
+            self.assertIn(url_identity("https://cdn.cdninstagram.com/pic2.jpg?oe=111"), keys)
+            self.assertFalse(any("oe=" in key or "https://" in key for key in keys))
+
+        # Foreground get serves directly from SQLite with zero network calls.
+        self.assertEqual(store.get("instagram", "2", lambda: None, lambda: None), (JPEG_A, "jpg"))
+        self.assertEqual(store.get("tiktok", "20", lambda: None, lambda: None), (PNG_A, "png"))
+        self.assertEqual(len(fetched), 4)
+
+        # Reopening restores summary counts across all three platforms.
+        store.close()
+        reopened = AvatarSQLiteArchive(
+            self.cache / "avatars.sqlite3", self.downloads,
+            delay_ms=0, batch_size=10, background=False, downloader=fake_download,
+        )
+        self.addCleanup(reopened.close)
+        health = reopened.health()
+        self.assertEqual(health["mode"], "sqlite")
+        self.assertEqual(health["files"], 4)
+        self.assertEqual(health["byPlatform"], {"instagram": 2, "x": 1, "tiktok": 1})
+
+    def test_avatar_change_updates_and_failure_cooldown_respects_refreshed_url(self):
+        self._seed_platform(
+            "instagram", "100", "alice", "following",
+            {"5": "user_five"},
+            {"5": {"username": "user_five", "avatar": "https://cdn.cdninstagram.com/old.jpg?oe=1", "has_avatar": True}},
+        )
+        responses = [(None, True), ((JPEG_A, "jpg"), False), ((JPEG_B, "jpg"), False)]
+        fake_download = Mock(side_effect=responses)
+        store = AvatarSQLiteArchive(
+            self.cache / "avatars.sqlite3", self.downloads,
+            delay_ms=0, batch_size=10, retry_hours=24, background=False, downloader=fake_download,
+        )
+        self.addCleanup(store.close)
+
+        # Expired signed URL records failure and is skipped while URL is unchanged within retry_hours.
+        self.assertEqual(store.sync_once(now=1700000000), {"saved": 0, "failed": 1})
+        self.assertEqual(store.sync_once(now=1700003600), {"saved": 0, "failed": 0})
+        self.assertEqual(fake_download.call_count, 1)
+
+        # Once a fresh signed query arrives, cooldown is bypassed and avatar is archived.
+        self._seed_platform(
+            "instagram", "100", "alice", "following",
+            {"5": "user_five"},
+            {"5": {"username": "user_five", "avatar": "https://cdn.cdninstagram.com/old.jpg?oe=2", "has_avatar": True}},
+        )
+        self.assertEqual(store.sync_once(now=1700003700), {"saved": 1, "failed": 0})
+        self.assertEqual(store.get("instagram", "5", lambda: None, lambda: None), (JPEG_A, "jpg"))
+
+        # When avatar path itself changes, new image replaces stored blob.
+        self._seed_platform(
+            "instagram", "100", "alice", "following",
+            {"5": "user_five"},
+            {"5": {"username": "user_five", "avatar": "https://cdn.cdninstagram.com/new.jpg?oe=3", "has_avatar": True}},
+        )
+        self.assertEqual(store.sync_once(now=1700003800), {"saved": 1, "failed": 0})
+        self.assertEqual(store.get("instagram", "5", lambda: None, lambda: None), (JPEG_B, "jpg"))
+
+    def test_consecutive_transient_errors_back_off_platform(self):
+        rows = {str(i): f"u{i}" for i in range(1, 10)}
+        profiles = {
+            str(i): {"username": f"u{i}", "avatar": f"https://pbs.twimg.com/p/{i}.jpg", "has_avatar": True}
+            for i in range(1, 10)
+        }
+        self._seed_platform("x", "200", "bob", "following", rows, profiles)
+        fake_download = Mock(return_value=(None, False))
+        store = AvatarSQLiteArchive(
+            self.cache / "avatars.sqlite3", self.downloads,
+            delay_ms=0, batch_size=20, background=False, downloader=fake_download,
+        )
+        self.addCleanup(store.close)
+        result = store.sync_once(now=1700000000)
+        self.assertEqual(result, {"saved": 0, "failed": 5})
+        self.assertEqual(fake_download.call_count, 5)
+
+    def test_relationships_api_feature_toggle_and_symlink_rejection(self):
+        default_api = RelationshipsAPI(self.downloads, self.cache, env={"AVATAR_LOCAL_ARCHIVE_ENABLED": "0"})
+        self.addCleanup(default_api.close)
+        self.assertIsInstance(default_api.avatars, AvatarCache)
+
+        sqlite_api = RelationshipsAPI(self.downloads, self.cache, env={"AVATAR_LOCAL_ARCHIVE_ENABLED": "1"})
+        self.addCleanup(sqlite_api.close)
+        self.assertIsInstance(sqlite_api.avatars, AvatarSQLiteArchive)
+        self.assertTrue((self.cache / "avatars.sqlite3").is_file())
+
+        link_dir = self.root / "linked"
+        link_dir.mkdir()
+        (link_dir / "avatars.sqlite3").symlink_to(self.cache / "avatars.sqlite3")
+        with self.assertRaises(OSError):
+            AvatarSQLiteArchive(link_dir / "avatars.sqlite3", self.downloads, background=False)

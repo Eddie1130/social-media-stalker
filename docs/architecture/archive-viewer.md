@@ -64,7 +64,7 @@ python3 shared/relationship_export.py downloads/relationships/x.sqlite3 alice --
 | `/api/relationships/{targets,members,changes,export.csv}` | 關係目標、成員、變動及 UTF-8 BOM CSV。 |
 | `/api/profiles`、`/api/avatar/{platform}/{id}` | 限於所選關係快照成員的詳情補查，以及經驗證的頭像代理。 |
 
-檢視器以唯讀掛載讀取 `downloads/`、`data/watch/`、`data/control/`、`data/watchdog/` 與匯出服務狀態。SQLite 一律用 `mode=ro` 開啟。索引刷新失敗時保留上一份有效索引。頭像透過平台 CDN 白名單下載，會檢查大小與圖片格式，並寫入 `/cache/avatars`（主機 `data/viewer/avatars/`）。預設保留 30 天，上限 500 MB 或 50,000 個檔案，超限時依上次存取時間淘汰。已過期且無補查來源的頭像會顯示字首。
+檢視器以唯讀掛載讀取 `downloads/`、`data/watch/`、`data/control/`、`data/watchdog/` 與匯出服務狀態。SQLite 一律用 `mode=ro` 開啟。索引刷新失敗時保留上一份有效索引。頭像透過平台 CDN 白名單下載（無 Cookie），會檢查大小與圖片格式；預設寫入 `/cache/avatars`（主機 `data/viewer/avatars/`）保留 30 天，上限 500 MB 或 50,000 個檔案，超限時依上次存取時間淘汰。若於 `.env` 設定 `AVATAR_LOCAL_ARCHIVE_ENABLED=1`，則改由單一寫入者 `archive-viewer` 將 Instagram、X、TikTok 三平台關係成員頭像（優先補齊追蹤中與最近異動對象）持久化至單一 SQLite 封存庫 `/cache/avatars.sqlite3`（主機 `data/viewer/avatars.sqlite3`，以去簽章路徑雜湊去重且不落地帶簽章網址），搭配 `AVATAR_LOCAL_ARCHIVE_SYNC_INTERVAL_SECONDS`（預設 `600`）、`AVATAR_LOCAL_ARCHIVE_DELAY_MS`（預設 `500`）、`AVATAR_LOCAL_ARCHIVE_BATCH_SIZE`（預設 `200`）與 `AVATAR_LOCAL_ARCHIVE_RETRY_HOURS`（預設 `24`）低速背景補抓，避免 CDN 簽章過期破圖並避開海量碎檔 I/O。已過期且無補查來源的頭像會顯示字首。
 
 即時成員補查使用相應平台在 `/watch` 下的受控 Unix socket。標準 Compose 啟動唯讀 Viewer，已有的 socket 可供補查，其他情況直接使用封存資料。需要 X 補查時，可在有 `twscrape` 的執行環境獨立啟動 `python -m viewer.x_profile_worker`，並以 `ARCHIVE_VIEWER_X_SOCKET` 及 `X_ACCOUNTS_DB` 指定 socket 和既有帳號池。
 
