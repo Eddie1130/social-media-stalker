@@ -40,7 +40,7 @@
 ## 4. 專案專屬高危踩坑清單（歷史實證＋架構預判）
 
 - **`.env` 與 `.env.tiktok` 同名變數覆寫**：Compose 變數替換讀 `.env`，容器 `env_file` 讀 `.env.tiktok`，兩邊同名時以 `.env` 傳入 `environment:` 為準；新增環境變數時同步更新 `.env*.example` 與文件。
-- **重建 `tiktok-vpn` 連鎖風險**：重建前先確認無 LIVE 錄影／上傳；重建會改變共享 network namespace 的 hostname，易殘留舊 Chromium `Singleton*` 鎖導致 `TIKTOK_BROWSER_START_FAILED`，且所有 TikTok 容器皆須重新掛載至新 VPN 容器 ID。
+- **重建 `tiktok-vpn` 連鎖風險**：重建前先確認無 LIVE 錄影／上傳；重建會改變共享 network namespace 的 hostname，易殘留舊 Chromium `Singleton*` 鎖導致 `TIKTOK_BROWSER_START_FAILED`，且所有共用該 VPN network namespace 的 TikTok 與 X 容器皆須重新掛載至新 VPN 容器 ID（務必一併重建：`./igctl up -d --no-build tiktok-vpn tiktok-watch tiktok-catalog x-watch`）。
 - **跨架構與第三方目錄**：`tiktok-watch` 強制 `platform: linux/amd64`（Apple Silicon 建置須留意模擬）；非必要勿隨意修改 `tiktok/vendor/`。
 - **網頁檢視器**：正式實作位於 `viewer/`，透過 `archive-viewer` profile 啟用。`wip/archive-viewer-v1` 保存歷史原型。
 - **跨掛載點破壞 Hard Link 與原子 `rename`（預判）**：TikTok 去重依賴同掛載點內 hard link，狀態寫入依賴同目錄 `tmp → rename`；切勿將 `downloads/` 或 `data/` 子目錄拆到不同 volume，搬移須用 `rsync -aH`，避免觸發 `EXDEV` 或空間倍增。
