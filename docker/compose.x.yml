@@ -4,6 +4,7 @@ services:
       context: .
       dockerfile: docker/Dockerfile.x
     init: true
+    network_mode: service:tiktok-vpn
     cpus: ${X_CPU_LIMIT:-0.5}
     mem_limit: ${X_MEMORY_LIMIT:-768m}
     command: ["node", "/app/src/x/x-watch.mjs"]
@@ -36,6 +37,8 @@ services:
       IG_TELEGRAM_CONTROL: ${IG_TELEGRAM_CONTROL:-1}
       IG_STATE_DIR: /app/state
     depends_on:
+      tiktok-vpn:
+        condition: service_started
       stalker-telegram:
         condition: service_healthy
     volumes:

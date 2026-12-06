@@ -45,7 +45,7 @@ flowchart TD
 ./igctl logs -f x-watch stalker-telegram
 ```
 
-`igctl` 會自動載入 `docker/compose.x.yml`。X 功能需要 `IG_TELEGRAM_CONTROL=1`（預設值）；若設為 `0`，`x-watch` 會保持停用。
+`igctl` 會自動載入 `docker/compose.x.yml`。`x-watch` 透過 `network_mode: service:tiktok-vpn` 共用 Surfshark VPN 出口（所有 FxTwitter、`twscrape` 與媒體下載連線皆經由 VPN 傳出；若日後重建 `tiktok-vpn`，須連同 `x-watch` 一併重建）。X 功能需要 `IG_TELEGRAM_CONTROL=1`（預設值）；若設為 `0`，`x-watch` 會保持停用。
 
 | 變數（`.env`） | 預設值 | 用途 |
 | --- | --- | --- |

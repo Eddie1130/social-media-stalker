@@ -535,6 +535,26 @@ class AntiBanCircuitBreakerAndProxyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "X_PROXY_INVALID"):
             pool_mod.upsert_account_cookies(self.db_path, "archive01", "auth_token=tok; ct0=ct", proxy="ftp://invalid.example:21")
 
+    def test_fresh_and_migrated_accounts_db_omit_unsupported_inactive_reason_column(self):
+        pool_mod.upsert_account_cookies(self.db_path, "archive01", "auth_token=tok; ct0=ct")
+        with sqlite3.connect(self.db_path) as conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+        self.assertNotIn("inactive_reason", cols)
+
+        legacy_db = self.root / "legacy_accounts.db"
+        with sqlite3.connect(legacy_db) as conn:
+            conn.execute(
+                "CREATE TABLE accounts (username TEXT PRIMARY KEY, password TEXT, email TEXT, "
+                "email_password TEXT, user_agent TEXT, active BOOLEAN, locks TEXT, stats TEXT, "
+                "headers TEXT, cookies TEXT, proxy TEXT, mfa_code TEXT, inactive_reason TEXT, "
+                "error_msg TEXT, last_used TEXT, _tx TEXT)"
+            )
+            conn.commit()
+        pool_mod.upsert_account_cookies(legacy_db, "archive01", "auth_token=tok; ct0=ct")
+        with sqlite3.connect(legacy_db) as conn:
+            cols_after = {r[1] for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+        self.assertNotIn("inactive_reason", cols_after)
+
 
 if __name__ == "__main__":
     unittest.main()

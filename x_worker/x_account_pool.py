@@ -137,7 +137,6 @@ def _ensure_accounts_table(conn: sqlite3.Connection) -> set[str]:
             cookies TEXT DEFAULT '{}' NOT NULL,
             proxy TEXT DEFAULT NULL,
             mfa_code TEXT DEFAULT NULL,
-            inactive_reason TEXT DEFAULT NULL,
             error_msg TEXT DEFAULT NULL,
             last_used TEXT DEFAULT NULL,
             _tx TEXT DEFAULT NULL
@@ -145,7 +144,12 @@ def _ensure_accounts_table(conn: sqlite3.Connection) -> set[str]:
         """
     )
     rows = conn.execute("PRAGMA table_info(accounts)").fetchall()
-    return {row[1] for row in rows}
+    columns = {row[1] for row in rows}
+    if "inactive_reason" in columns:
+        # twscrape Account.from_rs unpacks every column into Account(**doc); extra columns raise TypeError.
+        conn.execute("ALTER TABLE accounts DROP COLUMN inactive_reason")
+        columns.discard("inactive_reason")
+    return columns
 
 
 def _count_locks(locks_raw: str | None, now: datetime) -> tuple[int, int]:
@@ -214,8 +218,6 @@ def upsert_account_cookies(
                 updates.append("active = 1")
             if "error_msg" in columns:
                 updates.append("error_msg = NULL")
-            if "inactive_reason" in columns and reactivate:
-                updates.append("inactive_reason = NULL")
             if update_proxy and "proxy" in columns:
                 updates.append("proxy = ?")
                 params.append(proxy_value)
