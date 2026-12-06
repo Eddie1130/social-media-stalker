@@ -3,7 +3,7 @@ import { readdirSync } from 'node:fs';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { accountPath, parseRoute, postSorts, readFilters, toggleSortDirection, writeFilters } from '../../viewer/web/lib/router.js';
-import { formatJst, formatNumber, formatRelative, jstDate } from '../../viewer/web/lib/format.js';
+import { formatBytes, formatJst, formatNumber, formatRecordedAt, formatRelative, jstDate } from '../../viewer/web/lib/format.js';
 
 test('every viewer browser module is valid JavaScript', () => {
   const base = new URL('../../viewer/web/', import.meta.url);
@@ -72,4 +72,11 @@ test('formatters preserve JST day boundaries and render missing values', () => {
   assert.equal(formatNumber(1234), '1,234');
   assert.equal(formatJst(null), '—');
   assert.match(formatRelative(at - 12000, at), /12/);
+  assert.equal(formatRelative(at, at), '剛剛');
+  assert.equal(formatRelative(at - 3000, at), '剛剛');
+  assert.equal(formatBytes(0), '0 B');
+  assert.equal(formatBytes(1536), '1.5 KB');
+  assert.equal(formatBytes(12.5 * 1024 ** 2), '12.5 MB');
+  assert.equal(formatRecordedAt('20261203_180000'), '2026/12/03 18:00 JST');
+  assert.equal(formatRecordedAt('20261203_180000_JST'), '2026/12/03 18:00 JST');
 });

@@ -1,6 +1,6 @@
-import { formatNumber } from '../lib/format.js';
+import { formatBytes, formatNumber, formatRecordedAt } from '../lib/format.js';
 import {
-  archiveCount, archiveEmbed, avatar, button, caption, element, mediaNode, mountPlatform, nextIndex,
+  archiveEmbed, avatar, button, caption, element, mediaNode, mountPlatform, nextIndex,
   openDialog, postTime, releaseMedia, stat, swipe, thumbnail,
 } from './archive-platform.js';
 
@@ -39,15 +39,13 @@ function mediaLabel(item) {
 }
 
 function recordingTime(item) {
-  const time = item.meta?.recordedAtJST;
-  return typeof time === 'string' && time ? element('span', 'archive-post-time', time) : postTime(item);
+  const time = formatRecordedAt(item.meta?.recordedAtJST);
+  return time ? element('span', 'archive-post-time', time) : postTime(item);
 }
 
 function bytes(size) {
   if (!Number.isFinite(size)) return null;
-  return new Intl.NumberFormat('zh-Hant', {
-    style: 'unit', unit: size >= 1024 ** 3 ? 'gigabyte' : 'megabyte', maximumFractionDigits: 1,
-  }).format(size / (size >= 1024 ** 3 ? 1024 ** 3 : 1024 ** 2));
+  return formatBytes(size);
 }
 
 function openClips(items, initialIndex, context, onClose) {
@@ -174,7 +172,7 @@ function openClips(items, initialIndex, context, onClose) {
     const text = item.caption || item.title;
     const fullCaption = text && element('div', 'tt-desktop-caption', caption(text));
     const mobileCaption = text && element('details', 'tt-mobile-caption',
-      element('summary', '', '展開文案'), caption(text));
+      element('summary', '', text.length > 42 ? `${text.slice(0, 42)}…（展開）` : text), caption(text));
     // LIVE has an archive file but no supported official historical player.
     const info = () => element('div', 'tt-player-information', identity, stats, fullCaption, mobileCaption, attachmentHost);
     const embeds = archiveEmbed(live ? { ...item, embedUrl: '' } : item, info, {
@@ -250,9 +248,10 @@ function openClips(items, initialIndex, context, onClose) {
 
 function clipTile(item, open) {
   const label = mediaLabel(item);
-  const node = button(element('span', 'tt-tile-inner', thumbnail(item.media, label),
+  const live = isLiveRecording(item);
+  const node = button(element('span', 'tt-tile-inner', thumbnail(item.media, live ? '' : label),
     element('span', 'tt-tile-meta', element('strong', '', label),
-      isLiveRecording(item) ? recordingTime(item) : postTime(item))), open, 'tt-clip-tile');
+      live ? recordingTime(item) : postTime(item))), open, `tt-clip-tile${live ? ' is-live' : ''}`);
   node.setAttribute('aria-label', `${item.title || label} · ${postTime(item).textContent}`);
   return node;
 }
@@ -278,12 +277,15 @@ export async function renderPage(context) {
     tabs: tiktokTabs,
     kinds: tiktokTabs.map(tab => ({ value: tab.kinds[0], label: tab.label })),
     views: mediaTypes,
-    stats: account => [
-      stat('作品（封存／官方）', archiveCount(account.countsByKind.post,
-        account.officialCounts?.posts ?? account.officialCounts?.videos)),
-      stat('獲讚', Number.isFinite(account.officialCounts?.likes) ? formatNumber(account.officialCounts.likes) : '—',
-        null, account.officialCounts?.source === 'statsV2' ? 'statsV2' : null),
-    ],
+    stats: account => {
+      const official = account.officialCounts?.posts ?? account.officialCounts?.videos;
+      return [
+        stat('作品', formatNumber(account.countsByKind.post ?? 0), null,
+          Number.isFinite(official) ? `官方 ${formatNumber(official)}` : null),
+        stat('獲讚', Number.isFinite(account.officialCounts?.likes) ? formatNumber(account.officialCounts.likes) : '—',
+          null, account.officialCounts?.source === 'statsV2' ? 'statsV2' : null),
+      ];
+    },
     renderItems: (body, items, details) => renderItems(body, items, { ...details, playback }),
   });
 }

@@ -1,10 +1,10 @@
 import { fetchJson } from '../lib/api.js';
 import { link, node } from '../lib/dom.js';
 import { formatJst, formatNumber } from '../lib/format.js';
+import { icon } from '../lib/icons.js';
 import { accountPath, platforms } from '../lib/router.js';
 import { emptyView, errorView } from '../components/state-views.js';
 
-const marks = { ig: '◎', x: '𝕏', tt: '♫', status: '◉' };
 const statusLabels = {
   ok: '正常', healthy: '正常', warning: '待留意', degraded: '待留意',
   stale: '逾時', error: '異常', unhealthy: '異常', offline: '離線',
@@ -31,9 +31,9 @@ function statusBadge(value) {
   return badge;
 }
 
-function statLine(label, value) {
+function statLine(label, value, formatted = false) {
   const line = node('span', 'home-stat-line');
-  line.append(node('strong', '', formatNumber(value)), node('span', '', label));
+  line.append(node('strong', '', formatted ? value : formatNumber(value)), node('span', '', label));
   return line;
 }
 
@@ -53,13 +53,13 @@ async function renderOverview(container, signal) {
     const tile = link('', `/${key}`, 'home-entry');
     tile.dataset.platform = key;
     const top = node('div', 'home-entry-top');
-    const mark = node('span', 'home-entry-mark', marks[key]);
-    mark.setAttribute('aria-hidden', 'true');
+    const mark = node('span', 'home-entry-mark');
+    mark.append(icon(key, 'viewer-icon home-entry-icon'));
     const health = statusBadge('unknown');
     top.append(mark, health);
     const heading = node('div', 'home-entry-heading');
-    const arrow = node('span', 'home-entry-arrow', '↗');
-    arrow.setAttribute('aria-hidden', 'true');
+    const arrow = node('span', 'home-entry-arrow');
+    arrow.append(icon('arrowUpRight', 'viewer-icon home-entry-arrow-icon'));
     heading.append(node('h2', '', name), arrow);
     const stats = node('div', 'home-entry-stats');
     tile.append(top, heading, stats);
@@ -88,7 +88,7 @@ async function renderOverview(container, signal) {
       card.health.replaceWith(badge);
       if (platform === 'status' && summary) {
         card.stats.append(
-          node('span', 'home-status-online', `${formatNumber(summary.healthyServices)}/${formatNumber(summary.totalServices)} 項服務正常`),
+          statLine('項服務正常', `${formatNumber(summary.healthyServices)}/${formatNumber(summary.totalServices)}`, true),
           statLine('待下載', summary.totalPending),
           statLine('項問題', summary.activeIssues),
         );
@@ -145,11 +145,18 @@ function accountCard(account) {
   const coverage = coverageFor(account);
   if (coverage) {
     const { total, archivedPosts } = coverage;
-    const label = node('label', 'home-coverage');
+    const pct = Math.min(100, Math.round((archivedPosts / total) * 1000) / 10);
+    const label = node('div', 'home-coverage');
+    const meta = node('div', 'home-coverage-meta');
+    meta.append(
+      node('span', '', `貼文覆蓋率 ${formatNumber(archivedPosts)} / ${formatNumber(total)}`),
+      node('strong', '', `${pct}%`),
+    );
     const progress = node('progress');
     progress.max = total;
     progress.value = Math.min(total, archivedPosts);
-    label.append(node('span', '', `貼文覆蓋率 ${formatNumber(archivedPosts)} / ${formatNumber(total)}`), progress);
+    progress.setAttribute('aria-label', `貼文覆蓋率 ${pct}%`);
+    label.append(meta, progress);
     card.append(label);
   }
   card.append(node('p', 'home-latest', `最近封存 ${formatJst(latestPostAt)}`), actions);
@@ -159,11 +166,13 @@ function accountCard(account) {
 async function renderAccounts(container, route, signal) {
   const title = pageTitle(platforms[route.platform], true);
   const toolbar = node('div', 'home-account-toolbar');
+  const searchWrap = node('div', 'filter-search-wrap');
   const search = node('input');
   search.type = 'search';
   search.placeholder = '搜尋帳號或名稱';
   search.dataset.viewerSearch = '';
   search.setAttribute('aria-label', '搜尋帳號或名稱');
+  searchWrap.append(icon('search', 'viewer-icon filter-search-icon'), search);
   const sorting = node('select');
   sorting.setAttribute('aria-label', '帳號排序');
   const sorts = {
@@ -176,7 +185,7 @@ async function renderAccounts(container, route, signal) {
     option.value = value;
     sorting.append(option);
   }
-  toolbar.append(search, sorting);
+  toolbar.append(searchWrap, sorting);
   const grid = node('div', 'home-account-grid');
   const total = node('output', 'home-account-total');
   total.setAttribute('aria-live', 'polite');

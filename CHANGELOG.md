@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-06｜Archive Viewer v2 GUI 美觀與雙端互動細節打磨（Issue #11）
+
+- **設計系統、圖示與雙端殼層（`viewer/web/styles/{tokens,base}.css`、`viewer/web/lib/icons.js`、`viewer/web/components/{shell,filter-bar}.js`）**：改用系統現代無襯線字體與收斂標題字重消除英文字重黏連；以純 DOM inline SVG 圖示取代風格不一的 Unicode 符號；統一全站 `<select>` 自訂箭頭與內距、按鈕／超連結微過渡回饋與圓角帳號選單；實作主題三態圖示（跟隨系統／淺色／深色）並於桌機側欄收合時保留切換鈕；手機版底部導覽改採輕量圖示膠囊、隱藏重複返回／入口按鈕並取消整塊雙排篩選列 sticky 釋放可視空間，桌機篩選面板改為右側完整抽屜並以分隔線整理分組。
+- **首頁、監控狀態與格式化修正（`viewer/web/pages/{home,status}.js`、`viewer/web/styles/{home-status,status}.css`、`viewer/web/lib/format.js`）**：修正桌機首頁 2×2 入口卡片左右不等寬及卡片色條圓角毛邊，帳號覆蓋率補上百分比顯示與統一進度條；`formatRelative` 針對 5 秒內改顯示「剛剛」（消除「`0 秒後`」），新增 `formatBytes` 與 `formatRecordedAt`；監控頁服務卡片將時間拆為相對時間＋JST 次行避免孤兒字斷行、頭像快取改以人類可讀容量呈現、追蹤關係完整度統一中文化與色系徽章、總覽橫幅依整體健康狀態動態變色，並區分平台分段頁籤與狀態篩選膠囊。
+- **三平台原生感與 Relationships 精修（`viewer/web/pages/{archive-platform,instagram,x,tiktok,relationships}.js`、`viewer/web/styles/{archive-platform,instagram,x,tiktok,relationships}.css`）**：Instagram 修正貼文 Modal 標題與文案重複顯示、限動圓環點開後遺失頭像、輪播加入兩側箭頭與圓點指示器及自訂 Story 進度條；X 調整頭像自然跨騎 Banner 下緣、時間軸封邊圓角、精簡 ALT 徽章並保留 44px 觸控熱區與捲動後顯示的固定回頂端鈕；TikTok 修正 LIVE 錄影時間與檔案大小格式、卡片去重以及播放器「前往原文」按鈕化並移至底部；Relationships 修正成員卡齊平、已檢視狀態柔和降噪、手機五頁籤橫向捲動防拉爆與頂部返回鍵對齊。
+
 ## 2026-12-06｜TikTok 追蹤關係正式切換為無瀏覽器匿名簽章與跨工作階段游標接續（Issue #4）
 
 - **純 Python 請求簽章與匿名關係掃描客戶端（`tiktok/catalog_tiktok_signer.py`、`tiktok/catalog_relationship_client.py`）**：將 Issue #4 PoC 驗證結果轉為正式實作——以純 Python 移植 `X-Dynosaur`／`X-Bogus`／`X-Gnarly` 簽章演算法（經跨語言測試向量位元組比對一致），搭配 `curl_cffi==0.17.0`（Chrome TLS impersonation）透過既有 `tiktok-vpn` 出口建立完全匿名工作階段，嚴格限定 `www.tiktok.com` 白名單唯讀路徑，絕不讀取登入 Cookie 或佔用常駐 Chromium。

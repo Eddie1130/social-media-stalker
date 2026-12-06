@@ -1,16 +1,18 @@
 import { fetchJson } from '../lib/api.js';
 import { action, link, node } from '../lib/dom.js';
+import { icon } from '../lib/icons.js';
 import { accountPath, platforms } from '../lib/router.js';
 
 const destinations = [
-  ['/', '首頁', '⌂'],
-  ['/ig', 'Instagram', '◎'],
-  ['/x', 'X', '𝕏'],
-  ['/tt', 'TikTok', '♫'],
-  ['/status', '狀態', '◉'],
+  ['/', '首頁', 'home'],
+  ['/ig', 'Instagram', 'ig'],
+  ['/x', 'X', 'x'],
+  ['/tt', 'TikTok', 'tt'],
+  ['/status', '狀態', 'status'],
 ];
 const themeModes = ['system', 'light', 'dark'];
 const themeLabels = { system: '跟隨系統', light: '淺色', dark: '深色' };
+const themeIcons = { system: 'system', light: 'sun', dark: 'moon' };
 
 function stored(key) {
   try {
@@ -29,10 +31,10 @@ function store(key, value) {
 }
 
 function navLinks(nav) {
-  return destinations.map(([path, label, glyph]) => {
+  return destinations.map(([path, label, iconName]) => {
     const anchor = link('', path, 'viewer-nav-link');
-    const mark = node('span', 'viewer-nav-glyph', glyph);
-    mark.setAttribute('aria-hidden', 'true');
+    const mark = node('span', 'viewer-nav-glyph');
+    mark.append(icon(iconName));
     anchor.append(mark, node('span', 'viewer-nav-label', label));
     nav.append(anchor);
     return anchor;
@@ -61,7 +63,7 @@ export function createShell(navigate) {
   const asideHeader = node('div', 'viewer-sidebar-header');
   asideHeader.append(link('Archive Viewer', '/', 'viewer-wordmark'));
   let compact = stored('archive-viewer-sidebar') === 'compact';
-  const sidebarToggle = action('‹', () => {
+  const sidebarToggle = action('', () => {
     compact = !compact;
     updateSidebar();
     store('archive-viewer-sidebar', compact ? 'compact' : 'full');
@@ -73,8 +75,8 @@ export function createShell(navigate) {
   accountNav.setAttribute('aria-label', '快速切換帳號');
   const sidebarLinks = navLinks(sidebarNav);
   const relationshipNav = link('', '/relationships', 'viewer-nav-link');
-  const relationshipGlyph = node('span', 'viewer-nav-glyph', '↔');
-  relationshipGlyph.setAttribute('aria-hidden', 'true');
+  const relationshipGlyph = node('span', 'viewer-nav-glyph');
+  relationshipGlyph.append(icon('relationships'));
   relationshipNav.append(relationshipGlyph, node('span', 'viewer-nav-label', '追蹤關係'));
   sidebarNav.append(relationshipNav);
   const mobileNav = node('nav', 'viewer-bottom-nav');
@@ -100,28 +102,36 @@ export function createShell(navigate) {
     document.documentElement.dataset.theme = theme;
     store('archive-viewer-theme', theme);
   });
-  const mobileTheme = action('', () => {
+  function cycleTheme() {
     themeSelect.value = themeModes[(themeModes.indexOf(theme) + 1) % themeModes.length];
     themeSelect.dispatchEvent(new Event('change'));
-  }, 'viewer-mobile-theme');
-  function updateMobileTheme() {
-    mobileTheme.textContent = theme === 'dark' ? '☾' : '☼';
-    mobileTheme.setAttribute('aria-label', `切換主題，目前為${themeLabels[theme]}`);
-    mobileTheme.title = themeLabels[theme];
   }
-  themeSelect.addEventListener('change', updateMobileTheme);
+  const mobileTheme = action('', cycleTheme, 'viewer-mobile-theme');
+  const compactTheme = action('', cycleTheme, 'viewer-compact-theme');
+  function updateThemeButtons() {
+    const label = `切換主題，目前為${themeLabels[theme]}`;
+    for (const button of [mobileTheme, compactTheme]) {
+      button.replaceChildren(icon(themeIcons[theme]));
+      button.setAttribute('aria-label', label);
+      button.title = themeLabels[theme];
+    }
+  }
+  themeSelect.addEventListener('change', updateThemeButtons);
   headerActions.append(mobileTheme);
   document.documentElement.dataset.theme = theme;
-  updateMobileTheme();
+  updateThemeButtons();
 
-  sidebar.append(asideHeader, sidebarNav, accountNav, themeSelect);
+  const sidebarFooter = node('div', 'viewer-sidebar-footer');
+  sidebarFooter.append(themeSelect, compactTheme);
+  sidebar.append(asideHeader, sidebarNav, accountNav, sidebarFooter);
   shell.append(skip, sidebar, header, content, mobileNav);
 
   function updateSidebar() {
     shell.classList.toggle('viewer-compact', compact);
-    sidebarToggle.textContent = compact ? '›' : '‹';
+    sidebarToggle.replaceChildren(icon(compact ? 'chevronRight' : 'chevronLeft'));
     sidebarToggle.setAttribute('aria-expanded', String(!compact));
     sidebarToggle.setAttribute('aria-label', compact ? '展開側欄' : '收合側欄');
+    sidebarToggle.title = compact ? '展開側欄' : '收合側欄';
   }
   updateSidebar();
 
@@ -156,10 +166,16 @@ export function createShell(navigate) {
     back.href = route.name === 'relationships' && route.account
       ? accountPath(route.platform, route.account)
       : route.account ? `/${route.platform}` : '/';
-    const selected = route.platform ? `/${route.platform}` : route.name === 'home' ? '/' : `/${route.name}`;
-    for (const anchor of [...sidebarLinks, ...mobileLinks, relationshipNav]) {
-      const active = anchor.getAttribute('href') === selected;
-      if (active) anchor.setAttribute('aria-current', 'page');
+    const sidebarSelected = route.name === 'relationships'
+      ? '/relationships'
+      : route.platform ? `/${route.platform}` : route.name === 'home' ? '/' : `/${route.name}`;
+    const mobileSelected = route.platform ? `/${route.platform}` : route.name === 'home' ? '/' : `/${route.name}`;
+    for (const anchor of [...sidebarLinks, relationshipNav]) {
+      if (anchor.getAttribute('href') === sidebarSelected) anchor.setAttribute('aria-current', 'page');
+      else anchor.removeAttribute('aria-current');
+    }
+    for (const anchor of mobileLinks) {
+      if (anchor.getAttribute('href') === mobileSelected) anchor.setAttribute('aria-current', 'page');
       else anchor.removeAttribute('aria-current');
     }
 

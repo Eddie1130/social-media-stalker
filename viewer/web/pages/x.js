@@ -189,8 +189,12 @@ function renderItems(body, items, context) {
   } else {
     body.append(element('div', 'x-timeline', items.map(item => postCard(item, context))));
   }
-  const toTop = button('↑', () => body.closest('.archive-platform').scrollIntoView({ block: 'start' }), 'x-top-button');
+  const toTop = button('↑', () => window.scrollTo({ top: 0, behavior: 'smooth' }), 'x-top-button');
   toTop.setAttribute('aria-label', '回到帳號頁頂端');
+  toTop.title = '回到頂端';
+  const syncTopButton = () => { toTop.hidden = window.scrollY < 320; };
+  syncTopButton();
+  window.addEventListener('scroll', syncTopButton, { passive: true, signal: context.signal });
   body.append(toTop);
 }
 
@@ -204,9 +208,9 @@ export async function renderPage(context) {
     extraControls: [{ value: 'hasAlt', label: '僅含 ALT 說明' }],
     transformParams: xMediaParams,
     stats: account => [
-      stat('貼文（封存／官方）',
-        archiveCount(xArchivedPostCount(account.countsByKind), account.officialCounts?.posts)),
-      stat('自有媒體貼文', Number.isFinite(account.ownMediaPosts) ? formatNumber(account.ownMediaPosts) : '—'),
+      stat('貼文', formatNumber(xArchivedPostCount(account.countsByKind)), null,
+        Number.isFinite(account.officialCounts?.posts) ? `官方 ${formatNumber(account.officialCounts.posts)}` : null),
+      stat('自有媒體', Number.isFinite(account.ownMediaPosts) ? formatNumber(account.ownMediaPosts) : '—'),
       stat('轉發', formatNumber(account.countsByKind.repost || 0)),
     ],
     renderItems,

@@ -66,7 +66,7 @@ function coverageCard(direction, snapshot) {
   const card = node('article', 'relationship-coverage-card');
   card.append(node('h2', '', TABS[direction]));
   if (!snapshot) {
-    card.append(node('p', '', '尚無快照'));
+    card.append(node('p', 'relationship-muted', '尚無快照'));
     return card;
   }
   const percent = snapshot.coverage_ratio == null ? '—' : `${(snapshot.coverage_ratio * 100).toFixed(1)}%`;
@@ -93,6 +93,7 @@ function safeProfileUrl(platform, value) {
 
 function memberCard(item, platform, viewed, toggle, announce) {
   const card = node('article', 'relationship-member');
+  card.dataset.viewed = String(viewed);
   const name = item.display_name || item.username || '未知帳號';
   const identity = node('header', 'relationship-identity');
   const letters = Array.from(name).slice(0, 2).join('').toUpperCase();
@@ -156,7 +157,7 @@ function memberCard(item, platform, viewed, toggle, announce) {
     }
   }, 'relationship-text-action relationship-copy');
   copy.title = '複製帳號 ID';
-  const mark = action(viewed ? '已檢視' : '標為已檢視', () => toggle(item.id, mark), 'relationship-viewed');
+  const mark = action(viewed ? '已檢視' : '標為已檢視', () => toggle(item.id, mark, card), 'relationship-viewed');
   mark.setAttribute('aria-pressed', String(viewed));
   footer.append(copy, mark);
   const profile = safeProfileUrl(platform, item.profileUrl);
@@ -239,7 +240,7 @@ export async function renderPage({ container, route, signal, navigate, updateQue
     return;
   }
   const targetId = selected.id;
-  headerControls.append(link('返回封存內容', accountPath(platform, selected.username), 'relationship-text-action'));
+  headerControls.append(link('返回封存內容', accountPath(platform, selected.username), 'relationship-download relationship-back-btn'));
   const urlFor = (endpoint, parameters = {}) => `/api/${endpoint}?${new URLSearchParams({
     platform: archivePlatform, target: targetId, ...parameters,
   })}`;
@@ -390,12 +391,14 @@ export async function renderPage({ container, route, signal, navigate, updateQue
   }
 
   function renderCard(item) {
-    const card = memberCard(item, platform, viewed.has(item.id), (id, mark) => {
+    const card = memberCard(item, platform, viewed.has(item.id), (id, mark, cardNode) => {
       if (viewed.has(id)) viewed.delete(id);
       else viewed.add(id);
       saveViewed();
-      mark.textContent = viewed.has(id) ? '已檢視' : '標為已檢視';
-      mark.setAttribute('aria-pressed', String(viewed.has(id)));
+      const isViewed = viewed.has(id);
+      mark.textContent = isViewed ? '已檢視' : '標為已檢視';
+      mark.setAttribute('aria-pressed', String(isViewed));
+      cardNode.dataset.viewed = String(isViewed);
       if (state.viewed !== 'all') renderMembers();
       updateProgress();
     }, announce);
@@ -489,7 +492,7 @@ export async function renderPage({ container, route, signal, navigate, updateQue
       select('檢視狀態', { all: '全部', unviewed: '僅未檢視', viewed: '僅已檢視' }, state.viewed,
         (filter) => change({ viewed: filter }, false)));
     details.append(options);
-    const batch = node('div', 'relationship-actions');
+    const batch = node('div', 'relationship-actions relationship-batch');
     batch.append(action('標記篩選結果', async (event) => {
       event.currentTarget.disabled = true;
       const button = event.currentTarget;
@@ -501,7 +504,7 @@ export async function renderPage({ container, route, signal, navigate, updateQue
       renderMembers();
       updateProgress();
       announce('已清除檢視紀錄。');
-    }));
+    }, 'relationship-reset-action'));
     toolbar.append(search, details, batch);
   }
 

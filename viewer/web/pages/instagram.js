@@ -1,7 +1,7 @@
 import { fetchJson } from '../lib/api.js';
 import { formatNumber } from '../lib/format.js';
 import {
-  archiveCount, archiveEmbed, avatar, button, carousel, element, link, mediaNode, mountPlatform,
+  archiveEmbed, avatar, button, carousel, element, link, mediaNode, mountPlatform,
   nextIndex, openDialog, postTime, releaseMedia, stat, swipe, thumbnail,
 } from './archive-platform.js';
 
@@ -65,6 +65,14 @@ function textWithLinks(text) {
   return node;
 }
 
+function showSeparateTitle(title, captionText) {
+  const cleanTitle = (title || '').trim();
+  if (!cleanTitle) return false;
+  const cleanCaption = (captionText || '').trim();
+  if (!cleanCaption) return true;
+  return cleanTitle !== cleanCaption && !cleanCaption.startsWith(cleanTitle);
+}
+
 function postIdentity(account, item) {
   return element('header', 'ig-post-identity', avatar(account),
     element('div', '', element('strong', '', `@${account.username}`), postTime(item)),
@@ -73,7 +81,8 @@ function postIdentity(account, item) {
 
 function postContents(account, item) {
   return element('div', 'ig-post-text', postIdentity(account, item),
-    item.title && element('h2', '', item.title), item.caption && textWithLinks(item.caption));
+    showSeparateTitle(item.title, item.caption) && element('h2', '', item.title),
+    item.caption && textWithLinks(item.caption));
 }
 
 function openPost(item, { account, routeSignal, playback }) {
@@ -82,8 +91,9 @@ function openPost(item, { account, routeSignal, playback }) {
     signal: mediaSignal, muted: playback.muted, rememberMuted: value => { playback.muted = value; },
     autoPlay: item.kind === 'reel',
   }) : element('p', 'archive-media-missing', '文字貼文');
-  dialog.append(close, archiveEmbed(item, mediaSignal => element('div', 'ig-post-layout', deck(mediaSignal),
-    postContents(account, item)), { signal }));
+  const embed = archiveEmbed(item, mediaSignal => element('div', 'ig-post-layout', deck(mediaSignal),
+    postContents(account, item)), { signal });
+  dialog.append(close, embed);
   show();
 }
 
@@ -163,6 +173,12 @@ function openStories(groups, firstGroup, firstPost, account, routeSignal) {
     renderStory();
   }
 
+  function setBar(bar, ratio) {
+    const clamped = Math.max(0, Math.min(1, ratio));
+    bar.firstChild.style.width = `${clamped * 100}%`;
+    bar.setAttribute('aria-valuenow', String(Math.round(clamped * 100)));
+  }
+
   function renderStory() {
     const group = groups[groupIndex];
     const post = group.posts[postIndex];
@@ -177,10 +193,13 @@ function openStories(groups, firstGroup, firstPost, account, routeSignal) {
     description.textContent = post.caption || post.title || '';
     description.hidden = !description.textContent;
     progress.replaceChildren(...group.posts.map((_, index) => {
-      const segment = element('progress');
-      segment.max = 1;
-      segment.value = index < postIndex ? 1 : 0;
+      const fill = element('span', 'ig-story-bar-fill');
+      const segment = element('div', 'ig-story-bar', fill);
+      segment.setAttribute('role', 'progressbar');
+      segment.setAttribute('aria-valuemin', '0');
+      segment.setAttribute('aria-valuemax', '100');
       segment.setAttribute('aria-label', `第 ${index + 1} 則，共 ${group.posts.length} 則`);
+      setBar(segment, index < postIndex ? 1 : 0);
       return segment;
     }));
     const segment = progress.children[postIndex];
@@ -188,8 +207,8 @@ function openStories(groups, firstGroup, firstPost, account, routeSignal) {
       const video = current;
       video.controls = false;
       video.addEventListener('timeupdate', () => {
-        if (Number.isFinite(video.duration)) {
-          segment.value = (mediaIndex + video.currentTime / video.duration) / post.media.length;
+        if (Number.isFinite(video.duration) && video.duration > 0) {
+          setBar(segment, (mediaIndex + video.currentTime / video.duration) / post.media.length);
         }
       });
       video.addEventListener('ended', () => step(1), { once: true });
@@ -205,7 +224,7 @@ function openStories(groups, firstGroup, firstPost, account, routeSignal) {
     function tick(timestamp) {
       if (!paused && frameTime) progressValue += Math.min(timestamp - frameTime, 100);
       frameTime = timestamp;
-      segment.value = (mediaIndex + progressValue / 5500) / (post.media?.length || 1);
+      setBar(segment, (mediaIndex + progressValue / 5500) / (post.media?.length || 1));
       if (progressValue >= 5500) step(1);
       else animation = requestAnimationFrame(tick);
     }
@@ -290,7 +309,7 @@ function renderItems(body, items, context) {
   body.append(element('div', `ig-grid ${style}`, items.map(item => tile(item, () => openPost(item, context)))));
 }
 
-async function renderStoryTray(slot, { route, signal }) {
+async function renderStoryTray(slot, { route, signal, account }) {
   const query = new URLSearchParams({
     platform: 'ig', account: route.account, kind: 'story,highlight', limit: '100',
   });
@@ -298,10 +317,10 @@ async function renderStoryTray(slot, { route, signal }) {
   if (signal.aborted) return;
   const groups = storyGroups(result.items || []);
   if (!groups.length) return;
+  const profileAccount = account || { username: route.account };
   const rings = element('div', 'ig-story-rings', groups.map((group, index) => {
-    const account = { username: route.account };
     const ring = button(element('span', '', thumbnail(group.posts[0].media, group.label),
-      element('span', 'ig-story-ring-label', group.label)), () => openStories(groups, index, 0, account, signal), 'ig-story-ring');
+      element('span', 'ig-story-ring-label', group.label)), () => openStories(groups, index, 0, profileAccount, signal), 'ig-story-ring');
     return ring;
   }));
   const scroll = (direction) => rings.scrollBy({ left: direction * 220, behavior: 'smooth' });
@@ -319,8 +338,12 @@ export async function renderPage(context) {
     views,
     avatarTab: 'avatars',
     kinds: Object.entries(kindLabels).map(([value, label]) => ({ value, label })),
-    stats: account => [stat('貼文（封存／官方）',
-      archiveCount((account.countsByKind.post || 0) + (account.countsByKind.reel || 0), account.officialCounts?.posts))],
+    stats: account => {
+      const archived = (account.countsByKind.post || 0) + (account.countsByKind.reel || 0);
+      const official = account.officialCounts?.posts;
+      return [stat('貼文', formatNumber(archived), null,
+        Number.isFinite(official) ? `官方 ${formatNumber(official)}` : null)];
+    },
     supplement: renderStoryTray,
     renderItems: (body, items, details) => renderItems(body, items, { ...details, playback }),
   });

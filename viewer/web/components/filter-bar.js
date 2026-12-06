@@ -1,5 +1,6 @@
 import { action, node } from '../lib/dom.js';
 import { formatNumber, jstDate } from '../lib/format.js';
+import { icon } from '../lib/icons.js';
 import { postSorts, readFilters, toggleSortDirection } from '../lib/router.js';
 
 const defaults = () => readFilters(new URLSearchParams());
@@ -38,16 +39,22 @@ export function createFilterBar({ platform, kinds = [], extraControls = [], init
   root.dataset.platform = platform;
   root.setAttribute('aria-label', '封存內容篩選');
   const row = node('div', 'filter-bar-row');
+  const searchWrap = node('div', 'filter-search-wrap');
   const search = node('input');
   search.type = 'search';
   search.placeholder = '搜尋文案、標題或 ALT';
   search.setAttribute('aria-label', '搜尋封存內容');
   search.dataset.viewerSearch = '';
-  const searchClear = action('清除搜尋', () => {
+  const searchClear = action('', () => {
     search.value = '';
     commit({ ...state, q: '' });
     search.focus();
-  }, 'filter-clear');
+  }, 'filter-search-clear');
+  searchClear.setAttribute('aria-label', '清除搜尋');
+  searchClear.title = '清除搜尋';
+  searchClear.append(icon('close'));
+  searchWrap.append(icon('search', 'viewer-icon filter-search-icon'), search, searchClear);
+
   const drawer = node('dialog', 'filter-drawer');
   const heading = node('h2', '', '篩選封存內容');
   drawer.setAttribute('aria-label', '篩選封存內容');
@@ -84,7 +91,7 @@ export function createFilterBar({ platform, kinds = [], extraControls = [], init
   const chips = node('div', 'filter-chips');
   const results = node('output', 'filter-results');
   results.setAttribute('aria-live', 'polite');
-  row.append(search, searchClear, sortGroup, toggle);
+  row.append(searchWrap, sortGroup, toggle);
   root.append(row, chips, results, drawer);
 
   let state = { ...defaults(), ...initialState };
@@ -195,8 +202,11 @@ export function createFilterBar({ platform, kinds = [], extraControls = [], init
     media.name = 'mediaType';
     const sort = options(sorts, draft.sort);
     sort.name = 'sort';
+    const selectRow = node('div', 'filter-select-row');
+    selectRow.append(field('媒體類型', media), field('排序', sort));
     const range = node('fieldset', 'filter-date-range');
     range.append(node('legend', '', '日期區間（JST）'));
+    const dateGrid = node('div', 'filter-date-grid');
     const from = node('input');
     const to = node('input');
     for (const [name, label, input] of [['from', '開始日期', from], ['to', '結束日期', to]]) {
@@ -204,7 +214,7 @@ export function createFilterBar({ platform, kinds = [], extraControls = [], init
       input.name = name;
       input.value = draft[name];
       input.addEventListener('input', () => to.setCustomValidity(''));
-      range.append(field(label, input));
+      dateGrid.append(field(label, input));
     }
     const presets = node('div', 'filter-presets');
     for (const [label, days] of [['近 7 天', 7], ['近 30 天', 30], ['今年', 0], ['全部日期', null]]) {
@@ -215,15 +225,19 @@ export function createFilterBar({ platform, kinds = [], extraControls = [], init
         to.setCustomValidity('');
       }));
     }
-    range.append(presets);
-    fields.replaceChildren(field('媒體類型', media), field('排序', sort), range);
+    range.append(dateGrid, presets);
+    fields.replaceChildren(selectRow, range);
     if (kindOptions.length) fields.prepend(kindSet);
-    for (const { value, label } of extras) {
-      const input = node('input');
-      input.type = 'checkbox';
-      input.name = value;
-      input.checked = Boolean(draft[value]);
-      fields.append(field(label, input));
+    if (extras.length) {
+      const extraRow = node('div', 'filter-extra-row');
+      for (const { value, label } of extras) {
+        const input = node('input');
+        input.type = 'checkbox';
+        input.name = value;
+        input.checked = Boolean(draft[value]);
+        extraRow.append(field(label, input));
+      }
+      fields.append(extraRow);
     }
   }
 

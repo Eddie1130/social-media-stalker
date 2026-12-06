@@ -1,16 +1,18 @@
 :root {
   color-scheme: light;
-  --font-sans: "Avenir Next", "PingFang TC", "Noto Sans TC", system-ui, sans-serif;
-  --font-heading: "Avenir Next", "PingFang TC", "Noto Sans TC", system-ui, sans-serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "Noto Sans TC", system-ui, sans-serif;
+  --font-heading: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang TC", "Noto Sans TC", system-ui, sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
   --bg: #f4f5ef;
-  --surface: #fcfdf7;
+  --surface: #fcfdf8;
   --surface-2: #ebeee5;
   --surface-raised: #ffffff;
+  --surface-hover: #f0f3eb;
   --text: #17201b;
   --text-muted: #56635b;
   --muted: var(--text-muted);
   --border: #d4dacf;
+  --border-strong: #b9c4b4;
   --accent: #255e4a;
   --accent-text: #ffffff;
   --accent-soft: #e0eee4;
@@ -27,24 +29,28 @@
   --tt-red: #e76371;
   --status-color: #426141;
   --radius: 12px;
+  --shadow-sm: 0 2px 8px #20362a0d;
   --shadow: 0 18px 55px #20362a17;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 20 20' fill='none' stroke='%2356635b' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5.5 7.75 4.5 4.5 4.5-4.5'/%3E%3C/svg%3E");
   --sidebar-width: 232px;
-  --header-height: 58px;
+  --header-height: 56px;
   --nav-height: 60px;
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #141a17;
-  --surface: #1c2420;
-  --surface-2: #27302b;
+  --bg: #131916;
+  --surface: #1b231f;
+  --surface-2: #252f2a;
   --surface-raised: #212b25;
+  --surface-hover: #242f29;
   --text: #e9efe6;
-  --text-muted: #aebbb0;
-  --border: #3e4c43;
+  --text-muted: #a6b4a9;
+  --border: #36443c;
+  --border-strong: #4d5f54;
   --accent: #a5d7bd;
-  --accent-text: #16261e;
-  --accent-soft: #2b493b;
+  --accent-text: #14231b;
+  --accent-soft: #264236;
   --focus: #a9dbc3;
   --positive: #80d4a7;
   --warning: #efbe79;
@@ -55,22 +61,26 @@
   --x-color: #accbf7;
   --tt-color: #73ded4;
   --status-color: #a6cda3;
-  --shadow: 0 18px 55px #0005;
+  --shadow-sm: 0 2px 10px #0004;
+  --shadow: 0 18px 55px #0006;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 20 20' fill='none' stroke='%23a6b4a9' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5.5 7.75 4.5 4.5 4.5-4.5'/%3E%3C/svg%3E");
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"], [data-theme="dark"]) {
     color-scheme: dark;
-    --bg: #141a17;
-    --surface: #1c2420;
-    --surface-2: #27302b;
+    --bg: #131916;
+    --surface: #1b231f;
+    --surface-2: #252f2a;
     --surface-raised: #212b25;
+    --surface-hover: #242f29;
     --text: #e9efe6;
-    --text-muted: #aebbb0;
-    --border: #3e4c43;
+    --text-muted: #a6b4a9;
+    --border: #36443c;
+    --border-strong: #4d5f54;
     --accent: #a5d7bd;
-    --accent-text: #16261e;
-    --accent-soft: #2b493b;
+    --accent-text: #14231b;
+    --accent-soft: #264236;
     --focus: #a9dbc3;
     --positive: #80d4a7;
     --warning: #efbe79;
@@ -81,6 +91,8 @@
     --x-color: #accbf7;
     --tt-color: #73ded4;
     --status-color: #a6cda3;
-    --shadow: 0 18px 55px #0005;
+    --shadow-sm: 0 2px 10px #0004;
+    --shadow: 0 18px 55px #0006;
+    --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 20 20' fill='none' stroke='%23a6b4a9' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5.5 7.75 4.5 4.5 4.5-4.5'/%3E%3C/svg%3E");
   }
 }

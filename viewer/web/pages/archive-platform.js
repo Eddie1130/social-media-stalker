@@ -1,5 +1,6 @@
 import { fetchJson } from '../lib/api.js';
 import { formatJst, formatNumber } from '../lib/format.js';
+import { icon } from '../lib/icons.js';
 import { observeVideo } from '../lib/media.js';
 import { readFilters, writeFilters } from '../lib/router.js';
 import { createEmbedToggle } from '../components/embed-toggle.js';
@@ -124,7 +125,7 @@ export function profile(context, accounts, { stats, openAvatar, openHeader } = {
       element('h1', '', account.displayName || `@${account.username}`),
       element('div', 'archive-profile-controls', selector, healthBadge(account.health),
         account.liveNow && element('span', 'archive-health is-warning', 'LIVE 直播中'),
-        link('追蹤關係', relationshipUrl(route), 'archive-button'))),
+        link('追蹤關係', relationshipUrl(route), 'archive-button archive-profile-relations'))),
     counts,
   );
   return card;
@@ -142,7 +143,7 @@ export function thumbnail(media, label = '封存媒體') {
     node.decoding = 'async';
     node.addEventListener('error', () => wrapper.replaceChildren(element('span', 'archive-thumbnail-label', label)), { once: true });
     wrapper.append(node);
-  } else {
+  } else if (label) {
     wrapper.append(element('span', 'archive-thumbnail-label', label));
   }
   return wrapper;
@@ -211,13 +212,23 @@ export function nextIndex(current, step, length) {
 
 export function carousel(media, { signal, muted = false, rememberMuted, autoPlay = false } = {}) {
   const deck = element('div', 'archive-carousel');
+  const stageWrap = element('div', 'archive-carousel-frame');
   const stage = element('div', 'archive-carousel-stage');
   const status = element('span', 'archive-carousel-index');
   status.setAttribute('aria-live', 'polite');
   let index = 0;
   let mediaController;
-  const previous = button('上一張', () => setIndex(index - 1));
-  const next = button('下一張', () => setIndex(index + 1));
+  const previous = button(icon('chevronLeft'), () => setIndex(index - 1), 'archive-carousel-nav is-prev');
+  previous.setAttribute('aria-label', '上一張');
+  const next = button(icon('chevronRight'), () => setIndex(index + 1), 'archive-carousel-nav is-next');
+  next.setAttribute('aria-label', '下一張');
+  const dots = media.length > 1 && media.length <= 12
+    ? element('div', 'archive-carousel-dots', media.map((_, dotIndex) => {
+      const dot = button('', () => setIndex(dotIndex), 'archive-carousel-dot');
+      dot.setAttribute('aria-label', `第 ${dotIndex + 1} 張`);
+      return dot;
+    }))
+    : null;
   const cancelMedia = () => mediaController?.abort();
   signal?.addEventListener('abort', cancelMedia, { once: true });
   function setIndex(target) {
@@ -241,6 +252,11 @@ export function carousel(media, { signal, muted = false, rememberMuted, autoPlay
     previous.disabled = index === 0;
     next.disabled = index >= media.length - 1;
     status.textContent = `${index + 1} / ${media.length}`;
+    if (dots) {
+      [...dots.children].forEach((dot, dotIndex) => {
+        dot.setAttribute('aria-current', dotIndex === index ? 'true' : 'false');
+      });
+    }
   }
   stage.addEventListener('keydown', event => {
     if (!['ArrowLeft', 'ArrowRight'].includes(event.key) || event.target instanceof HTMLMediaElement) return;
@@ -248,8 +264,10 @@ export function carousel(media, { signal, muted = false, rememberMuted, autoPlay
     setIndex(index + (event.key === 'ArrowRight' ? 1 : -1));
   });
   swipe(stage, step => setIndex(index + step), { ignore: 'button:not(.archive-carousel-zoom), input, video[controls]' });
-  deck.append(stage);
-  if (media.length > 1) deck.append(element('div', 'archive-carousel-controls', previous, status, next));
+  stageWrap.append(stage);
+  if (media.length > 1) stageWrap.append(previous, next);
+  deck.append(stageWrap);
+  if (media.length > 1) deck.append(element('div', 'archive-carousel-controls', dots, status));
   setIndex(0);
   return deck;
 }
@@ -286,8 +304,13 @@ export function openDialog(title, signal, className) {
   const controller = new AbortController();
   const dialog = element('dialog', `archive-dialog ${className}`);
   dialog.setAttribute('aria-label', title);
-  const close = button('關閉', () => dialog.close(), 'archive-dialog-close');
+  const close = button(icon('close'), () => dialog.close(), 'archive-dialog-close');
+  close.setAttribute('aria-label', '關閉');
+  close.title = '關閉';
   const abort = () => dialog.close();
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) dialog.close();
+  });
   dialog.addEventListener('close', () => {
     controller.abort();
     signal?.removeEventListener('abort', abort);
@@ -480,7 +503,9 @@ export async function mountPlatform(context, config) {
   const loadSupplement = async () => {
     if (!config.supplement) return;
     try {
-      await config.supplement(supplement, context);
+      await profileReady;
+      if (signal.aborted) return;
+      await config.supplement(supplement, { ...context, account });
     } catch {
       if (!signal.aborted) supplement.replaceChildren(element('p', 'archive-items-status', '其他封存內容暫時無法讀取。'));
     }

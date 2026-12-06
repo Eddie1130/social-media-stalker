@@ -1,12 +1,20 @@
 import { fetchJson } from '../lib/api.js';
 import { action, link, node } from '../lib/dom.js';
-import { formatJst, formatNumber, formatRelative } from '../lib/format.js';
+import { formatBytes, formatJst, formatNumber, formatRelative } from '../lib/format.js';
 import { accountPath } from '../lib/router.js';
 
 const states = {
   healthy: '正常', degraded: '部分降級', stale: '狀態過舊', error: '異常', disabled: '已停用',
 };
 const overallLabels = { healthy: '全部正常', degraded: '部分降級', error: '存在異常' };
+const completenessLabels = {
+  exact: '完整', near_complete: '準完整', capped: '平台名單上限',
+  privacy_restricted: '隱私限制', partial: '部分',
+};
+const completenessTones = {
+  exact: 'healthy', near_complete: 'healthy', capped: 'degraded',
+  privacy_restricted: 'error', partial: 'degraded',
+};
 const streamNames = {
   posts: '貼文', reels: 'Reels', highlights: '精選', avatar: '頭像', captions: '文案',
   post: '作品', repost: '轉發', story: '限時動態', profile: '個人資料', like: '讚好',
@@ -82,7 +90,10 @@ function pairList(entries, className = 'status-facts') {
   for (const [label, value] of entries) {
     if (value == null) continue;
     const group = node('div');
-    group.append(node('dt', '', label), node('dd', '', value));
+    const dd = node('dd');
+    if (value instanceof Node) dd.append(value);
+    else dd.textContent = String(value);
+    group.append(node('dt', '', label), dd);
     dl.append(group);
   }
   return dl;
@@ -90,6 +101,16 @@ function pairList(entries, className = 'status-facts') {
 
 function jstWithAge(value, now) {
   return value == null ? '—' : `${formatJst(value)} · ${formatRelative(value, now)}`;
+}
+
+function stackedTime(value, now) {
+  if (value == null) return '—';
+  const wrap = node('span', 'status-time-stack');
+  wrap.append(
+    node('span', 'status-time-age', formatRelative(value, now)),
+    node('span', 'status-time-abs', formatJst(value)),
+  );
+  return wrap;
 }
 
 function showPhase(value) {
@@ -103,20 +124,20 @@ function serviceCard(service, now) {
   heading.append(node('h3', '', service.name), statusBadge(service.status));
   const facts = [
     ['目前階段', showPhase(service.phase)],
-    ['最後心跳', jstWithAge(service.lastHeartbeatAt, now)],
+    ['最後心跳', stackedTime(service.lastHeartbeatAt, now)],
     ['過舊門檻', `${formatNumber(service.staleThresholdMs / 1000)} 秒`],
     ['未解除異常', formatNumber(service.activeIssues)],
     ['工作期限', service.workerDeadline ? formatJst(service.workerDeadline) : null],
-    ['最近檢查', service.lastCheckAt ? jstWithAge(service.lastCheckAt, now) : null],
-    ['最後輪詢', service.lastPollAt ? jstWithAge(service.lastPollAt, now) : null],
+    ['最近檢查', service.lastCheckAt ? stackedTime(service.lastCheckAt, now) : null],
+    ['最後輪詢', service.lastPollAt ? stackedTime(service.lastPollAt, now) : null],
   ];
   if (index) {
     facts.push(['封存篇數', formatNumber(index.totalPosts)], ['索引帳號', formatNumber(index.totalAccounts)],
       ['略過筆數／帳號', `${formatNumber(index.skippedRecords)} ／ ${formatNumber(index.skippedAccounts)}`],
-      ['索引成功', jstWithAge(index.lastSuccess, now)]);
+      ['索引成功', stackedTime(index.lastSuccess, now)]);
   }
   if (avatarCache) {
-    facts.push(['頭像快取', `${formatNumber(avatarCache.files)} 檔 · ${formatNumber(avatarCache.bytes)} 位元組`],
+    facts.push(['頭像快取', `${formatNumber(avatarCache.files)} 檔 · ${formatBytes(avatarCache.bytes)}`],
       ['快取清理', avatarCache.lastPruneAt ? formatJst(avatarCache.lastPruneAt) : null]);
   }
   card.append(heading, node('p', 'status-service-id', id), pairList(facts));
@@ -188,6 +209,13 @@ function showJobs(jobs) {
   return subsection('歷史回補任務', list.childElementCount ? list : node('p', 'status-muted', '目前沒有回補任務。'));
 }
 
+function completenessBadge(value) {
+  if (!value) return '—';
+  const label = completenessLabels[value] || value;
+  const tone = completenessTones[value] || 'disabled';
+  return statusBadge(tone, label);
+}
+
 function showRelationships(relationships) {
   const list = node('div', 'status-relations');
   for (const [kind, label] of [['followers', '追蹤者'], ['following', '追蹤中']]) {
@@ -208,7 +236,7 @@ function showRelationships(relationships) {
       item.append(pairList([
         ['已封存／預期', `${formatNumber(snapshot.archived)} ／ ${formatNumber(snapshot.expected)}`],
         ['覆蓋率', Number.isFinite(ratio) ? percent.format(ratio) : '—'],
-        ['完整度', snapshot.completeness], ['最近觀測', formatJst(snapshot.observedAt)],
+        ['完整度', completenessBadge(snapshot.completeness)], ['最近觀測', formatJst(snapshot.observedAt)],
       ]));
     }
     list.append(item);
@@ -266,8 +294,10 @@ function accountCard(account, open, toggled) {
   }
   details.append(showRelationships(account.relationships));
   const links = node('div', 'status-account-links');
-  links.append(link('瀏覽封存', accountPath(account.platform, account.username)),
-    link('追蹤關係', accountPath(account.platform, account.username, { relationships: true })));
+  links.append(
+    link('瀏覽封存', accountPath(account.platform, account.username), 'status-account-link'),
+    link('追蹤關係', accountPath(account.platform, account.username, { relationships: true }), 'status-account-link'),
+  );
   card.append(details, links);
   return card;
 }
@@ -299,14 +329,14 @@ export async function renderPage({ container, signal }) {
   const accounts = node('section', 'status-accounts');
   accounts.append(node('h2', '', '監控帳號'));
   const accountFilters = node('div', 'status-account-filters');
-  const tabs = node('div', 'status-tabs');
+  const tabs = node('div', 'status-tabs status-platform-tabs');
   tabs.setAttribute('role', 'group');
   tabs.setAttribute('aria-label', '平台');
   const search = node('input', 'status-account-search');
   search.type = 'search';
   search.setAttribute('aria-label', '搜尋帳號');
   search.placeholder = '搜尋帳號';
-  const pills = node('div', 'status-tabs');
+  const pills = node('div', 'status-tabs status-filter-pills');
   pills.setAttribute('role', 'group');
   pills.setAttribute('aria-label', '狀態篩選');
   const accountList = node('div', 'status-account-list');
@@ -352,6 +382,7 @@ export async function renderPage({ container, signal }) {
     timestamp.textContent = `更新於 ${jstWithAge(generatedAt, Date.now())}`;
     warning.hidden = !summary.readErrors.length;
     warning.textContent = warning.hidden ? '' : `部分監控資料無法讀取 · ${summary.readErrors.join('、')}`;
+    banner.dataset.status = summary.overallStatus || 'healthy';
     banner.replaceChildren(statusBadge(summary.overallStatus, overallLabels[summary.overallStatus]), pairList([
       ['正常服務', `${formatNumber(summary.healthyServices)} ／ ${formatNumber(summary.totalServices)}`],
       ['受監控帳號', formatNumber(summary.totalAccounts)], ['未解除異常', formatNumber(summary.activeIssues)],
