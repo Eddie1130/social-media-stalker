@@ -33,6 +33,8 @@ const active = status => ['queued','working','importing','retry'].includes(statu
 const safeReason = error => /^[A-Z][A-Z0-9_]{1,90}$/.test(error?.message || '') ? error.message : 'X_OPERATION_FAILED';
 const circuitBreakerReason = reason => /^(X_ACCOUNT_SUSPECTED_BANNED|X_SEARCH_CIRCUIT_OPEN|X_UPSTREAM_BLOCKED)$/.test(reason || '');
 const recoverable = reason => /^(X_HTTP_(404|408|429|5\d\d)|X_NETWORK_ERROR|X_MEDIA_DOWNLOAD_INCOMPLETE|X_HISTORY_PROCESS_FAILED|X_HISTORY_TIMEOUT)$/.test(reason);
+const goneMediaError = item => item?.reason === 'X_HTTP_404' || item?.reason === 'X_HTTP_410';
+const onlyGoneMediaErrors = result => Array.isArray(result?.errors) && result.errors.length > 0 && result.errors.every(goneMediaError);
 const pythonScript = name => fileURLToPath(new URL('../../x_worker/' + name, import.meta.url));
 const poolCheckpoint = state => JSON.stringify({
   pool: state.pool && { active: state.pool.active, locked: state.pool.locked, available: state.pool.available,
@@ -631,13 +633,15 @@ export class XWatcher {
         try {
           const event=p.event||this.pendingStore.read(p.eventRef);
           const result=await this.archive.save(event);
+          const goneMedia = (p.attempts || 0) >= 1 && onlyGoneMediaErrors(result);
           const category = xArchiveCategory(event);
           if (category && /^[1-9]\d{0,24}$/.test(event.statusId)) {
             const coverage = this.coverageState(name);
             this.setArchiveCategory(coverage, event.statusId, result.errors?.length ? null : category);
             if (coverage.ready) a.coverage = { ...coverage.counts };
           }
-          if(result.errors?.length) throw Error('X_MEDIA_DOWNLOAD_INCOMPLETE');
+          if(result.errors?.length && !goneMedia) throw Error('X_MEDIA_DOWNLOAD_INCOMPLETE');
+          if(goneMedia) log('X_MEDIA_GONE', { username: name, statusId: event.statusId, kind: event.kind, errors: result.errors });
           if(p.recipients.length) {
             const quote = event.kind === 'quote' ? quotedPost(event.raw) : undefined;
             this.emit({type:'post',username:name,kind:event.kind,statusId:event.statusId,publishedAt:event.publishedAt,at:p.at,recipients:p.recipients,result,quote},`${name}:${key}:${p.at}`);

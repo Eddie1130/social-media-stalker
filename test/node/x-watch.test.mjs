@@ -774,3 +774,44 @@ test('X history circuit-breaker errors fail immediately without retry loops', as
   const notices = fs.readdirSync(eventsDir).map(name => JSON.parse(fs.readFileSync(path.join(eventsDir, name), 'utf8')));
   assert.ok(notices.some(n => n.type === 'notice' && n.text.includes('防封熔斷')));
 });
+
+test('archive drops permanently gone CDN 404/410 media after one retry and still delivers post', async t => {
+  const f = fixture(t), a = f.watcher.account('alice');
+  a.pending['post:2'] = {
+    event: { targetUsername: 'alice', statusId: '2', authorUsername: 'alice', kind: 'post', url: 'https://x.com/alice/status/2', text: 'hello', publishedAt: 1000, media: [] },
+    at: 1,
+    recipients: [{ userId: '100', generation: 'one' }],
+  };
+  f.archive.save = async () => ({ username: 'alice', kind: 'post', contentId: '2', url: 'https://x.com/alice/status/2', caption: 'hello', files: [], errors: [{ sourceId: '2', index: 1, reason: 'X_HTTP_404' }] });
+  await f.watcher.archivePending(1000);
+  assert.equal(a.pending['post:2'].attempts, 1);
+  assert.equal(events(f).length, 0);
+
+  f.archive.save = async () => ({ username: 'alice', kind: 'post', contentId: '2', url: 'https://x.com/alice/status/2', caption: 'hello', files: [], errors: [{ sourceId: '2', index: 1, reason: 'X_HTTP_410' }] });
+  await f.watcher.archivePending(301000);
+  assert.equal(a.pending['post:2'], undefined);
+  assert.ok(!a.archiveWarned);
+  const delivered = events(f);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].type, 'post');
+  assert.equal(delivered[0].statusId, '2');
+});
+
+test('archive keeps retrying when CDN 404 is mixed with transient media errors', async t => {
+  const f = fixture(t), a = f.watcher.account('alice');
+  a.pending['post:3'] = {
+    event: { targetUsername: 'alice', statusId: '3', authorUsername: 'alice', kind: 'post', url: 'https://x.com/alice/status/3', text: 'mixed', publishedAt: 1000, media: [] },
+    at: 1,
+    recipients: [],
+  };
+  f.archive.save = async () => ({
+    username: 'alice', kind: 'post', contentId: '3', url: 'https://x.com/alice/status/3', caption: 'mixed', files: [],
+    errors: [{ sourceId: '3', index: 1, reason: 'X_HTTP_404' }, { sourceId: '3', index: 2, reason: 'X_HTTP_503' }],
+  });
+  for (let i = 0; i < 3; i++) {
+    await f.watcher.archivePending(1000 + i * 300000);
+  }
+  assert.equal(a.pending['post:3'].attempts, 3);
+  assert.equal(a.pending['post:3'].failed, true);
+  assert.equal(events(f).filter(e => /封存失敗/.test(e.text)).length, 1);
+});
