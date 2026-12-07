@@ -4,10 +4,10 @@ import path from 'node:path';
 export class PressureController {
  constructor(){this.level=3;this.high=0;this.low=0;}
  observe({checkpointP95Ms=0,eventLoopP95Ms=0,oldestInteractiveMs=0}){
-  const high=checkpointP95Ms>500||eventLoopP95Ms>200||oldestInteractiveMs>1000;
-  const low=checkpointP95Ms<250&&eventLoopP95Ms<100&&oldestInteractiveMs<500;
+  const high=checkpointP95Ms>1000||eventLoopP95Ms>200||oldestInteractiveMs>1000;
+  const low=checkpointP95Ms<500&&eventLoopP95Ms<100&&oldestInteractiveMs<500;
   this.high=high?this.high+1:0;this.low=low?this.low+1:0;
-  if(this.high>=3){this.level=1;this.high=0;this.low=0;}
+  if(this.high>=3){this.level=Math.max(1,this.level-1);this.high=0;this.low=0;}
   else if(this.low>=6){this.level=Math.min(3,this.level+1);this.low=0;}
   return this.limits();
  }
