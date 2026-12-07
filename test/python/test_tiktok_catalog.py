@@ -922,6 +922,50 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(after["recipients"], before["recipients"])
         self.assertEqual(after["at"], before["at"])
 
+    def test_unresolved_permanent_media_loss_drops_after_six_repairs_and_resolves_alert(self):
+        self.fetch.return_value = self.page("repost", rows=[self.unresolved()])
+        self.catalog.poll("alice", "repost", self.settings)
+        self.fetch.return_value = {"version": 1, "items": [self.unresolved()]}
+        for i in range(6):
+            self.time += 3600001
+            self.catalog.repair(self.settings)
+            record = self.records()[0]
+            if i < 5:
+                self.assertEqual(record["status"], "unresolved")
+            else:
+                self.assertEqual(record["status"], "unavailable")
+                self.assertEqual(record["retryAt"], 0)
+                self.assertFalse(record.get("repairAlerted"))
+        self.catalog.health()
+        h = json.loads((self.catalog.folder / "health.json").read_text())
+        self.assertEqual(h["unresolved"], 0)
+        notices = [
+            json.loads(row[0])
+            for row in self.catalog.db.execute("SELECT data FROM outbox").fetchall()
+        ]
+        self.assertTrue(any(n.get("noticeKind") == "recovery" for n in notices))
+
+        # Subsequent poll with missing URL stays unavailable; valid URL revives it.
+        self.time += 300001
+        self.fetch.return_value = self.page("repost", rows=[self.unresolved()])
+        self.catalog.poll("alice", "repost", self.settings)
+        self.assertEqual(self.records()[0]["status"], "unavailable")
+        self.time += 300001
+        self.fetch.return_value = self.page("repost", rows=[self.row("2")])
+        self.catalog.poll("alice", "repost", self.settings)
+        self.assertEqual(self.records()[0]["status"], "pending")
+
+    def test_unresolved_transient_network_errors_keep_retrying_beyond_six_attempts(self):
+        self.fetch.return_value = self.page("repost", rows=[self.unresolved()])
+        self.catalog.poll("alice", "repost", self.settings)
+        self.fetch.side_effect = RuntimeError("TIKTOK_NETWORK_FAILED")
+        for _ in range(7):
+            self.time += 3600001
+            self.catalog.repair(self.settings)
+        record = self.records()[0]
+        self.assertEqual(record["status"], "unresolved")
+        self.assertEqual(record["failures"], 7)
+
     def test_new_account_media_is_local_and_cross_account_repost_deduplicates(self):
         import copy
 

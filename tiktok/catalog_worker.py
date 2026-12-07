@@ -671,7 +671,7 @@ class Catalog:
                             record["item"] = item
                             record["reason"] = item["unresolvedReason"]
                     else:
-                        if record["status"] == "unresolved":
+                        if record["status"] in ("unresolved", "unavailable"):
                             record.update(
                                 item=item,
                                 status="pending",
@@ -937,24 +937,61 @@ class Catalog:
                     return
                 record["failures"] += 1
                 reason = str(error)
-                record["reason"] = (
+                code = (
                     reason
                     if reason.startswith("TIKTOK_")
                     and reason.replace("_", "").isalnum()
                     else "TIKTOK_ITEM_REPAIR_FAILED"
                 )
-                record["retryAt"] = self.clock() + min(
-                    3600000, 30000 * 2 ** min(record["failures"], 6)
-                )
-                if not record.get("repairAlerted") and (record["failures"] >= 3 or needs_attention(error)):
-                    self.notice(
-                        record["username"],
-                        f"TikTok @{record['username']} 有一筆內容連續補查失敗，其餘內容會繼續封存。",
-                        self.target_recipients(settings, record["username"]),
-                        f"repair-error:{target}:{kind}:{iid}:{record['at']}",
-                        notice_key=f"repair:{target}:{kind}:{iid}", notice_kind="error",
+                record["reason"] = code
+                permanent_repair = (
+                    not needs_attention(error)
+                    and code
+                    in (
+                        "TIKTOK_VIDEO_URL_MISSING",
+                        "TIKTOK_ITEM_IDENTITY_OR_MEDIA_INVALID",
+                        "TIKTOK_ITEM_UNAVAILABLE",
+                        "TIKTOK_ITEM_PARSE_FAILED",
                     )
-                    record["repairAlerted"] = True
+                    and record["failures"] >= 6
+                )
+                if permanent_repair:
+                    record["status"] = "unavailable"
+                    record["retryAt"] = 0
+                    log_payload = {
+                        "event": "TIKTOK_UNRESOLVED_DROPPED",
+                        "username": record["username"],
+                        "kind": kind,
+                        "itemId": iid,
+                        "reason": code,
+                        "failures": record["failures"],
+                    }
+                    print(json.dumps(log_payload), flush=True)
+                    if record.pop("repairAlerted", False):
+                        self.notice(
+                            record["username"],
+                            f"TikTok @{record['username']} 待補查內容已確認無法取得媒體，已停止重試。",
+                            self.target_recipients(settings, record["username"]),
+                            f"repair-dropped:{target}:{kind}:{iid}:{record['at']}",
+                            notice_key=f"repair:{target}:{kind}:{iid}",
+                            notice_kind="recovery",
+                        )
+                else:
+                    record["retryAt"] = self.clock() + min(
+                        3600000, 30000 * 2 ** min(record["failures"], 6)
+                    )
+                    if not record.get("repairAlerted") and (
+                        record["failures"] >= 3 or needs_attention(error)
+                    ):
+                        self.notice(
+                            record["username"],
+                            f"TikTok @{record['username']} 有一筆內容連續補查失敗，其餘內容會繼續封存。",
+                            self.target_recipients(settings, record["username"]),
+                            f"repair-error:{target}:{kind}:{iid}:{record['at']}",
+                            notice_key=f"repair:{target}:{kind}:{iid}",
+                            notice_kind="error",
+                        )
+                        record["repairAlerted"] = True
             self.db.execute(
                 "UPDATE items SET data=? WHERE target=? AND kind=? AND id=?",
                 (json.dumps(record), target, kind, iid),

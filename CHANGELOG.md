@@ -4,9 +4,10 @@
 
 - **階梯式背壓降載與 HDD 友善門檻（`src/shared/archive-pressure.mjs`、`test/node/archive-pressure.test.mjs`）**：將 `PressureController` 降載曲線由原本直接跳降 `3 → 1` 改為階梯式 `3 → 2 → 1`，並將 `settings_commit`（`checkpointP95Ms`）門檻由 `> 500 ms`／`< 250 ms` 放寬為 `> 1,000 ms` 降載／`< 500 ms` 恢復，保留 `eventLoopP95Ms > 200 ms` 與 `oldestInteractiveMs > 1,000 ms` 的嚴格保護，避免 NAS 傳統硬碟一般背景寫入就把下載並行度長期釘死在 `1`。
 
-## 2026-12-07｜X 永久失效 CDN 媒體（404／410）停止無限重試
+## 2026-12-07｜X 與 TikTok 永久失效媒體停止無限重試
 
 - **X 媒體永久失效處理（`src/x/x-watch.mjs`、`test/node/x-watch.test.mjs`）**：當貼文本身仍存在但附帶媒體於 X CDN 回傳 `404`（`X_HTTP_404`）或 `410`（`X_HTTP_410`）時，在經 1 次重試（5 分鐘）確認非暫時性邊緣快取異常且剩餘失敗項目全屬永久失效後，不再拋出 `X_MEDIA_DOWNLOAD_INCOMPLETE` 卡住佇列與觸發封存告警，改為記錄 `X_MEDIA_GONE`、保留已封存的貼文文字與可用媒體、對即時訂閱者照常發出通知並移出 `pending` 佇列；若混有其他暫時性錯誤（如 `503`）則維持原有重試與告警機制。
+- **TikTok 待補查永久缺失媒體自動結案（`tiktok/catalog_worker.py`、`test/python/test_tiktok_catalog.py`）**：針對 `unresolved` 項目（如轉發內容原影片已被移除或設私密導致 `TIKTOK_VIDEO_URL_MISSING`／`TIKTOK_ITEM_IDENTITY_OR_MEDIA_INVALID` 等內容失效錯誤），於 `repair()` 連續補查失敗達 6 次且非網路／需人工介入錯誤時，自動標記為 `unavailable` 並停止無限重試（同時清除 `repairAlerted` 並發送恢復通知，讓待補查計數歸零）；若後續輪詢又取得有效媒體則會自動重新排入 `pending`。
 
 ## 2026-12-06｜X 防封機制補強：歷史／關係嚴格互斥、分級週期、熔斷與獨立代理綁定
 
