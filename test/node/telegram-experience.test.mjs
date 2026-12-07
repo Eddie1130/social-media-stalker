@@ -81,6 +81,12 @@ test('Telegram no-op edit and already deleted notice are acknowledged without hi
   assert.equal(await client.call('editMessageText', {}), true);
   description = 'Bad Request: message to delete not found';
   assert.equal(await client.call('deleteMessage', {}), true);
+  description = "Bad Request: message can't be deleted";
+  assert.equal(await client.call('deleteMessage', {}), true);
+  description = "Bad Request: message can't be deleted for everyone";
+  assert.equal(await client.call('deleteMessage', {}), true);
+  description = 'Bad Request: chat not found';
+  await assert.rejects(client.call('deleteMessage', {}), e => e.message === 'TELEGRAM_ERROR_400');
   description = 'Bad Request: message to edit not found';
   await assert.rejects(client.call('editMessageText', {}), e => e.messageUnavailable === true);
   description = 'Bad Request: chat not found';
@@ -222,6 +228,18 @@ test('one blocked fallback recipient never prevents another cleanup or the next 
   assert.equal(state.controlFallbackSent, undefined);
   await sendControlFallback(options);
   assert.ok(calls.some(([method, user]) => method === 'sendMessage' && user === '200'));
+});
+
+test('watchdog fallback cleanup drops messages that Telegram no longer allows deleting', async () => {
+  const { clearControlFallback } = await import('../../src/telegram/telegram-fallback.mjs');
+  const state = { controlFallbackSent: { 100: true }, controlFallbackMessages: { 100: [10, 11] } };
+  const descriptions = ["Bad Request: message can't be deleted for everyone", 'Bad Request: message to delete not found'];
+  const options = {
+    state, token: 'test', signal: new AbortController().signal, persist() {}, log() {},
+    fetchImpl: async () => ({ ok: false, status: 400, json: async () => ({ ok: false, error_code: 400, description: descriptions.shift() }) }),
+  };
+  assert.equal(await clearControlFallback(options), true);
+  assert.deepEqual(state.controlFallbackMessages, {});
 });
 
 test('typed account input continues the existing prompt instead of sending another menu', async t => {

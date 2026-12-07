@@ -332,18 +332,20 @@ class Snapshot:
             raise ValueError("ARCHIVE_HISTORY_MISSING")
         if db_file.exists():
             ready = []
-            with closing(sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True)) as db:
+            with closing(sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True, timeout=15.0)) as db:
+                db.execute("PRAGMA busy_timeout=15000")
                 db.execute("PRAGMA temp_store=MEMORY")
-                for row_id, raw in db.execute(TIKTOK_ACCOUNT_ROWS, (self.name,)):
-                    record = json.loads(raw)
-                    folders.add(folder_name(record["folder"]))
-                    if record.get("status") != "ready":
-                        continue
-                    item = record["item"]
-                    ready.append((row_id, {"kind": record["kind"], "id": item.get("id"),
-                                           "caption": item.get("caption", ""), "publishedAt": item.get("publishedAt"),
-                                           "url": public_url(item.get("url"), "tt") or f"https://www.tiktok.com/@{item.get('author', self.name)}/video/{item.get('id', '')}",
-                                           "files": record.get("files", [])}))
+                rows = db.execute(TIKTOK_ACCOUNT_ROWS, (self.name,)).fetchall()
+            for row_id, raw in rows:
+                record = json.loads(raw)
+                folders.add(folder_name(record["folder"]))
+                if record.get("status") != "ready":
+                    continue
+                item = record["item"]
+                ready.append((row_id, {"kind": record["kind"], "id": item.get("id"),
+                                       "caption": item.get("caption", ""), "publishedAt": item.get("publishedAt"),
+                                       "url": public_url(item.get("url"), "tt") or f"https://www.tiktok.com/@{item.get('author', self.name)}/video/{item.get('id', '')}",
+                                       "files": record.get("files", [])}))
             # Preserve insertion order without sorting the raw JSON in SQLite.
             self.records.extend(record for _, record in sorted(ready, key=lambda row: row[0]))
         self.account_roots = ["tiktok/" + folder_name(folder) for folder in sorted(folders)]

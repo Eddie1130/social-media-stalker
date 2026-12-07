@@ -321,7 +321,8 @@ def restore_stream_state(root, keys, now, wall_now):
     due_map = {}
     attempts_map = {}
     recent_map = {}
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15.0)) as db:
+        db.execute("PRAGMA busy_timeout=15000")
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         if "tiktok_scan_schedule" in tables:
             for name, kind, deadline, streak, stamps in db.execute(

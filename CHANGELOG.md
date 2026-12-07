@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-07｜Telegram 過期通知刪除防卡死與 TikTok Catalog 唯讀 SQLite 鎖爭用緩解
+
+- **Telegram 超過 48 小時通知刪除防無限重試（`src/telegram/telegram-client.mjs`、`src/telegram/telegram-fallback.mjs`、`test/node/telegram-experience.test.mjs`）**：將 `deleteMessage` 遇 `400 Bad Request: message can't be deleted`（含 `message can't be deleted for everyone`）比照 `message to delete not found` 視為終態完成，避免 `recovery` 恢復通知或 watchdog fallback 清理超過 48 小時之舊告警訊息時每 30 秒無限重試、持續寫盤並推高 `api_http` 錯誤次數。
+- **TikTok Catalog 與追蹤關係唯讀 SQLite 鎖爭用緩解（`export_service/snapshot.py`、`tiktok/catalog_relationships.py`、`shared/relationship_export.py`）**：維持 `catalog.sqlite` 原有 5 秒寫入 timeout 與相容 `:ro` bind mount 之 rollback journal 模式，將唯讀讀取端 `busy_timeout` 調高至 `15,000 ms`，並將 `export_service/snapshot.py` 讀取 TikTok 紀錄改為 `fetchall()` 後立即關閉連線再於連線外解析 JSON，大幅縮短 SHARED 鎖持有時間以降低 `archive-viewer`／`archive-export` 與 `tiktok-catalog` 之間的 `SQLITE_BUSY` 衝突。
+
 ## 2026-12-07｜NAS I/O 背壓改為階梯式降載與放寬磁碟寫入門檻
 
 - **階梯式背壓降載與 HDD 友善門檻（`src/shared/archive-pressure.mjs`、`test/node/archive-pressure.test.mjs`）**：將 `PressureController` 降載曲線由原本直接跳降 `3 → 1` 改為階梯式 `3 → 2 → 1`，並將 `settings_commit`（`checkpointP95Ms`）門檻由 `> 500 ms`／`< 250 ms` 放寬為 `> 1,000 ms` 降載／`< 500 ms` 恢復，保留 `eventLoopP95Ms > 200 ms` 與 `oldestInteractiveMs > 1,000 ms` 的嚴格保護，避免 NAS 傳統硬碟一般背景寫入就把下載並行度長期釘死在 `1`。

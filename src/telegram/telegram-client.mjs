@@ -92,7 +92,7 @@ export class TelegramClient {
       if (Number.isFinite(retry) && retry > 0) { this.rate.retryAt = Date.now() + retry * 1000; atomic(this.file, this.rate); }
       const error = Error(`TELEGRAM_ERROR_${Number.isInteger(data.error_code) ? data.error_code : response.status}`);
       if (data.error_code === 400 && /message to edit not found|message can't be edited/.test(data.description || '')) error.messageUnavailable = true;
-      if (method === 'deleteMessage' && data.error_code === 400 && /message to delete not found/.test(data.description || '')) return true;
+      if (method === 'deleteMessage' && data.error_code === 400 && /message to delete not found|message can't be deleted/.test(data.description || '')) return true;
       throw error;
     }
     return data.result;

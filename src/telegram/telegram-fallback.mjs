@@ -67,7 +67,7 @@ export async function clearControlFallback({ state, token, signal, persist, fetc
       } catch {
         state.controlFallbackCleanupRetry[id] = Date.now() + 60000; persist(); ok = false; break;
       }
-      if (!(response.ok && data.ok === true) && !(data.error_code === 400 && /message to delete not found/.test(data.description || ''))) {
+      if (!(response.ok && data.ok === true) && !(data.error_code === 400 && /message to delete not found|message can't be deleted/.test(data.description || ''))) {
         const retry = Number(data.parameters?.retry_after);
         if (data.error_code === 429 || response.status === 429) {
           state.controlFallbackRetryAt = Date.now() + Math.max(60, Number.isFinite(retry) ? retry : 60) * 1000;
