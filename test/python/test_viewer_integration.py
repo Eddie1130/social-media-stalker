@@ -108,6 +108,33 @@ class ViewerIntegrationTest(unittest.TestCase):
                 self.response(conn, path, status=401, headers={"Host": host, "Cf-Access-Jwt-Assertion": "bad"})
                 self.response(conn, path, status=403, headers={"Host": "invalid.example.com"})
 
+    def test_index_refresh_retries_short_interval_while_not_ready(self):
+        server = build_server(
+            env={**self.env, "ARCHIVE_VIEWER_INDEX_INTERVAL_SECONDS": "900"},
+            address=("127.0.0.1", 0),
+            attach_extensions=False,
+        )
+        self.addCleanup(server.server_close)
+        waits = []
+        outcomes = [False, True]
+
+        def fake_refresh():
+            ok = outcomes.pop(0)
+            if ok:
+                server.index.current = object()
+            return ok
+
+        def fake_wait(seconds):
+            waits.append(seconds)
+            if len(waits) >= 2:
+                server._stop_index.set()
+            return server._stop_index.is_set()
+
+        server.index.refresh = fake_refresh
+        server._stop_index.wait = fake_wait
+        server._refresh()
+        self.assertEqual(waits, [15, 900])
+
 
 if __name__ == "__main__":
     unittest.main()

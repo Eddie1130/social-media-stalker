@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-07｜修正 Archive Viewer 健康檢查遭頭像 SQLite 鎖阻塞與索引失敗重試過久
+
+- **無鎖讀取頭像封存健康摘要（`viewer/avatar_store.py`、`test/python/test_viewer_avatar_store.py`）**：將 `AvatarSQLiteArchive.health()` 改為直接讀取原子替換的 `self.summary` 快照而不搶佔 `self.lock`，避免背景執行全表統計或 SQLite `commit()` 時阻塞 `/health` 導致 Docker healthcheck 逾時（`TimeoutError`／`5s`）。
+- **縮短初始未就緒時的索引重試間隔（`viewer/server.py`、`test/python/test_viewer_integration.py`）**：`ViewerServer._refresh()` 於初始索引尚未建立（`index.current is None`）且 `refresh()` 失敗（如遇 `SQLITE_BUSY`）時，改以 `min(interval, 15)` 秒快速重試而非直接等待完整 `interval`（300–900 秒），讓容器能迅速恢復 `ready: true` 與 `healthy`。
+
 ## 2026-12-07｜修正 Archive Viewer X 頭像／橫幅紀錄與 Lightbox 圖片放大至全螢幕
 
 - **修正 X 頭像紀錄與橫幅紀錄縮圖溢出至全螢幕（`viewer/web/styles/x.css`）**：為 `.x-avatar-tile` 與 `.x-header-tile` 補上 `position: relative;`，修正其內層 `.archive-thumbnail`（`position: absolute; inset: 0;`）因找不到定位父層而直接向視口擴張覆蓋全螢幕的問題。

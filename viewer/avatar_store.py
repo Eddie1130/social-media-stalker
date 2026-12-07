@@ -162,8 +162,9 @@ class AvatarSQLiteArchive:
                     self.conn = None
 
     def health(self):
-        with self.lock:
-            return {**self.summary, "byPlatform": dict(self.summary["byPlatform"])}
+        # Read the atomically replaced summary snapshot without blocking /health on background SQLite I/O.
+        summary = self.summary
+        return {**summary, "byPlatform": dict(summary["byPlatform"])}
 
     def _refresh_summary(self, synced_at_ms=None):
         with self.lock:

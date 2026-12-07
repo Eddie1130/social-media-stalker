@@ -253,8 +253,10 @@ class ViewerServer(ThreadingHTTPServer):
 
     def _refresh(self):
         while not self._stop_index.is_set():
-            self.index.refresh()
-            self._stop_index.wait(self.interval)
+            ok = self.index.refresh()
+            # Retry quickly while initial startup index is not yet ready so Docker healthchecks recover promptly.
+            wait_seconds = self.interval if (ok or self.index.current is not None) else min(self.interval, 15)
+            self._stop_index.wait(wait_seconds)
 
     def server_close(self):
         self._stop_index.set()

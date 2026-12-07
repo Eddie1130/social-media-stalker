@@ -194,3 +194,27 @@ class ViewerAvatarStoreTest(TestCase):
         (link_dir / "avatars.sqlite3").symlink_to(self.cache / "avatars.sqlite3")
         with self.assertRaises(OSError):
             AvatarSQLiteArchive(link_dir / "avatars.sqlite3", self.downloads, background=False)
+
+    def test_health_reads_summary_without_waiting_on_lock(self):
+        import threading
+
+        store = AvatarSQLiteArchive(self.cache / "avatars.sqlite3", self.downloads, background=False)
+        self.addCleanup(store.close)
+        locked = threading.Event()
+        release = threading.Event()
+
+        def hold_lock():
+            with store.lock:
+                locked.set()
+                release.wait(timeout=5)
+
+        holder = threading.Thread(target=hold_lock, daemon=True)
+        holder.start()
+        self.assertTrue(locked.wait(timeout=2))
+        try:
+            health = store.health()
+            self.assertEqual(health["mode"], "sqlite")
+            self.assertEqual(health["files"], 0)
+        finally:
+            release.set()
+            holder.join(timeout=2)
