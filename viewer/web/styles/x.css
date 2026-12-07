@@ -175,6 +175,7 @@
   padding: 12px;
 }
 .x-avatar-tile {
+  position: relative;
   display: block;
   width: 100%;
   aspect-ratio: 1;
@@ -196,6 +197,7 @@
   padding: 12px;
 }
 .x-header-tile {
+  position: relative;
   display: block;
   width: 100%;
   aspect-ratio: 3 / 1;

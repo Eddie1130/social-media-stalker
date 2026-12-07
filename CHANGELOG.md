@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-07｜修正 Archive Viewer X 頭像／橫幅紀錄與 Lightbox 圖片放大至全螢幕
+
+- **修正 X 頭像紀錄與橫幅紀錄縮圖溢出至全螢幕（`viewer/web/styles/x.css`）**：為 `.x-avatar-tile` 與 `.x-header-tile` 補上 `position: relative;`，修正其內層 `.archive-thumbnail`（`position: absolute; inset: 0;`）因找不到定位父層而直接向視口擴張覆蓋全螢幕的問題。
+- **修正 Lightbox 圖片與影片尺寸規則（`viewer/web/styles/base.css`）**：將 `.lightbox-stage img, .lightbox-stage video` 由 `width: 100%` 改為 `width: auto; height: auto; max-width: 100%; max-height: 100%;`，並為 `.lightbox-stage` 補上 `min-width: 0; min-height: 0;` 與內距留白，避免點開圖片開啟 Lightbox 時，將原尺寸較小的頭像或橫幅強制拉伸放大至全螢幕。
+
 ## 2026-12-07｜Telegram 過期通知刪除防卡死與 TikTok Catalog 唯讀 SQLite 鎖爭用緩解
 
 - **Telegram 超過 48 小時通知刪除防無限重試（`src/telegram/telegram-client.mjs`、`src/telegram/telegram-fallback.mjs`、`test/node/telegram-experience.test.mjs`）**：將 `deleteMessage` 遇 `400 Bad Request: message can't be deleted`（含 `message can't be deleted for everyone`）比照 `message to delete not found` 視為終態完成，避免 `recovery` 恢復通知或 watchdog fallback 清理超過 48 小時之舊告警訊息時每 30 秒無限重試、持續寫盤並推高 `api_http` 錯誤次數。
