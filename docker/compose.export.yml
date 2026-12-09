@@ -6,6 +6,8 @@ services:
       dockerfile: docker/Dockerfile.export
     init: true
     cap_drop: [ALL]
+    # Source and export directories mix worker-owned 0600 files and host-owned 0700 dirs.
+    cap_add: [DAC_OVERRIDE]
     security_opt: [no-new-privileges:true]
     mem_limit: ${ARCHIVE_EXPORT_MEMORY_LIMIT:-256m}
     environment:
