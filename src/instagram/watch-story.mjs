@@ -1,11 +1,10 @@
-import fs from 'node:fs';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
+import { atomic } from '../shared/error-monitor.mjs';
 import { checkpointRequired } from './targets.mjs';
 
 export function save(file, state) {
-  fs.writeFileSync(file + '.tmp', JSON.stringify(state), { mode: 0o600 });
-  fs.renameSync(file + '.tmp', file);
+  atomic(file, state);
 }
 
 export function fetchStories(script, onChild = () => {}, timeoutMs = 120000, env = process.env) {

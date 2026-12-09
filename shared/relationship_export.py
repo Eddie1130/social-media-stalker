@@ -26,10 +26,14 @@ CSV_FIELDS = (
 
 def open_database(database):
     db = sqlite3.connect(Path(database).absolute().as_uri() + "?mode=ro", uri=True, timeout=15)
-    db.execute("PRAGMA busy_timeout=15000")
-    # Read-only containers have no scratch filesystem for transient query sorts.
-    db.execute("PRAGMA temp_store=MEMORY")
-    db.row_factory = sqlite3.Row
+    try:
+        db.execute("PRAGMA busy_timeout=15000")
+        # Read-only containers have no scratch filesystem for transient query sorts.
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.row_factory = sqlite3.Row
+    except BaseException:
+        db.close()
+        raise
     return db
 
 

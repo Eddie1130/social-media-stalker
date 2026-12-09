@@ -40,7 +40,7 @@ export function tikTokCallback(user, data, now, overview) {
   return panel('選單已過期。');
 }
 export function tikTokMessage(user, text, now) {
-  const name = text.replace(/^\/ttadd\s+/, '').replace(/^@/, '').trim().toLowerCase();
+  const name = text.replace(/^\/ttadd(?:@[A-Za-z0-9_]+)?\s+/i, '').replace(/^@/, '').trim().toLowerCase();
   if (!tikTokName(name)) return panel('帳號格式不正確，請輸入 TikTok 使用者名稱。');
   user.tiktokTargets ||= {};
   if (!subFor(user, name)) Object.defineProperty(user.tiktokTargets, name, { value: { ...tikTokSubscription(now), monitorOnly: true }, enumerable: true, writable: true, configurable: true });

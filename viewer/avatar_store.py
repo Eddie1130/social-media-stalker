@@ -1,7 +1,7 @@
 """Optional SQLite-backed local avatar archive across Instagram, X, and TikTok."""
 
 from collections import OrderedDict
-from contextlib import closing
+from contextlib import closing, suppress
 import hashlib
 import json
 import os
@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS avatar_failures (
     permanent INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (platform, account_id)
 );
+CREATE INDEX IF NOT EXISTS idx_avatars_platform_size ON avatars(platform, size);
 """
 
 
@@ -227,6 +228,35 @@ class AvatarSQLiteArchive:
         if commit:
             self.conn.commit()
 
+    def _rollback(self):
+        if self.conn is not None and self.conn.in_transaction:
+            with suppress(sqlite3.Error):
+                self.conn.rollback()
+
+    def _flush_batch(self, batch):
+        if not batch:
+            return 0, 0, True
+        flushed_saved = 0
+        flushed_failed = 0
+        with self.lock:
+            if self.conn is None:
+                return 0, 0, False
+            try:
+                for entry in batch:
+                    if entry[0] == "ok":
+                        _, platform, member_id, data, suffix, url, stamp = entry
+                        self._upsert_avatar(platform, member_id, data, suffix, url, stamp, commit=False)
+                        flushed_saved += 1
+                    else:
+                        _, platform, member_id, url, expired, stamp = entry
+                        self._record_failure(platform, member_id, url, expired, stamp, commit=False)
+                        flushed_failed += 1
+                self.conn.commit()
+                return flushed_saved, flushed_failed, True
+            except sqlite3.Error:
+                self._rollback()
+                return 0, 0, False
+
     def get(self, platform, identifier, source, refresh):
         if platform not in HOSTS:
             raise ValueError("AVATAR_PLATFORM_INVALID")
@@ -256,12 +286,12 @@ class AvatarSQLiteArchive:
                     try:
                         self._upsert_avatar(platform, identifier, result[0], result[1], used_url, now_s)
                     except sqlite3.Error:
-                        pass
+                        self._rollback()
                 else:
                     try:
                         self._record_failure(platform, identifier, used_url, expired, now_s)
                     except sqlite3.Error:
-                        pass
+                        self._rollback()
                     self.negative[key] = time.monotonic() + 60
                     if len(self.negative) > 4096:
                         self.negative.popitem(last=False)
@@ -337,43 +367,35 @@ class AvatarSQLiteArchive:
             budget = min(remaining, max(per_platform, (remaining + platforms_left - 1) // platforms_left))
             candidates = self._collect_candidates(platform, budget, now_s)
             transient_streak = 0
-            pending_writes = 0
+            pending_batch = []
             for member_id, url in candidates:
                 if self.stop.is_set() or remaining <= 0:
                     break
                 remaining -= 1
                 result, expired = self._download(platform, url)
                 stamp = int(time.time() if now is None else now_s)
-                with self.lock:
-                    if self.conn is None:
-                        break
-                    try:
-                        if result:
-                            self._upsert_avatar(platform, member_id, result[0], result[1], url, stamp, commit=False)
-                            saved += 1
-                            transient_streak = 0
-                        else:
-                            self._record_failure(platform, member_id, url, expired, stamp, commit=False)
-                            failed += 1
-                            transient_streak = 0 if expired else transient_streak + 1
-                        pending_writes += 1
-                        if pending_writes >= COMMIT_BATCH:
-                            self.conn.commit()
-                            pending_writes = 0
-                    except sqlite3.Error:
-                        pending_writes = 0
+                if result:
+                    pending_batch.append(("ok", platform, member_id, result[0], result[1], url, stamp))
+                    transient_streak = 0
+                else:
+                    pending_batch.append(("fail", platform, member_id, url, expired, stamp))
+                    transient_streak = 0 if expired else transient_streak + 1
+                if len(pending_batch) >= COMMIT_BATCH:
+                    batch_saved, batch_failed, ok = self._flush_batch(pending_batch)
+                    pending_batch.clear()
+                    saved += batch_saved
+                    failed += batch_failed
+                    if not ok:
                         break
                 if transient_streak >= MAX_CONSECUTIVE_TRANSIENT_ERRORS:
                     break
                 if self.delay_ms > 0 and not self.stop.is_set() and remaining > 0:
                     self.stop.wait(self.delay_ms / 1000.0)
-            if pending_writes:
-                with self.lock:
-                    if self.conn is not None:
-                        try:
-                            self.conn.commit()
-                        except sqlite3.Error:
-                            pass
+            if pending_batch:
+                batch_saved, batch_failed, _ = self._flush_batch(pending_batch)
+                pending_batch.clear()
+                saved += batch_saved
+                failed += batch_failed
         self._refresh_summary(int((time.time() if now is None else now_s) * 1000))
         return {"saved": saved, "failed": failed}
 

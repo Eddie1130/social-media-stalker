@@ -1,10 +1,20 @@
 import { fork } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
-import {fileURLToPath} from 'node:url';
-import { openAsBlob } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import fsSync, { openAsBlob } from 'node:fs';
 import path from 'node:path';
 const methods=new Set(['sendMessage','sendPhoto','sendVideo','sendDocument','sendMediaGroup','deleteMessage','editMessageText']);
+export function cleanupStaleUploads(dir){
+ const spoolRoot=path.join(dir,'.broker-upload');
+ try{
+  if(fsSync.lstatSync(spoolRoot).isSymbolicLink())return;
+  for(const entry of fsSync.readdirSync(spoolRoot,{withFileTypes:true})){
+   if(entry.isSymbolicLink()||!entry.isDirectory())continue;
+   fsSync.rmSync(path.join(spoolRoot,entry.name),{recursive:true,force:true});
+  }
+ }catch{}
+}
 export function eligibilityFingerprint(settings,id){return createHash('sha256').update(JSON.stringify([settings.ownerId,settings.allowedIds.includes(id),settings.users[id]])).digest('hex');}
 export function validateBrokerRequest(request,settings){
  if(!methods.has(request.method)||!request.body||!settings.allowedIds.includes(String(request.body.chat_id))||JSON.stringify(request.body).length>2*1024*1024)throw Error('TELEGRAM_BROKER_REQUEST_INVALID');
@@ -12,7 +22,7 @@ export function validateBrokerRequest(request,settings){
 }
 export async function validateBrokerFiles(body,roots){
  const links=[];
- const walk=(value,key='')=>{if(typeof value==='string'&&['video','photo','document','thumbnail','media'].includes(key)&&value.startsWith('file:'))links.push(value);else if(Array.isArray(value))value.forEach(x=>walk(x,key));else if(value&&typeof value==='object')Object.entries(value).forEach(([k,v])=>walk(v,k));};
+ const walk=(value,key='')=>{if(typeof value==='string'&&['video','photo','document','thumbnail','cover','media'].includes(key)&&/^file:/i.test(value))links.push(value);else if(Array.isArray(value))value.forEach(x=>walk(x,key));else if(value&&typeof value==='object')Object.entries(value).forEach(([k,v])=>walk(v,k));};
  walk(body);if(links.length>32)throw Error('TELEGRAM_BROKER_REQUEST_INVALID');
  const allowed=await Promise.all(roots.map(async root=>{try{return await fs.realpath(root);}catch{return null;}}));
  for(const link of links){const file=await fs.realpath(fileURLToPath(link));if(!allowed.some(root=>root&&file.startsWith(root+path.sep))||!(await fs.stat(file)).isFile())throw Error('TELEGRAM_BROKER_REQUEST_INVALID');}
@@ -26,6 +36,7 @@ export function deliveryWorkerEnv(env,baseUrl){
 export class DeliveryBroker {
  constructor({client,settings,env=process.env,child,log=()=>{}}){
   Object.assign(this,{client,settings,env,log});this.requests=new Map();this.stopping=false;this.revision=0;this.health={telegramOk:true,ready:false};
+  cleanupStaleUploads(env.IG_CONTROL_DIR||'/app/control');
   const workerEnv=deliveryWorkerEnv(env,client.baseUrl);
   this.spawn=()=>fork(new URL('./telegram-delivery-worker.mjs',import.meta.url),[],{env:workerEnv,stdio:['ignore','inherit','inherit','ipc']});
   this.child=child||this.spawn();
@@ -34,7 +45,7 @@ export class DeliveryBroker {
  }
  attach(){
   this.child.on('message',m=>{void this.message(m).catch(()=>this.log('TELEGRAM_WORKER_PROTOCOL_FAILED',{reason:'WORKER_PROTOCOL_ERROR'}));});
-  this.child.on('exit',()=>{this.health={telegramOk:false,ready:false};for(const job of this.requests.values())job.reject?.(Error('TELEGRAM_NETWORK_OR_RESPONSE_ERROR'));this.requests.clear();if(!this.stopping){this.log('TELEGRAM_WORKER_RESTART',{reason:'WORKER_EXIT'});this.restartTimer=setTimeout(()=>{if(!this.stopping){this.child=this.spawn();this.attach();this.update(this.settings());}},3000);}});
+  this.child.on('exit',()=>{this.health={telegramOk:false,ready:false};for(const job of this.requests.values())job.reject?.(Error('TELEGRAM_NETWORK_OR_RESPONSE_ERROR'));this.requests.clear();if(!this.stopping){this.log('TELEGRAM_WORKER_RESTART',{reason:'WORKER_EXIT'});this.restartTimer=setTimeout(()=>{if(!this.stopping){cleanupStaleUploads(this.env.IG_CONTROL_DIR||'/app/control');this.child=this.spawn();this.attach();this.update(this.settings());}},3000);}});
  }
  send(message){if(this.child.connected!==false)this.child.send(message,()=>{});}
  update(settings){this.revision++;this.send({type:'settings',revision:this.revision,settings,config:{baseUrl:this.client.baseUrl,dir:this.env.IG_CONTROL_DIR||'/app/control',stateDir:this.env.IG_STATE_DIR||'/app/state',root:this.env.IG_ARCHIVE_DIR||'/downloads',watchdogDir:this.env.IG_WATCHDOG_DIR||'/app/watchdog-state',xEnabled:this.env.X_ENABLED!=='0'}});}
@@ -74,7 +85,7 @@ export class DeliveryBroker {
    }});
    this.send({type:'result',requestId:m.requestId,result});
   }catch(error){
-   const message=/^(?:TELEGRAM_(?:ERROR_\d+|NETWORK_OR_RESPONSE_ERROR|RETRY_WAIT|STOPPING)|X_DELIVERY_CANCELLED|MANUAL_DELIVERY_CANCELLED)$/.test(error.message)?error.message:'TELEGRAM_BROKER_REQUEST_INVALID';
+   const message=/^(?:TELEGRAM_(?:ERROR_\d+|NETWORK_OR_RESPONSE_ERROR|RETRY_WAIT|STOPPING|DELIVERY_CANCELLED)|X_DELIVERY_CANCELLED)$/.test(error.message)?error.message:'TELEGRAM_BROKER_REQUEST_INVALID';
    this.send({type:'result',requestId:m.requestId,error:message,retryAt:this.client.rate?.retryAt||0,messageUnavailable:!!error.messageUnavailable});
   }finally{this.requests.delete(m.requestId);}
  }

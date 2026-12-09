@@ -1,66 +1,40 @@
 #!/usr/bin/env python3
-"""Extract media from an x_archive.py archive and build extract.md.
+"""Render extract.md from an x_archive.py JSONL export and media_manifest.json.
 
-Input directory example:
-    x_archive_someuser/
-        someuser_posts.jsonl
-        someuser_archive.sqlite
-
-Output:
-    x_archive_someuser/
-        media/
-            20240831_143022_<postid>_p01.jpg
-            20240831_143022_<postid>_p02.mp4
-            ...
-        extract.md
-        media_manifest.json
-
-The extractor downloads:
-- media attached directly to the archived post
-- media embedded in quoted posts
-- media embedded in retweeted posts
-
-It chooses the highest-bitrate MP4 video variant available, retries transient
-HTTP failures, skips already-downloaded files, and can be rerun safely.
+This script is strictly render-only: media downloads are owned by the Node
+worker (`src/x/x-archive.mjs`). JSONL records are streamed without loading the
+full archive into memory, and `extract.md` is written atomically via a temporary
+file and `os.replace()`.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from datetime import datetime
 import json
-import mimetypes
 import os
+from pathlib import Path
 import re
 import sys
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from datetime import datetime
-from pathlib import Path
 from typing import Any
-
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/152.0.0.0 Safari/537.36"
-)
+import uuid
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Download archived X media and generate extract.md"
+        description="Render extract.md from archived X JSONL and media_manifest.json"
     )
     p.add_argument("archive_dir", help="e.g. x_archive_someuser")
     p.add_argument(
         "--jsonl",
         help="Input *_posts.jsonl; auto-detected when omitted",
     )
-    p.add_argument("--timeout", type=float, default=45.0)
-    p.add_argument("--retries", type=int, default=4)
-    p.add_argument("--delay", type=float, default=0.2)
-    p.add_argument("--overwrite", action="store_true")
-    p.add_argument("--render-only", action="store_true", help="Render Markdown from the existing common media_manifest.json without downloads")
+    p.add_argument(
+        "--render-only",
+        action="store_true",
+        help="Kept for CLI compatibility; rendering never performs network downloads",
+    )
     return p.parse_args()
 
 
@@ -76,21 +50,19 @@ def detect_jsonl(archive_dir: Path) -> Path:
     return files[0]
 
 
-def load_jsonl(path: Path) -> list[dict]:
-    posts: list[dict] = []
-    with path.open("r", encoding="utf-8") as f:
-        for line_no, line in enumerate(f, 1):
+def iter_jsonl(path: Path) -> Iterator[dict]:
+    with path.open("r", encoding="utf-8") as stream:
+        for line_no, line in enumerate(stream, 1):
             line = line.strip()
             if not line:
                 continue
             try:
                 obj = json.loads(line)
-            except json.JSONDecodeError as e:
-                print(f"WARN line {line_no}: invalid JSON: {e}", file=sys.stderr)
+            except json.JSONDecodeError as error:
+                print(f"WARN line {line_no}: invalid JSON: {error}", file=sys.stderr)
                 continue
             if isinstance(obj, dict):
-                posts.append(obj)
-    return posts
+                yield obj
 
 
 def parse_dt(value: str | None) -> datetime | None:
@@ -104,34 +76,49 @@ def parse_dt(value: str | None) -> datetime | None:
         return None
 
 
-def filename_prefix(post: dict) -> str:
-    dt = parse_dt(post.get("date"))
-    timestamp = dt.strftime("%Y%m%d_%H%M%S") if dt else "unknown_date"
-    post_id = re.sub(r"[^0-9A-Za-z_-]+", "_", str(post.get("id") or "unknown"))
-    return f"{timestamp}_{post_id}"
+def _is_playlist_url(url: str) -> bool:
+    return bool(re.search(r"\.m3u8(?:\?|$)", url, re.IGNORECASE))
+
+
+def _is_mp4_variant(url: str, content_type: str | None) -> bool:
+    ctype = (content_type or "").lower()
+    if "mp4" in ctype:
+        return True
+    return bool(re.search(r"\.mp4(?:\?|$)", url, re.IGNORECASE))
 
 
 def choose_video_url(video: dict) -> str | None:
-    if video.get("best_url"):
-        return str(video["best_url"])
-
-    variants = []
-    for v in video.get("variants") or []:
-        if not isinstance(v, dict) or not v.get("url"):
+    """Prefer highest-bitrate MP4 variants and never fall back to HLS playlists."""
+    mp4_variants: list[tuple[int, str]] = []
+    other_variants: list[tuple[int, str]] = []
+    for variant in video.get("variants") or []:
+        if not isinstance(variant, dict):
             continue
-        ctype = str(v.get("content_type") or "").lower()
-        bitrate = v.get("bitrate")
-        variants.append(
-            (
-                1 if "mp4" in ctype else 0,
-                bitrate if isinstance(bitrate, int) else -1,
-                str(v["url"]),
-            )
-        )
-    if not variants:
-        return None
-    variants.sort(reverse=True)
-    return variants[0][2]
+        raw_url = variant.get("url")
+        if not isinstance(raw_url, str) or not raw_url or _is_playlist_url(raw_url):
+            continue
+        ctype = variant.get("content_type") or variant.get("contentType")
+        bitrate = variant.get("bitrate")
+        score = bitrate if isinstance(bitrate, int) else -1
+        if _is_mp4_variant(raw_url, str(ctype or "")):
+            mp4_variants.append((score, raw_url))
+        else:
+            other_variants.append((score, raw_url))
+
+    if mp4_variants:
+        mp4_variants.sort(key=lambda item: item[0], reverse=True)
+        return mp4_variants[0][1]
+
+    for field in ("best_url", "video_url", "url"):
+        candidate = video.get(field)
+        if isinstance(candidate, str) and candidate and not _is_playlist_url(candidate):
+            if _is_mp4_variant(candidate, None) or not other_variants:
+                return candidate
+
+    if other_variants:
+        other_variants.sort(key=lambda item: item[0], reverse=True)
+        return other_variants[0][1]
+    return None
 
 
 def collect_media_block(media: Any, origin: str, out: list[dict], seen: set[str]) -> None:
@@ -155,7 +142,7 @@ def collect_media_block(media: Any, origin: str, out: list[dict], seen: set[str]
         if not isinstance(gif, dict):
             continue
         url = gif.get("video_url")
-        if url and url not in seen:
+        if url and not _is_playlist_url(str(url)) and url not in seen:
             seen.add(url)
             out.append({"url": str(url), "kind": "gif", "origin": origin})
 
@@ -175,60 +162,6 @@ def collect_post_media(post: dict) -> list[dict]:
         collect_media_block(retweeted.get("media"), "retweeted", out, seen)
 
     return out
-
-
-def extension_for(url: str, kind: str) -> str:
-    suffix = Path(urllib.parse.urlparse(url).path).suffix.lower()
-    known = {
-        ".jpg", ".jpeg", ".png", ".webp", ".gif",
-        ".mp4", ".mov", ".m4v", ".webm",
-    }
-    if suffix in known:
-        return suffix
-    if kind == "image":
-        return ".jpg"
-    if kind in {"video", "gif"}:
-        return ".mp4"
-    guessed = mimetypes.guess_extension(mimetypes.guess_type(url)[0] or "")
-    return guessed or ".bin"
-
-
-def download(url: str, dest: Path, timeout: float, retries: int, overwrite: bool) -> tuple[bool, str | None]:
-    if dest.exists() and dest.stat().st_size > 0 and not overwrite:
-        return True, None
-
-    part = dest.with_name(dest.name + ".part")
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Accept": "*/*",
-        "Referer": "https://x.com/",
-    }
-
-    last_error = None
-    for attempt in range(1, retries + 1):
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=timeout) as r, part.open("wb") as f:
-                while True:
-                    chunk = r.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-
-            if not part.exists() or part.stat().st_size == 0:
-                raise OSError("empty response")
-
-            part.replace(dest)
-            return True, None
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as e:
-            last_error = f"{type(e).__name__}: {e}"
-            part.unlink(missing_ok=True)
-            if attempt < retries:
-                wait = min(30.0, 2 ** (attempt - 1))
-                print(f"    retry in {wait:.0f}s: {last_error}", file=sys.stderr)
-                time.sleep(wait)
-
-    return False, last_error
 
 
 def rel_link(path: Path, archive_dir: Path) -> str:
@@ -257,23 +190,151 @@ def render_embedded(lines: list[str], title: str, item: dict) -> None:
     lines.append("")
 
 
-def build_markdown(
-    posts: list[dict],
-    media_map: dict[str, list[dict]],
-    archive_dir: Path,
-    output: Path,
-) -> None:
-    downloaded = sum(
-        1 for items in media_map.values() for item in items if item.get("path")
-    )
-    failed = sum(
-        1 for items in media_map.values() for item in items if not item.get("path")
-    )
+def _resolve_manifest_items(
+    post: dict,
+    entries: dict[str, Any],
+    root: Path,
+    path_cache: dict[str, str | None],
+) -> list[dict]:
+    items: list[dict] = []
+    for item in collect_post_media(post):
+        saved = entries.get(item["url"])
+        if not isinstance(saved, dict):
+            saved = {}
+        raw_local = saved.get("path")
+        local: str | None = None
+        if isinstance(raw_local, str) and raw_local:
+            if raw_local not in path_cache:
+                candidate = Path(raw_local)
+                candidate = candidate if candidate.is_absolute() else root / candidate
+                resolved = candidate.resolve()
+                path_cache[raw_local] = (
+                    str(resolved) if resolved.is_relative_to(root) and resolved.is_file() else None
+                )
+            local = path_cache[raw_local]
+        items.append(
+            {
+                **item,
+                "path": local,
+                "error": saved.get("error") or (None if local else "X_MEDIA_NOT_DOWNLOADED"),
+            }
+        )
+    return items
 
-    lines = [
+
+def _render_post_lines(post: dict, items: list[dict], archive_dir: Path) -> list[str]:
+    lines: list[str] = []
+    pid = str(post.get("id") or "")
+    dt = parse_dt(post.get("date"))
+    shown_dt = dt.isoformat(sep=" ", timespec="seconds") if dt else str(post.get("date") or "Unknown date")
+    user = post.get("username") or "?"
+    post_type = "Reply" if post.get("is_reply") else "Post"
+
+    lines.append(f"## {shown_dt} — @{user} — {post_type} — `{pid}`")
+    lines.append("")
+
+    if post.get("url"):
+        lines.append(f"**Post URL:** <{post['url']}>")
+        lines.append("")
+
+    if post.get("is_reply"):
+        target = []
+        if post.get("in_reply_to_username"):
+            target.append("@" + str(post["in_reply_to_username"]))
+        if post.get("in_reply_to_tweet_id"):
+            target.append("post `" + str(post["in_reply_to_tweet_id"]) + "`")
+        lines.append("**Reply to:** " + (" / ".join(target) if target else "unknown"))
+        if post.get("conversation_id"):
+            lines.append(f"**Conversation ID:** `{post['conversation_id']}`")
+        lines.append("")
+
+    text = str(post.get("text") or "")
+    if text:
+        lines.append("### Content")
+        lines.append("")
+        quote_text(lines, text)
+        lines.append("")
+
+    quoted = post.get("quoted_tweet")
+    if isinstance(quoted, dict):
+        render_embedded(lines, "Quoted post", quoted)
+
+    retweeted = post.get("retweeted_tweet")
+    if isinstance(retweeted, dict):
+        render_embedded(lines, "Retweeted post", retweeted)
+
+    if items:
+        lines.append("### Media")
+        lines.append("")
+        for item in items:
+            local = item.get("path")
+            label = f"{item['kind']} ({item['origin']})"
+            if local:
+                local_path = Path(local)
+                rel = rel_link(local_path, archive_dir)
+                if item["kind"] == "image":
+                    lines.append(f"![{label}]({rel})")
+                else:
+                    lines.append(f"[{label}: {local_path.name}]({rel})")
+                lines.append("")
+                lines.append(f"Source: <{item['url']}>")
+            else:
+                lines.append(f"- **Download failed** — {label}: <{item['url']}>")
+                if item.get("error"):
+                    lines.append(f"  - `{item['error']}`")
+            lines.append("")
+
+    if post.get("sources"):
+        sources = ", ".join(f"`{x}`" for x in post["sources"])
+        lines.append(f"**Archive sources:** {sources}")
+        lines.append("")
+
+    lines.extend(["---", ""])
+    return lines
+
+
+def _open_temp_file(target: Path) -> tuple[Path, Any]:
+    tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        return tmp, os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def render_existing(archive_dir: Path, jsonl: Path) -> None:
+    """Stream-render extract.md using media downloaded by the Node worker."""
+    root = archive_dir.resolve()
+    manifest_path = root / "media_manifest.json"
+    if manifest_path.is_symlink():
+        raise ValueError("X_UNSAFE_PATH")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {"media": {}}
+    entries = manifest.get("media") if isinstance(manifest, dict) else None
+    if not isinstance(entries, dict):
+        raise ValueError("X_MEDIA_MANIFEST_INVALID")
+
+    output = root / "extract.md"
+    if output.is_symlink():
+        raise ValueError("X_UNSAFE_PATH")
+
+    path_cache: dict[str, str | None] = {}
+    post_count = 0
+    downloaded = 0
+    failed = 0
+    for post in iter_jsonl(jsonl):
+        post_count += 1
+        for item in _resolve_manifest_items(post, entries, root, path_cache):
+            if item.get("path"):
+                downloaded += 1
+            else:
+                failed += 1
+
+    header = [
         "# X Archive Extract",
         "",
-        f"- Posts/replies: **{len(posts):,}**",
+        f"- Posts/replies: **{post_count:,}**",
         f"- Downloaded media references: **{downloaded:,}**",
         f"- Failed media references: **{failed:,}**",
         "",
@@ -281,107 +342,20 @@ def build_markdown(
         "",
     ]
 
-    for post in posts:
-        pid = str(post.get("id") or "")
-        dt = parse_dt(post.get("date"))
-        shown_dt = dt.isoformat(sep=" ", timespec="seconds") if dt else str(post.get("date") or "Unknown date")
-        user = post.get("username") or "?"
-        post_type = "Reply" if post.get("is_reply") else "Post"
-
-        lines.append(f"## {shown_dt} — @{user} — {post_type} — `{pid}`")
-        lines.append("")
-
-        if post.get("url"):
-            lines.append(f"**Post URL:** <{post['url']}>")
-            lines.append("")
-
-        if post.get("is_reply"):
-            target = []
-            if post.get("in_reply_to_username"):
-                target.append("@" + str(post["in_reply_to_username"]))
-            if post.get("in_reply_to_tweet_id"):
-                target.append("post `" + str(post["in_reply_to_tweet_id"]) + "`")
-            lines.append("**Reply to:** " + (" / ".join(target) if target else "unknown"))
-            if post.get("conversation_id"):
-                lines.append(f"**Conversation ID:** `{post['conversation_id']}`")
-            lines.append("")
-
-        text = str(post.get("text") or "")
-        if text:
-            lines.append("### Content")
-            lines.append("")
-            quote_text(lines, text)
-            lines.append("")
-
-        quoted = post.get("quoted_tweet")
-        if isinstance(quoted, dict):
-            render_embedded(lines, "Quoted post", quoted)
-
-        retweeted = post.get("retweeted_tweet")
-        if isinstance(retweeted, dict):
-            render_embedded(lines, "Retweeted post", retweeted)
-
-        items = media_map.get(pid, [])
-        if items:
-            lines.append("### Media")
-            lines.append("")
-            for item in items:
-                local = item.get("path")
-                label = f"{item['kind']} ({item['origin']})"
-                if local:
-                    local_path = Path(local)
-                    rel = rel_link(local_path, archive_dir)
-                    if item["kind"] == "image":
-                        lines.append(f"![{label}]({rel})")
-                    else:
-                        lines.append(f"[{label}: {local_path.name}]({rel})")
-                    lines.append("")
-                    lines.append(f"Source: <{item['url']}>")
-                else:
-                    lines.append(f"- **Download failed** — {label}: <{item['url']}>")
-                    if item.get("error"):
-                        lines.append(f"  - `{item['error']}`")
-                lines.append("")
-
-        if post.get("sources"):
-            sources = ", ".join(f"`{x}`" for x in post["sources"])
-            lines.append(f"**Archive sources:** {sources}")
-            lines.append("")
-
-        lines.extend(["---", ""])
-
-    output.write_text("\n".join(lines), encoding="utf-8")
-
-
-def render_existing(archive_dir: Path, jsonl: Path) -> None:
-    """Build the existing Markdown view using media downloaded by the Node worker."""
-    manifest_path = archive_dir / "media_manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {"media": {}}
-    entries = manifest.get("media")
-    if not isinstance(entries, dict):
-        raise ValueError("X_MEDIA_MANIFEST_INVALID")
-    posts = load_jsonl(jsonl)
-    media_map = {}
-    root = archive_dir.resolve()
-    for post in posts:
-        items = []
-        for item in collect_post_media(post):
-            saved = entries.get(item["url"], {})
-            local = saved.get("path")
-            if local:
-                filename = Path(local)
-                filename = filename if filename.is_absolute() else root / filename
-                filename = filename.resolve()
-                if not filename.is_relative_to(root) or not filename.is_file():
-                    local = None
-                else:
-                    local = str(filename)
-            items.append({**item, "path": local, "error": saved.get("error") or (None if local else "X_MEDIA_NOT_DOWNLOADED")})
-        media_map[str(post.get("id", ""))] = items
-    output = root / "extract.md"
-    if output.is_symlink():
-        raise ValueError("X_UNSAFE_PATH")
-    build_markdown(posts, media_map, root, output)
+    tmp: Path | None = None
+    try:
+        tmp, stream = _open_temp_file(output)
+        with stream:
+            stream.write("\n".join(header))
+            for post in iter_jsonl(jsonl):
+                items = _resolve_manifest_items(post, entries, root, path_cache)
+                stream.write("\n" + "\n".join(_render_post_lines(post, items, root)))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, output)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def main() -> None:
@@ -394,107 +368,7 @@ def main() -> None:
     if not jsonl.is_file():
         raise SystemExit(f"JSONL not found: {jsonl}")
 
-    if args.render_only:
-        render_existing(archive_dir, jsonl)
-        return
-
-    media_dir = archive_dir / "media"
-    media_dir.mkdir(parents=True, exist_ok=True)
-    md_path = archive_dir / "extract.md"
-    manifest_path = archive_dir / "media_manifest.json"
-
-    posts = load_jsonl(jsonl)
-    print(f"Input : {jsonl}")
-    print(f"Posts : {len(posts):,}")
-    print(f"Media : {media_dir}")
-    print(f"MD    : {md_path}")
-    print()
-
-    # Same media URL may be referenced more than once. Reuse one downloaded file.
-    url_cache: dict[str, str] = {}
-    media_map: dict[str, list[dict]] = {}
-    manifest: dict[str, Any] = {"input": str(jsonl), "media": {}}
-
-    total = sum(len(collect_post_media(p)) for p in posts)
-    seq = 0
-    ok_count = 0
-    reused_count = 0
-    failed_count = 0
-
-    for p_index, post in enumerate(posts, 1):
-        pid = str(post.get("id") or f"unknown_{p_index}")
-        media_map[pid] = []
-        prefix = filename_prefix(post)
-        items = collect_post_media(post)
-
-        for m_index, item in enumerate(items, 1):
-            seq += 1
-            url = item["url"]
-
-            if url in url_cache:
-                path = url_cache[url]
-                media_map[pid].append({**item, "path": path, "reused": True})
-                reused_count += 1
-                print(f"[{seq}/{total}] reuse {Path(path).name}")
-                continue
-
-            origin_code = {"post": "p", "quoted": "q", "retweeted": "r"}.get(item["origin"], "m")
-            ext = extension_for(url, item["kind"])
-            filename = f"{prefix}_{origin_code}{m_index:02d}{ext}"
-            dest = media_dir / filename
-
-            print(f"[{seq}/{total}] {item['kind']:<5} {filename}")
-            ok, error = download(
-                url,
-                dest,
-                timeout=args.timeout,
-                retries=args.retries,
-                overwrite=args.overwrite,
-            )
-
-            entry = {**item, "path": str(dest) if ok else None, "error": error, "reused": False}
-            media_map[pid].append(entry)
-
-            manifest["media"][url] = {
-                "post_id": pid,
-                "post_date": post.get("date"),
-                "origin": item["origin"],
-                "kind": item["kind"],
-                "path": str(dest) if ok else None,
-                "error": error,
-            }
-
-            if ok:
-                ok_count += 1
-                url_cache[url] = str(dest)
-            else:
-                failed_count += 1
-
-            # Persist after every item so an interrupted run still has a useful manifest.
-            manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-
-            if args.delay > 0:
-                time.sleep(args.delay)
-
-    build_markdown(posts, media_map, archive_dir, md_path)
-
-    manifest["generated_at"] = datetime.now().astimezone().isoformat()
-    manifest["summary"] = {
-        "posts": len(posts),
-        "media_references": total,
-        "downloaded": ok_count,
-        "reused": reused_count,
-        "failed": failed_count,
-    }
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    print()
-    print("DONE")
-    print(f"Downloaded : {ok_count:,}")
-    print(f"Reused     : {reused_count:,}")
-    print(f"Failed     : {failed_count:,}")
-    print(f"Markdown   : {md_path}")
-    print(f"Manifest   : {manifest_path}")
+    render_existing(archive_dir, jsonl)
 
 
 if __name__ == "__main__":

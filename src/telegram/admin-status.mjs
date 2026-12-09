@@ -7,7 +7,38 @@ export function adminStatus(settings, stateDir, page = 0, now = Date.now()) {
   const read = (file, fallback) => { try { return load(file, fallback); } catch { readErrors++; return fallback; } };
   const merged = {};
   for (const { key } of Object.values(platforms)) {
-    merged[key] = Object.assign({}, ...settings.allowedIds.map(id => settings.users[id]?.[key] || {}));
+    const targets = {};
+    for (const id of settings.allowedIds) {
+      const userTargets = settings.users[id]?.[key];
+      if (!userTargets) continue;
+      for (const [name, sub] of Object.entries(userTargets)) {
+        if (!Object.hasOwn(targets, name)) {
+          const notifications = sub?.notifications
+            ? Object.fromEntries(Object.entries(sub.notifications).map(([kind, pref]) => [kind, { ...pref }]))
+            : undefined;
+          Object.defineProperty(targets, name, {
+            value: { ...sub, ...(notifications ? { notifications } : {}) },
+            enumerable: true, configurable: true, writable: true,
+          });
+          continue;
+        }
+        const existing = targets[name];
+        if (sub?.notifications) {
+          existing.notifications ||= {};
+          for (const [kind, pref] of Object.entries(sub.notifications)) {
+            if (!Object.hasOwn(existing.notifications, kind)) {
+              existing.notifications[kind] = { ...pref };
+            } else {
+              existing.notifications[kind] = {
+                ...existing.notifications[kind],
+                enabled: Boolean(existing.notifications[kind]?.enabled || pref?.enabled),
+              };
+            }
+          }
+        }
+      }
+    }
+    merged[key] = targets;
   }
   const lines = [], totals = [];
   for (const [platform, config] of Object.entries(platforms)) {

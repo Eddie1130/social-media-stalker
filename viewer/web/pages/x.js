@@ -1,7 +1,7 @@
 import { openLightbox } from '../components/lightbox.js';
 import { formatNumber, formatRelative } from '../lib/format.js';
 import {
-  archiveCount, archiveEmbed, avatar, button, element, mediaNode, mountPlatform, openDialog, postTime,
+  archiveEmbed, avatar, button, element, mediaNode, mountPlatform, openDialog, postTime,
   stat, thumbnail,
 } from './archive-platform.js';
 
@@ -153,8 +153,8 @@ function openPost(item, context) {
   show();
 }
 
-function mediaWall(body, items, context) {
-  const tiles = items.flatMap(item => (item.media || [])
+function wallTiles(items, context) {
+  return items.flatMap(item => (item.media || [])
     .filter(file => ['image', 'video'].includes(file.type))
     .map(file => {
       const desc = file.type === 'video' ? '播放影片' : '檢視貼文';
@@ -165,18 +165,25 @@ function mediaWall(body, items, context) {
       node.setAttribute('aria-label', `${desc} · ${postTime(item).textContent}`);
       return node;
     }));
-  body.append(element('div', 'x-media-wall', tiles));
 }
 
-function profileMediaTimeline(body, items, context, { listClass, tileClass, title }) {
-  body.append(element('ol', listClass, items.map(item => {
+function mediaWall(body, items, context) {
+  body.append(element('div', 'x-media-wall', wallTiles(items, context)));
+}
+
+function profileMediaEntries(items, context, { tileClass, title }) {
+  return items.map(item => {
     const gallery = (item.media || []).filter(file => file.type === 'image');
     const tile = button(element('span', '', thumbnail(gallery, title)), () => {
       if (gallery.length) openLightbox(gallery, { index: 0, title, signal: context.routeSignal });
     }, tileClass);
     tile.setAttribute('aria-label', `檢視${title} · ${postTime(item).textContent}`);
     return element('li', '', postTime(item), tile);
-  })));
+  });
+}
+
+function profileMediaTimeline(body, items, context, { listClass, tileClass, title }) {
+  body.append(element('ol', listClass, profileMediaEntries(items, context, { tileClass, title })));
 }
 
 function renderItems(body, items, context) {
@@ -198,6 +205,18 @@ function renderItems(body, items, context) {
   body.append(toTop);
 }
 
+function appendItems(body, added, context) {
+  if (context.tab === 'media') {
+    body.querySelector('.x-media-wall')?.append(...wallTiles(added, context));
+  } else if (context.tab === 'avatars') {
+    body.querySelector('.x-avatar-timeline')?.append(...profileMediaEntries(added, context, { tileClass: 'x-avatar-tile', title: '歷史頭像' }));
+  } else if (context.tab === 'headers') {
+    body.querySelector('.x-header-timeline')?.append(...profileMediaEntries(added, context, { tileClass: 'x-header-tile', title: '歷史橫幅' }));
+  } else {
+    body.querySelector('.x-timeline')?.append(...added.map(item => postCard(item, context)));
+  }
+}
+
 export async function renderPage(context) {
   await mountPlatform(context, {
     name: 'X / Twitter',
@@ -214,5 +233,6 @@ export async function renderPage(context) {
       stat('轉發', formatNumber(account.countsByKind.repost || 0)),
     ],
     renderItems,
+    appendItems,
   });
 }

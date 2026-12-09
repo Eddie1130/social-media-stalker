@@ -1,9 +1,12 @@
 """Collect and project read-only worker status for the archive viewer."""
-from contextlib import closing
+from contextlib import closing, suppress
+import copy
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+from threading import Lock
 import time
 
 from export_service.snapshot import MAPS, safe_open, valid_name
@@ -150,7 +153,8 @@ def service(service_id, health, now, threshold=120_000, *, monitor=None):
     elif not heartbeat(health, now, threshold) or (monitor is not None and not heartbeat(monitor, now, 120_000)):
         status = "stale"
     elif service_id == "ig-watch" and monitor is not None and (
-        phase(monitor.get("phase")) in {"stopped", "fatal"} or amount(monitor.get("workerDeadline")) <= now
+        phase(monitor.get("phase")) in {"stopped", "fatal"}
+        or 0 < amount(monitor.get("workerDeadline")) <= now
     ):
         status = "error"
     elif service_id == "stalker-telegram" and (
@@ -214,7 +218,9 @@ def progress(account, *, known, searching=False, blocked=False, processing=False
     account["progressLabel"] = label
 
 
-def ig_account(account, target, subscription, catalog):
+def summarize_ig_catalog(catalog):
+    if not catalog:
+        return None
     assets = mapping(catalog.get("assets"))
     captions = mapping(catalog.get("captions"))
     by_kind = {key: [0, 0] for key in ("posts", "reels", "highlights", "avatar")}
@@ -228,6 +234,7 @@ def ig_account(account, target, subscription, catalog):
         if kind:
             by_kind[kind][0] += 1
             by_kind[kind][1] += missing
+    streams = {}
     complete = {}
     for kind in by_kind:
         stream = mapping(catalog.get(kind))
@@ -236,12 +243,11 @@ def ig_account(account, target, subscription, catalog):
                        max((amount(mapping(item).get("failures")) for item in todo), default=0))
         remaining = bool(stream.get("cursor"))
         # Cursor tokens and queued objects are implementation data, never part of the API.
-        stream_report = {
+        streams[kind] = {
             **values(stream, ("baseline", "historyCompleted", "backfill"), boolean),
             "cursorPending": remaining, "todo": len(todo), "failures": failures,
             "discovered": by_kind[kind][0], "pending": by_kind[kind][1],
         }
-        account["streams"][kind] = stream_report
         complete[kind] = stream.get("baseline") is True and not failures and (
             not stream.get("historyDirty") if kind == "avatar" else
             stream.get("historyCompleted") is True and not stream.get("backfill") and not remaining and not todo
@@ -250,22 +256,52 @@ def ig_account(account, target, subscription, catalog):
         not isinstance(row, dict) or not isinstance(row.get("hash"), str) or row.get("savedHash") != row["hash"]
         for row in captions.values()
     )
-    account["streams"]["captions"] = {"discovered": len(captions), "pending": captions_pending}
+    return {
+        "streams": streams,
+        "complete": complete,
+        "captionsDiscovered": len(captions),
+        "captionsPending": captions_pending,
+        "pending": pending,
+        "historyAt": amount(catalog.get("historyAt")),
+        "hasAvatar": catalog.get("avatar") is not None,
+        "officialCounts": official_counts(catalog.get("officialCounts")),
+    }
+
+
+def ig_account(account, target, subscription, catalog, *, summary=None):
+    data = summary if summary is not None else summarize_ig_catalog(catalog)
+    if data is not None:
+        for kind, report in data["streams"].items():
+            account["streams"][kind] = dict(report)
+        complete = data["complete"]
+        captions_pending = data["captionsPending"]
+        account["streams"]["captions"] = {"discovered": data["captionsDiscovered"], "pending": captions_pending}
+        pending = data["pending"]
+    else:
+        for kind in ("posts", "reels", "highlights", "avatar"):
+            account["streams"][kind] = {
+                "cursorPending": False, "todo": 0, "failures": 0, "discovered": 0, "pending": 0,
+            }
+        complete = {kind: False for kind in ("posts", "reels", "highlights", "avatar")}
+        captions_pending = 0
+        account["streams"]["captions"] = {"discovered": 0, "pending": 0}
+        pending = 0
     account["pending"] = pending
     account["failures"] = max(account["failures"], *(amount(row.get("failures")) for row in account["streams"].values()))
     account["archived"] = bool(
-        catalog and amount(catalog.get("historyAt")) >= subscription.get("historyAt", 0)
+        data is not None and data["historyAt"] >= subscription.get("historyAt", 0)
         and complete["posts"] and complete["reels"] and complete["highlights"]
-        and (catalog.get("avatar") is None or complete["avatar"]) and not pending and not captions_pending
+        and (not data["hasAvatar"] or complete["avatar"]) and not pending and not captions_pending
     )
     target_coverage = mapping(target.get("catalogCoverage"))
     account["coverage"] = values(target_coverage, IG_COVERAGE, count)
-    account["officialCounts"] = official_counts(catalog.get("officialCounts") or target_coverage.get("officialCounts"))
+    account["officialCounts"] = (dict(data["officialCounts"]) if data is not None and data["officialCounts"]
+                                 else official_counts(target_coverage.get("officialCounts")))
     known = all("baseline" in account["streams"][kind] for kind in ("posts", "highlights"))
     searching = any(stream.get("baseline") is False for stream in account["streams"].values())
     account["backfilling"] = searching or any(stream.get("backfill") is True for stream in account["streams"].values())
     routine = any(stream.get("cursorPending") or stream.get("todo") for stream in account["streams"].values())
-    if account["status"] == "healthy" and (not catalog or account["failures"]):
+    if account["status"] == "healthy" and (data is None or account["failures"]):
         account["status"] = "degraded"
     progress(account, known=known, searching=searching, routine=routine, processing=captions_pending > 0)
 
@@ -385,16 +421,42 @@ def tt_account(account, target, subscription, official, live, live_service, now)
     progress(account, known=known, searching=searching, blocked=blocked)
 
 
-def relationship_health(root, platform, names, errors):
+def _file_sig(stream):
+    info = os.fstat(stream.fileno())
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+
+
+def _sqlite_guard_sig(root, relative):
+    # Reject symlinks and nonregular files on both the database and WAL/SHM sidecars.
+    with safe_open(root, relative) as stream:
+        main_sig = _file_sig(stream)
+    sidecar_sigs = []
+    for suffix in ("-wal", "-shm"):
+        try:
+            with safe_open(root, relative + suffix) as stream:
+                sidecar_sigs.append(_file_sig(stream))
+        except FileNotFoundError:
+            sidecar_sigs.append(None)
+    return (main_sig, sidecar_sigs[0])
+
+
+def relationship_health(root, platform, names, errors, *, cache=None):
     """Return counts for the latest observation, including partial observations."""
     if not names:
         return {}
     filename = PLATFORMS[platform][1] + ".sqlite3"
+    relative = f"relationships/{filename}"
     try:
-        # Reject symlinks and nonregular files before letting SQLite open the WAL-aware database.
-        with safe_open(root, f"relationships/{filename}"):
-            pass
-        with closing(open_database(Path(root) / "relationships" / filename)) as db:
+        db_sig = _sqlite_guard_sig(root, relative)
+        if cache is not None:
+            cached = cache["by_file"].get(platform)
+            if cached is not None and cached[0] == db_sig:
+                all_rows, had_error = cached[1], cached[2]
+                if had_error:
+                    errors.add(f"{platform.upper()}_RELATIONSHIPS_UNREADABLE")
+                return {name: {k: dict(v) for k, v in kinds.items()} for name, kinds in all_rows.items() if name in names}
+        snapshot_counts = cache["snapshot_counts"] if cache is not None else None
+        with closing(open_database(Path(root) / relative)) as db:
             fields = columns(db, "snapshots")
             if not fields:
                 return {}
@@ -404,9 +466,7 @@ def relationship_health(root, platform, names, errors):
                 WITH current_targets AS (
                     SELECT target_id, MAX(id) AS id FROM snapshots GROUP BY target_id
                 )
-                SELECT current.username, s.kind, s.observed_at, s.expected,
-                       CASE WHEN json_valid(s.members) THEN
-                           (SELECT COUNT(*) FROM json_each(s.members)) END AS archived,
+                SELECT s.id, current.username, s.kind, s.observed_at, s.expected,
                        {grade} AS grade, {ratio} AS ratio
                 FROM (
                     SELECT target_id, MAX(id) AS id FROM snapshots GROUP BY target_id, kind
@@ -415,32 +475,51 @@ def relationship_health(root, platform, names, errors):
                 JOIN snapshots AS current ON current.id=latest.id
                 WHERE s.kind IN ('followers', 'following')
                 ORDER BY s.observed_at, s.id
-            """)
-            result = {}
+            """).fetchall()
+            all_rows = {}
+            had_error = False
             for row in records:
-                name, kind, observed, expected, archived, grade, ratio = row
-                if name not in names:
-                    continue
+                snap_id, name, kind, observed, expected, grade, ratio = row
+                count_key = (platform, db_sig[0][0], db_sig[0][1], snap_id)
+                archived = snapshot_counts.get(count_key) if snapshot_counts is not None else None
+                if archived is None:
+                    archived = db.execute(
+                        "SELECT CASE WHEN json_valid(members) THEN (SELECT COUNT(*) FROM json_each(members)) END FROM snapshots WHERE id=?",
+                        (snap_id,),
+                    ).fetchone()[0]
+                    if snapshot_counts is not None and count(archived) is not None:
+                        if len(snapshot_counts) > 2048:
+                            snapshot_counts.clear()
+                        snapshot_counts[count_key] = archived
                 if count(archived) is None or count(expected) is None or count(observed) is None:
-                    errors.add(f"{platform.upper()}_RELATIONSHIPS_UNREADABLE")
+                    had_error = True
                     continue
                 if ratio is None:
                     ratio = archived / expected if expected else (None if archived else 1.0)
-                result.setdefault(name, {})[kind] = {
+                all_rows.setdefault(name, {})[kind] = {
                     "observedAt": observed * 1000, "archived": archived, "expected": expected,
                     "coverageRatio": ratio if type(ratio) in {int, float} and 0 <= ratio < float("inf") else None,
                     "completeness": grade if grade in COMPLETENESS else "partial",
                 }
-            return result
+            if cache is not None:
+                cache["by_file"][platform] = (db_sig, all_rows, had_error)
+            if had_error:
+                errors.add(f"{platform.upper()}_RELATIONSHIPS_UNREADABLE")
+            return {name: {k: dict(v) for k, v in kinds.items()} for name, kinds in all_rows.items() if name in names}
     except FileNotFoundError:
+        if cache is not None:
+            cache["by_file"].pop(platform, None)
         return {}
     except (OSError, sqlite3.Error, ValueError):
+        if cache is not None:
+            cache["by_file"].pop(platform, None)
         errors.add(f"{platform.upper()}_RELATIONSHIPS_UNREADABLE")
         return {}
 
 
 class StatusCollector:
-    def __init__(self, watch_root, control_root, watchdog_root, export_root, download_root, viewer_health, avatar_health=None):
+    def __init__(self, watch_root, control_root, watchdog_root, export_root, download_root, viewer_health,
+                 avatar_health=None, *, cache_ttl=5.0):
         self.watch_root = Path(watch_root)
         self.control_root = Path(control_root)
         self.watchdog_root = Path(watchdog_root)
@@ -448,10 +527,47 @@ class StatusCollector:
         self.download_root = Path(download_root)
         self.viewer_health = viewer_health
         self.avatar_health = avatar_health
+        self.cache_ttl = float(cache_ttl) if cache_ttl else 0.0
+        self._lock = Lock()
+        self._response_cache = {}
+        self._ig_catalog_cache = {}
+        self._relationship_cache = {"by_file": {}, "snapshot_counts": {}}
+
+    def _read_ig_catalog_summary(self, identity, errors):
+        if not (isinstance(identity, str) and re.fullmatch(r"[0-9]{1,24}", identity)):
+            return None
+        relative = f"catalog-{identity}.json"
+        try:
+            with safe_open(self.watch_root, relative) as stream:
+                sig = _file_sig(stream)
+                with self._lock:
+                    cached = self._ig_catalog_cache.get(relative)
+                if cached is not None and cached[0] == sig:
+                    return cached[1]
+                value = json.load(stream)
+            if not isinstance(value, dict):
+                raise ValueError("STATUS_EXPECTED_OBJECT")
+            summary = summarize_ig_catalog(value)
+            with self._lock:
+                if len(self._ig_catalog_cache) > 256:
+                    self._ig_catalog_cache.clear()
+                self._ig_catalog_cache[relative] = (sig, summary)
+            return summary
+        except (OSError, ValueError, RecursionError):
+            with self._lock:
+                self._ig_catalog_cache.pop(relative, None)
+            errors.add("IG_CATALOG_UNREADABLE")
+            return None
 
     def collect(self, platform=None, *, now=None):
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("INVALID_STATUS_PLATFORM")
+        use_ttl = now is None and self.cache_ttl > 0
+        if use_ttl:
+            with self._lock:
+                entry = self._response_cache.get(platform)
+                if entry is not None and time.monotonic() - entry[0] < self.cache_ttl:
+                    return copy.deepcopy(entry[1])
         now = time.time_ns() // 1_000_000 if now is None else now
         errors = set()
         ig = read_state(self.watch_root, "health.json", errors, "IG_HEALTH_UNREADABLE")
@@ -496,17 +612,15 @@ class StatusCollector:
             if key == "tt":
                 names.update(live_targets)
             jobs, covered = job_reports(settings, x, self.watch_root, names, errors) if key == "x" else ({}, set())
-            relationships = relationship_health(self.download_root, key, names, errors)
+            with self._lock:
+                relationships = relationship_health(self.download_root, key, names, errors, cache=self._relationship_cache)
             accounts = []
             for name in sorted(names):
                 target, subscription = targets.get(name, {}), configured.get(name, {})
                 account = base_account(name, target, subscription, worker)
                 if key == "ig":
-                    identity = target.get("target")
-                    catalog = read_state(self.watch_root, f"catalog-{identity}.json", errors, "IG_CATALOG_UNREADABLE") if (
-                        isinstance(identity, str) and re.fullmatch(r"[0-9]{1,24}", identity)
-                    ) else {}
-                    ig_account(account, target, subscription, catalog)
+                    summary = self._read_ig_catalog_summary(target.get("target"), errors)
+                    ig_account(account, target, subscription, None, summary=summary)
                 elif key == "x":
                     x_account(account, target, jobs[name], name in covered)
                 else:
@@ -524,7 +638,7 @@ class StatusCollector:
         overall = max(statuses, key=LEVELS.get)
         if overall in {"healthy", "disabled"} and errors:
             overall = "degraded"
-        return {
+        result = {
             "generatedAt": now,
             "summary": {
                 "overallStatus": {"stale": "degraded", "disabled": "healthy"}.get(overall, overall),
@@ -537,3 +651,7 @@ class StatusCollector:
             "services": list(services.values()),
             "platforms": platforms,
         }
+        if use_ttl:
+            with self._lock:
+                self._response_cache[platform] = (time.monotonic(), copy.deepcopy(result))
+        return result

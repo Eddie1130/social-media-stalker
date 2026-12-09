@@ -5,6 +5,7 @@ import { parseInstagramLink, shortcodeId } from './instagram-links.mjs';
 import { normalizeManual, enrichDash } from './manual-media.mjs';
 import { makeRequest, installCatalogGuard, decodeResponse } from './catalog-api.mjs';
 import { ensureTargetUserId } from './target-user.mjs';
+import { checkpointResponse } from './targets.mjs';
 
 export function manualSpec(plan, target) {
   if (plan.kind === 'post') return { method: 'GET', path: `/api/v1/media/${shortcodeId(plan.shortcode)}/info/`, app: '936619743392459' };
@@ -27,7 +28,8 @@ export async function resolveShare(context, input) {
     await response.dispose();
     if (![301, 302, 303, 307, 308].includes(status) || !location) throw Error('MANUAL_SHARE_UNRESOLVED');
     const next = new URL(location, plan.url);
-    if (/^\/(accounts\/login|challenge|checkpoint)(\/|$)/.test(next.pathname)) throw Error('MANUAL_SESSION_INVALID');
+    if (/^\/(?:challenge|checkpoint)(?:\/|$)/i.test(next.pathname)) throw Error('MANUAL_SESSION_INVALID_CHECKPOINT_REQUIRED');
+    if (/^\/accounts\/login(?:\/|$)/i.test(next.pathname)) throw Error('MANUAL_SESSION_INVALID');
     plan = parseInstagramLink(next.href);
     if (plan.kind === 'profile') throw Error('MANUAL_SHARE_UNRESOLVED');
   }
@@ -47,6 +49,7 @@ export async function fetchManualMedia(input, { browser = chromium, profile = '/
   if (plan.kind === 'story') {
     try { target = await ensureTargetUserId({ ...env, IG_TARGET_USERNAME: plan.username, IG_TARGET_USER_ID: '' }, () => {}, { launchPersistentContext: (_path, options) => browser.launchPersistentContext(profile, options) }); }
     catch (error) {
+      if (error.message === 'TARGET_SESSION_INVALID_CHECKPOINT_REQUIRED') throw Error('MANUAL_SESSION_INVALID_CHECKPOINT_REQUIRED');
       if (error.message === 'TARGET_SESSION_INVALID') throw Error('MANUAL_SESSION_INVALID');
       if (/^TARGET_LOOKUP_HTTP_\d+$/.test(error.message)) throw Error(error.message.replace('TARGET_LOOKUP_', 'MANUAL_'));
       throw error;
@@ -59,7 +62,8 @@ export async function fetchManualMedia(input, { browser = chromium, profile = '/
     const page = context.pages()[0] ?? await context.newPage();
     const response = await page.goto('https://www.instagram.com/accounts/edit/', { waitUntil: 'domcontentloaded', timeout: 45000 });
     const pathname = new URL(page.url()).pathname;
-    if (/^\/(accounts\/login|challenge|checkpoint)(\/|$)/.test(pathname)) throw Error('MANUAL_SESSION_INVALID');
+    if (/^\/(?:challenge|checkpoint)(?:\/|$)/i.test(pathname)) throw Error('MANUAL_SESSION_INVALID_CHECKPOINT_REQUIRED');
+    if (/^\/accounts\/login(?:\/|$)/i.test(pathname)) throw Error('MANUAL_SESSION_INVALID');
     if (response?.status() !== 200 || pathname !== '/accounts/edit/') throw Error(`MANUAL_BOOTSTRAP_HTTP_${response?.status() || 'ERROR'}`);
     const tokens = await page.evaluate(() => {
       const csrf = document.cookie.split(';').map(c => c.trim()).find(c => c.startsWith('csrftoken='))?.slice(10) || '';
@@ -86,6 +90,7 @@ export async function fetchManualMedia(input, { browser = chromium, profile = '/
       const response = await fetch(spec.path, { method: spec.method, body, headers, credentials: 'include', redirect: 'error', signal: AbortSignal.timeout(45000) });
       return { status: response.status, text: await response.text() };
     }, { spec, tokens });
+    if (checkpointResponse(raw)) throw Error('MANUAL_SESSION_INVALID_CHECKPOINT_REQUIRED');
     if (raw.status !== 200) throw Error(`MANUAL_HTTP_${raw.status}`);
     const body = decodeResponse(raw);
     let items = plan.kind === 'post' ? body.items : plan.kind === 'story'

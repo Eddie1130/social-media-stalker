@@ -280,3 +280,47 @@ class XRelationshipTest(unittest.TestCase):
             relationships.collect(api, self.root, "watched", state=self.state, kinds=("followers",))
         )
         self.assertIs(result, relationships.ACCOUNT_SUSPECTED_BANNED)
+
+    def test_cursor_cycle_stops_and_corrupt_or_null_details_are_safe(self):
+        first = user(1, core={"screen_name": "alice"})
+        second = user(2, core={"screen_name": "bob"})
+        # A -> B -> A cursor cycle must halt instead of looping forever
+        success, api = self.collect(
+            [page(first, cursor="A"), page(second, cursor="B"), page(first, cursor="A"), page(second, cursor="B")],
+            expected=2,
+        )
+        self.assertFalse(success)
+        self.assertEqual(api.frames, 3)
+        details = json.loads(
+            self.query(
+                "SELECT details FROM snapshots JOIN snapshot_diagnostics ON id=snapshot_id WHERE kind='followers' ORDER BY id DESC LIMIT 1"
+            )[0][0]
+        )
+        self.assertEqual(details["reason"], "cursor_repeated")
+
+        # resume_checkpoint tolerates corrupt JSON and rejects symlinks
+        self.checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        self.checkpoint.write_text("{corrupt", encoding="utf-8")
+        self.assertEqual(relationships.resume_checkpoint(self.checkpoint), {})
+        self.assertFalse(self.checkpoint.exists())
+        target = self.checkpoint.parent / "target.json"
+        target.write_text("{}", encoding="utf-8")
+        self.checkpoint.symlink_to(target)
+        with self.assertRaisesRegex(ValueError, "X_UNSAFE_PATH"):
+            relationships.resume_checkpoint(self.checkpoint)
+
+        # recent_finished_directions safely ignores malformed or NULL details
+        with closing(sqlite3.connect(self.database)) as db:
+            db.execute("UPDATE snapshot_diagnostics SET details = '{broken'")
+            db.commit()
+        self.assertEqual(relationships.recent_finished_directions(self.root, "100"), {})
+        alt_root = self.root / "null_details_case"
+        alt_db = alt_root / "relationships" / "x.sqlite3"
+        alt_db.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(alt_db)) as db:
+            db.execute("CREATE TABLE snapshots(id INTEGER PRIMARY KEY, target_id TEXT, kind TEXT, complete INTEGER, observed_at INTEGER)")
+            db.execute("CREATE TABLE snapshot_diagnostics(snapshot_id INTEGER, details TEXT)")
+            db.execute("INSERT INTO snapshots VALUES(1, '100', 'followers', 1, ?)", (int(relationships.time.time()),))
+            db.execute("INSERT INTO snapshot_diagnostics VALUES(1, NULL)")
+            db.commit()
+        self.assertEqual(relationships.recent_finished_directions(alt_root, "100"), {})

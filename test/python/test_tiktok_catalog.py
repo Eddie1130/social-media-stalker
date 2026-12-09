@@ -641,6 +641,20 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(len(self.records()), 1)
         self.assertEqual(self.catalog.stream("alice", "post")["cursor"], "2")
 
+    def test_monitor_only_preserves_unresolved_items_with_zero_published_at(self):
+        for user in self.settings["users"].values():
+            user["tiktokTargets"]["alice"].update(monitorOnly=True, joinedAt=5000)
+        old_item = self.row("1")
+        old_item["publishedAt"] = 1000
+        unresolved_item = self.row("2")
+        unresolved_item.update(publishedAt=0, assets=[], unresolvedReason="TIKTOK_MEDIA_MISSING")
+        self.fetch.return_value = self.page(rows=[unresolved_item, old_item], more=False)
+        self.catalog.poll("alice", "post", self.settings)
+        records = self.records()
+        self.assertEqual([r["item"]["id"] for r in records], ["2"])
+        self.assertEqual(records[0]["status"], "unresolved")
+        self.assertEqual(records[0]["item"]["unresolvedReason"], "TIKTOK_MEDIA_MISSING")
+
     def test_initial_baseline_all_pages_quiet_then_new_post_notifies_both(self):
         self.fetch.return_value = self.page(more=True, cursor="2")
         self.catalog.poll("alice", "post", self.settings)

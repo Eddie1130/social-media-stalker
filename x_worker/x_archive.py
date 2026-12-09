@@ -32,6 +32,7 @@ import random
 import sqlite3
 import sys
 import time
+import weakref
 from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -41,12 +42,38 @@ from typing import Any, AsyncIterator
 
 from urllib.parse import urlsplit
 
+DEFAULT_RESOLVE_TIMEOUT = 60.0
+DEFAULT_STREAM_STEP_TIMEOUT = 120.0
+_RETAINED_ALT_BY_ID: dict[int, dict[tuple[str, tuple[str, str]], str]] = {}
+
 try:
     from twscrape import API
     from twscrape import models as twscrape_models
 except ImportError:
     API = None
     twscrape_models = None
+
+
+def _open_temp_file(target: Path) -> tuple[Path, Any]:
+    temporary = target.with_name(target.name + "." + uuid.uuid4().hex + ".tmp")
+    fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        return temporary, os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _env_timeout(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+        return value if value > 0 else default
+    except ValueError:
+        return default
 
 
 def write_progress(path: Path | str | None, payload: dict) -> None:
@@ -63,16 +90,17 @@ def write_progress(path: Path | str | None, payload: dict) -> None:
     if target.is_symlink():
         raise ValueError("X_UNSAFE_PATH")
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(target.name + "." + uuid.uuid4().hex + ".tmp")
+    temporary = None
     try:
-        with temporary.open("x", encoding="utf-8") as stream:
-            os.chmod(temporary, 0o600)
+        temporary, stream = _open_temp_file(target)
+        with stream:
             json.dump(record, stream, ensure_ascii=False)
             stream.flush()
             os.fsync(stream.fileno())
-        temporary.replace(target)
+        os.replace(temporary, target)
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def profile_official_counts(target: Any, previous: dict) -> dict:
@@ -147,46 +175,176 @@ def failure_reason(error: BaseException) -> str:
 # ------------------------- JSON / model helpers -------------------------
 
 
+def _remember_photo_alts(tweet: Any, descriptions: dict[tuple[str, tuple[str, str]], str]) -> None:
+    if tweet is None or not descriptions:
+        return
+    try:
+        setattr(tweet, "_retained_photo_alts", descriptions)
+    except Exception:
+        pass
+    try:
+        tid = id(tweet)
+        _RETAINED_ALT_BY_ID[tid] = descriptions
+        weakref.finalize(tweet, _RETAINED_ALT_BY_ID.pop, tid, None)
+    except TypeError:
+        pass
+
+
+def _lookup_photo_alts(tweet: Any) -> dict[tuple[str, tuple[str, str]], str]:
+    if tweet is None:
+        return {}
+    stored = getattr(tweet, "_retained_photo_alts", None)
+    if isinstance(stored, dict):
+        return stored
+    found = _RETAINED_ALT_BY_ID.get(id(tweet))
+    return found if isinstance(found, dict) else {}
+
+
+def _resolve_item_alt(
+    item: Any,
+    post_id: str,
+    descriptions: dict[tuple[str, tuple[str, str]], str],
+    *,
+    fallback_urls: tuple[Any, ...] = (),
+) -> str | None:
+    existing = item.get("altText") if isinstance(item, dict) else getattr(item, "altText", None)
+    if isinstance(existing, str) and existing.strip():
+        return existing
+    if not descriptions or not post_id:
+        return None
+    urls: list[Any] = []
+    if isinstance(item, dict):
+        urls.extend([item.get("url"), item.get("thumbnailUrl"), item.get("thumbnail_url"), item.get("videoUrl"), item.get("video_url")])
+    elif item is not None:
+        urls.extend([getattr(item, "url", None), getattr(item, "thumbnailUrl", None), getattr(item, "videoUrl", None)])
+    urls.extend(fallback_urls)
+    for url in urls:
+        key = _url_path_key(url)
+        if key and (post_id, key) in descriptions:
+            return descriptions[(post_id, key)]
+    return None
+
+
+def _inject_tweet_alts(
+    raw: Any,
+    obj: Any,
+    descriptions: dict[tuple[str, tuple[str, str]], str],
+    *,
+    seen: set[int] | None = None,
+) -> None:
+    if not isinstance(raw, dict):
+        return
+    raw.pop("_retained_photo_alts", None)
+    if seen is None:
+        seen = set()
+    if obj is not None:
+        if id(obj) in seen:
+            return
+        seen.add(id(obj))
+    post_id = str((getattr(obj, "id", None) if obj is not None else None) or raw.get("id_str") or raw.get("id") or "")
+    merged_descriptions = _lookup_photo_alts(obj) or descriptions
+    raw_media = raw.get("media")
+    obj_media = getattr(obj, "media", None) if obj is not None else None
+    if isinstance(raw_media, dict):
+        for group_name in ("photos", "videos", "animated"):
+            raw_items = raw_media.get(group_name)
+            if not isinstance(raw_items, list):
+                continue
+            obj_items = getattr(obj_media, group_name, None) if obj_media is not None else None
+            for index, raw_item in enumerate(raw_items):
+                if not isinstance(raw_item, dict):
+                    continue
+                existing = raw_item.get("altText")
+                if isinstance(existing, str) and existing.strip():
+                    continue
+                src_item = obj_items[index] if isinstance(obj_items, list) and index < len(obj_items) else None
+                alt = _resolve_item_alt(src_item, post_id, merged_descriptions) if src_item is not None else None
+                if not alt:
+                    alt = _resolve_item_alt(raw_item, post_id, merged_descriptions)
+                if alt:
+                    raw_item["altText"] = alt
+    for field in ("quotedTweet", "retweetedTweet"):
+        if isinstance(raw.get(field), dict):
+            _inject_tweet_alts(
+                raw[field],
+                getattr(obj, field, None) if obj is not None else None,
+                merged_descriptions,
+                seen=seen,
+            )
+
+
 def json_default(obj: Any):
     if isinstance(obj, (datetime, date)):
         return obj.isoformat()
     if is_dataclass(obj):
-        return asdict(obj)
+        data = asdict(obj)
+        _inject_tweet_alts(data, obj, _lookup_photo_alts(obj))
+        return data
     if hasattr(obj, "dict"):
-        return obj.dict()
+        data = obj.dict()
+        if isinstance(data, dict):
+            _inject_tweet_alts(data, obj, _lookup_photo_alts(obj))
+        return data
     if hasattr(obj, "__dict__"):
-        return obj.__dict__
+        data = dict(obj.__dict__)
+        data.pop("_retained_photo_alts", None)
+        return data
     return str(obj)
 
 
 def model_dict(obj: Any) -> dict:
     if obj is None:
         return {}
+    result: dict | None = None
     try:
         value = obj.dict()
         if isinstance(value, dict):
-            return value
+            result = value
     except Exception:
         pass
-    if is_dataclass(obj):
-        return asdict(obj)
-    return dict(getattr(obj, "__dict__", {}))
+    if result is None:
+        if is_dataclass(obj):
+            result = asdict(obj)
+        else:
+            result = dict(getattr(obj, "__dict__", {}))
+    _inject_tweet_alts(result, obj, _lookup_photo_alts(obj))
+    return result
 
 
 def safe_username(user: Any) -> str | None:
     return getattr(user, "username", None) if user is not None else None
 
 
-def media_from_tweet(tweet: Any) -> dict:
+def _is_mp4_variant(url: str, content_type: str | None) -> bool:
+    ctype = (content_type or "").lower()
+    if "mp4" in ctype:
+        return True
+    return bool(re.search(r"\.mp4(?:\?|$)", url, re.IGNORECASE))
+
+
+def _is_playlist_url(url: str) -> bool:
+    return bool(re.search(r"\.m3u8(?:\?|$)", url, re.IGNORECASE))
+
+
+def media_from_tweet(tweet: Any, descriptions: dict[tuple[str, tuple[str, str]], str] | None = None) -> dict:
     media = getattr(tweet, "media", None)
     if media is None:
         return {"images": [], "videos": [], "animated_gifs": []}
 
-    images = []
+    post_id = str(getattr(tweet, "id", "") or "")
+    alt_map = _lookup_photo_alts(tweet) or (descriptions or {})
+
+    images: list[str] = []
+    photo_alts: dict[str, str] = {}
     for p in getattr(media, "photos", []) or []:
         url = getattr(p, "url", None)
         if url:
             images.append(url)
+            alt = _resolve_item_alt(p, post_id, alt_map, fallback_urls=(url,))
+            if alt and url not in photo_alts:
+                photo_alts[url] = alt
+
+    deduped_images = list(dict.fromkeys(images))
 
     videos = []
     for v in getattr(media, "videos", []) or []:
@@ -204,37 +362,56 @@ def media_from_tweet(tweet: Any) -> dict:
             )
 
         variants.sort(
-            key=lambda x: (x["bitrate"] is not None, x["bitrate"] or -1),
+            key=lambda x: (
+                not _is_playlist_url(x["url"]),
+                _is_mp4_variant(x["url"], x["content_type"]),
+                x["bitrate"] is not None,
+                x["bitrate"] or -1,
+            ),
             reverse=True,
         )
 
-        videos.append(
-            {
-                "thumbnail_url": getattr(v, "thumbnailUrl", None),
-                "duration_ms": getattr(v, "duration", None),
-                "views": getattr(v, "views", None),
-                "best_url": variants[0]["url"] if variants else None,
-                "variants": variants,
-            }
-        )
+        best_url = next((x["url"] for x in variants if not _is_playlist_url(x["url"])), None)
+        video_entry: dict[str, Any] = {
+            "thumbnail_url": getattr(v, "thumbnailUrl", None),
+            "duration_ms": getattr(v, "duration", None),
+            "views": getattr(v, "views", None),
+            "best_url": best_url,
+            "variants": variants,
+        }
+        alt = _resolve_item_alt(v, post_id, alt_map)
+        if alt:
+            video_entry["altText"] = alt
+        videos.append(video_entry)
 
     animated = []
     for g in getattr(media, "animated", []) or []:
-        animated.append(
-            {
-                "thumbnail_url": getattr(g, "thumbnailUrl", None),
-                "video_url": getattr(g, "videoUrl", None),
-            }
-        )
+        gif_entry: dict[str, Any] = {
+            "thumbnail_url": getattr(g, "thumbnailUrl", None),
+            "video_url": getattr(g, "videoUrl", None),
+        }
+        alt = _resolve_item_alt(g, post_id, alt_map)
+        if alt:
+            gif_entry["altText"] = alt
+        animated.append(gif_entry)
 
-    return {
-        "images": list(dict.fromkeys(images)),
+    result: dict[str, Any] = {
+        "images": deduped_images,
         "videos": videos,
         "animated_gifs": animated,
     }
+    if photo_alts:
+        result["photos"] = [
+            {"url": url, **({"altText": photo_alts[url]} if url in photo_alts else {})}
+            for url in deduped_images
+        ]
+    return result
 
 
-def compact_embedded_tweet(tweet: Any) -> dict | None:
+def compact_embedded_tweet(
+    tweet: Any,
+    descriptions: dict[tuple[str, tuple[str, str]], str] | None = None,
+) -> dict | None:
     if tweet is None:
         return None
     user = getattr(tweet, "user", None)
@@ -246,14 +423,15 @@ def compact_embedded_tweet(tweet: Any) -> dict | None:
         else None,
         "username": safe_username(user),
         "text": getattr(tweet, "rawContent", None),
-        "media": media_from_tweet(tweet),
+        "media": media_from_tweet(tweet, descriptions),
     }
 
 
 def normalize_tweet(tweet: Any, source: str) -> dict:
     user = getattr(tweet, "user", None)
     reply_user = getattr(tweet, "inReplyToUser", None)
-    media = media_from_tweet(tweet)
+    descriptions = _lookup_photo_alts(tweet)
+    media = media_from_tweet(tweet, descriptions)
     raw = model_dict(tweet)
 
     return {
@@ -289,10 +467,12 @@ def normalize_tweet(tweet: Any, source: str) -> dict:
         "hashtags": list(getattr(tweet, "hashtags", []) or []),
         "media": media,
         "quoted_tweet": compact_embedded_tweet(
-            getattr(tweet, "quotedTweet", None)
+            getattr(tweet, "quotedTweet", None),
+            descriptions,
         ),
         "retweeted_tweet": compact_embedded_tweet(
-            getattr(tweet, "retweetedTweet", None)
+            getattr(tweet, "retweetedTweet", None),
+            descriptions,
         ),
         "source": source,
         "raw_twscrape": raw,
@@ -306,6 +486,7 @@ class ArchiveDB:
     def __init__(self, path: Path):
         self.path = path
         self.conn = sqlite3.connect(path)
+        self.conn.execute("PRAGMA busy_timeout=15000")
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self._pending = 0
@@ -317,6 +498,9 @@ class ArchiveDB:
         self.failure = None
         self.job_scoped = False
         self.consecutive_search_failures = 0
+        self._window_states: dict[str, str] | None = None
+        self._window_version = 0
+        self._progress_cache: dict[tuple, dict] = {}
         self._init_schema()
         stored = self.conn.execute("SELECT value FROM meta WHERE key='official_counts'").fetchone()
         self.official_counts = json.loads(stored[0]) if stored else {}
@@ -411,7 +595,14 @@ class ArchiveDB:
         )
         self.conn.commit()
 
+    def window_states(self) -> dict[str, str]:
+        if self._window_states is None:
+            self._window_states = dict(self.conn.execute("SELECT window_key, status FROM windows").fetchall())
+        return self._window_states
+
     def window_status(self, key: str) -> str | None:
+        if self._window_states is not None:
+            return self._window_states.get(key)
         row = self.conn.execute(
             "SELECT status FROM windows WHERE window_key=?", (key,)
         ).fetchone()
@@ -468,6 +659,10 @@ class ArchiveDB:
             ),
         )
         self.conn.commit()
+        if self._window_states is not None:
+            self._window_states[key] = status
+        self._window_version += 1
+        self._progress_cache.clear()
         if self.progress:
             self.progress()
 
@@ -571,10 +766,9 @@ class ArchiveDB:
         self.commit()
 
         jsonl_path = out_dir / f"{username}_posts.jsonl"
-        media_path = out_dir / f"{username}_media_urls.txt"
         summary_path = out_dir / f"{username}_summary.json"
+        target_username = username.lower()
 
-        media_urls: set[str] = set()
         total = 0
         replies = 0
         with_media = 0
@@ -594,84 +788,83 @@ class ArchiveDB:
             """
         )
 
-        with jsonl_path.open("w", encoding="utf-8") as f:
-            for row in rows:
-                (
-                    tid,
-                    dt,
-                    uname,
-                    url,
-                    text,
-                    is_reply,
-                    reply_to_id,
-                    reply_to_username,
-                    conversation_id,
-                    media_json,
-                    quoted_json,
-                    retweeted_json,
-                    raw_json,
-                    sources_json,
-                ) = row
+        jsonl_tmp = None
+        try:
+            jsonl_tmp, f = _open_temp_file(jsonl_path)
+            with f:
+                for row in rows:
+                    (
+                        tid,
+                        dt,
+                        uname,
+                        url,
+                        text,
+                        is_reply,
+                        reply_to_id,
+                        reply_to_username,
+                        conversation_id,
+                        media_json,
+                        quoted_json,
+                        retweeted_json,
+                        raw_json,
+                        sources_json,
+                    ) = row
 
-                media = json.loads(media_json)
-                quoted = json.loads(quoted_json) if quoted_json else None
-                retweeted = json.loads(retweeted_json) if retweeted_json else None
+                    media = json.loads(media_json)
+                    quoted = json.loads(quoted_json) if quoted_json else None
+                    retweeted = json.loads(retweeted_json) if retweeted_json else None
 
-                record = {
-                    "id": tid,
-                    "url": url,
-                    "date": dt,
-                    "username": uname,
-                    "text": text,
-                    "is_reply": bool(is_reply),
-                    "in_reply_to_tweet_id": reply_to_id,
-                    "in_reply_to_username": reply_to_username,
-                    "conversation_id": conversation_id,
-                    "media": media,
-                    "quoted_tweet": quoted,
-                    "retweeted_tweet": retweeted,
-                    "sources": json.loads(sources_json),
-                    "raw_twscrape": json.loads(raw_json),
-                }
+                    record = {
+                        "id": tid,
+                        "url": url,
+                        "date": dt,
+                        "username": uname,
+                        "text": text,
+                        "is_reply": bool(is_reply),
+                        "in_reply_to_tweet_id": reply_to_id,
+                        "in_reply_to_username": reply_to_username,
+                        "conversation_id": conversation_id,
+                        "media": media,
+                        "quoted_tweet": quoted,
+                        "retweeted_tweet": retweeted,
+                        "sources": json.loads(sources_json),
+                        "raw_twscrape": json.loads(raw_json),
+                    }
 
-                f.write(
-                    json.dumps(
-                        record,
-                        ensure_ascii=False,
-                        default=json_default,
+                    f.write(
+                        json.dumps(
+                            record,
+                            ensure_ascii=False,
+                            default=json_default,
+                        )
+                        + "\n"
                     )
-                    + "\n"
-                )
 
-                total += 1
-                replies += int(bool(is_reply))
-                own_media = any(media.get(key) for key in ("images", "videos", "animated_gifs", "all", "ordered"))
-                if own_media:
-                    with_media += 1
-                status_id = (retweeted.get("id") or tid) if retweeted else tid
-                # Imported manifests share one status ID with an account's self-repost.
-                if not retweeted:
-                    coverage[status_id] = (False, own_media)
-                elif retweeted.get("username") == username:
-                    original_media = retweeted.get("media") or {}
-                    coverage.setdefault(status_id, (False, any(original_media.get(key) for key in ("images", "videos", "animated_gifs", "all", "ordered"))))
-                else:
-                    coverage.setdefault(status_id, (True, False))
+                    total += 1
+                    replies += int(bool(is_reply))
+                    own_media = any(media.get(key) for key in ("images", "videos", "animated_gifs", "all", "ordered"))
+                    if own_media:
+                        with_media += 1
+                    status_id = (retweeted.get("id") or tid) if retweeted else tid
+                    # Imported manifests share one status ID with an account's self-repost.
+                    if not retweeted:
+                        coverage[status_id] = (False, own_media)
+                    elif (retweeted.get("username") or "").lower() == target_username:
+                        original_media = retweeted.get("media") or {}
+                        coverage.setdefault(status_id, (False, any(original_media.get(key) for key in ("images", "videos", "animated_gifs", "all", "ordered"))))
+                    else:
+                        coverage.setdefault(status_id, (True, False))
 
-                if dt:
-                    oldest = dt if oldest is None else min(oldest, dt)
-                    newest = dt if newest is None else max(newest, dt)
+                    if dt:
+                        oldest = dt if oldest is None else min(oldest, dt)
+                        newest = dt if newest is None else max(newest, dt)
 
-                collect_media_urls(media_urls, media)
-                if quoted:
-                    collect_media_urls(media_urls, quoted.get("media", {}))
-                if retweeted:
-                    collect_media_urls(media_urls, retweeted.get("media", {}))
-
-        media_path.write_text(
-            "\n".join(sorted(media_urls)) + ("\n" if media_urls else ""),
-            encoding="utf-8",
-        )
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(jsonl_tmp, jsonl_path)
+        finally:
+            if jsonl_tmp is not None:
+                jsonl_tmp.unlink(missing_ok=True)
 
         status_counts = self.window_counts()
         unfinished_plan = self.search_plan is not None and search_progress(self, *self.search_plan)["remainingWindows"] > 0
@@ -688,7 +881,6 @@ class ArchiveDB:
             "posts_with_own_media": with_media,
             "official_counts": self.official_counts,
             "coverage_breakdown": self.coverage_breakdown,
-            "unique_media_urls_including_embedded_quotes_retweets": len(media_urls),
             "oldest_date": oldest,
             "newest_date": newest,
             "window_status_counts": status_counts,
@@ -698,33 +890,22 @@ class ArchiveDB:
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "files": {
                 "jsonl": str(jsonl_path),
-                "media_urls": str(media_path),
                 "sqlite": str(self.path),
             },
         }
-        summary_path.write_text(
-            json.dumps(summary, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        summary_tmp = None
+        try:
+            summary_tmp, sf = _open_temp_file(summary_path)
+            with sf:
+                json.dump(summary, sf, ensure_ascii=False, indent=2)
+                sf.flush()
+                os.fsync(sf.fileno())
+            os.replace(summary_tmp, summary_path)
+        finally:
+            if summary_tmp is not None:
+                summary_tmp.unlink(missing_ok=True)
 
-        return jsonl_path, media_path, summary_path, summary
-
-
-def collect_media_urls(dest: set[str], media: dict):
-    for url in media.get("images", []) or []:
-        if url:
-            dest.add(url)
-    for video in media.get("videos", []) or []:
-        if video.get("thumbnail_url"):
-            dest.add(video["thumbnail_url"])
-        for variant in video.get("variants", []) or []:
-            if variant.get("url"):
-                dest.add(variant["url"])
-    for gif in media.get("animated_gifs", []) or []:
-        if gif.get("thumbnail_url"):
-            dest.add(gif["thumbnail_url"])
-        if gif.get("video_url"):
-            dest.add(gif["video_url"])
+        return jsonl_path, None, summary_path, summary
 
 
 def _url_path_key(value: Any) -> tuple[str, str] | None:
@@ -771,21 +952,22 @@ def extract_photo_alts(payload: Any) -> dict[tuple[str, tuple[str, str]], str]:
 
     def walk(value: Any) -> None:
         if isinstance(value, dict):
-            legacy = value.get("legacy") or {}
-            rest_id = value.get("rest_id")
-            if isinstance(legacy, dict) and rest_id is not None and str(rest_id).strip():
-                post_id = str(rest_id)
-                entities = value.get("extended_entities") or legacy.get("extended_entities") or {}
-                media_list = entities.get("media", []) if isinstance(entities, dict) else []
-                if isinstance(media_list, list):
-                    for entry in media_list:
-                        if not isinstance(entry, dict):
-                            continue
-                        alt = entry.get("ext_alt_text")
-                        url = entry.get("media_url_https") or entry.get("media_url")
-                        key = _url_path_key(url)
-                        if key and isinstance(alt, str) and alt.strip():
-                            descriptions[(post_id, key)] = alt.replace("\x00", "\ufffd")
+            if value.get("__typename") != "User":
+                legacy = value.get("legacy") or {}
+                rest_id = value.get("rest_id")
+                if isinstance(legacy, dict) and rest_id is not None and str(rest_id).strip():
+                    post_id = str(rest_id)
+                    entities = value.get("extended_entities") or legacy.get("extended_entities") or {}
+                    media_list = entities.get("media", []) if isinstance(entities, dict) else []
+                    if isinstance(media_list, list):
+                        for entry in media_list:
+                            if not isinstance(entry, dict):
+                                continue
+                            alt = entry.get("ext_alt_text")
+                            url = entry.get("media_url_https") or entry.get("media_url")
+                            key = _url_path_key(url)
+                            if key and isinstance(alt, str) and alt.strip():
+                                descriptions[(post_id, key)] = alt.replace("\x00", "\ufffd")
             for child in value.values():
                 walk(child)
         elif isinstance(value, list):
@@ -807,6 +989,7 @@ def retain_photo_alt(payload: Any, tweets: list[Any]) -> list[Any]:
         if tweet is None or id(tweet) in seen:
             return
         seen.add(id(tweet))
+        _remember_photo_alts(tweet, descriptions)
         post_id = str(getattr(tweet, "id", "") or "")
         media = getattr(tweet, "media", None)
         for group_name in ("photos", "videos", "animated"):
@@ -955,13 +1138,21 @@ def search_progress(db: ArchiveDB, start: date, end: date, mode: str = "deep",
     """
     if mode not in {"fast", "balanced", "deep"} or window_days < 1 or special_window_days < 1:
         raise ValueError("X_INVALID_SEARCH_PLAN")
+    cache = getattr(db, "_progress_cache", None)
+    cache_key = (start, end, mode, window_days, special_window_days, getattr(db, "_window_version", 0))
+    if isinstance(cache, dict) and cache_key in cache:
+        cached = cache[cache_key]
+        return {**cached, "passes": [dict(item) for item in cached["passes"]]}
+
     passes = [("search_main", window_days, 0)]
     if mode in {"balanced", "deep"}:
         passes.extend([("search_replies", special_window_days, 0),
                        ("search_media", special_window_days, 0)])
     if mode == "deep":
         passes.append(("search_verify", window_days, max(1, window_days // 2)))
-    states = dict(db.conn.execute("SELECT window_key, status FROM windows").fetchall())
+    states = db.window_states() if hasattr(db, "window_states") else dict(
+        db.conn.execute("SELECT window_key, status FROM windows").fetchall()
+    )
     resolved = {}
 
     def root_state(name, left, right):
@@ -988,10 +1179,13 @@ def search_progress(db: ArchiveDB, start: date, end: date, mode: str = "deep",
                        "partial": roots.count("partial"), "failed": roots.count("failed")})
     total = sum(item["total"] for item in totals)
     completed = sum(item["completed"] for item in totals)
-    return {"totalWindows": total, "completedWindows": completed,
-            "remainingWindows": total - completed,
-            "partialWindows": sum(item["partial"] for item in totals),
-            "failedWindows": sum(item["failed"] for item in totals), "passes": totals}
+    snapshot = {"totalWindows": total, "completedWindows": completed,
+                "remainingWindows": total - completed,
+                "partialWindows": sum(item["partial"] for item in totals),
+                "failedWindows": sum(item["failed"] for item in totals), "passes": totals}
+    if isinstance(cache, dict):
+        cache[cache_key] = {**snapshot, "passes": [dict(item) for item in totals]}
+    return snapshot
 
 
 @asynccontextmanager
@@ -1026,12 +1220,17 @@ async def consume_timeline(
     db: ArchiveDB,
     target_user_id: int,
     source: str,
+    *,
+    step_timeout: float | None = None,
 ) -> tuple[int, int]:
     fetched = 0
     new = 0
+    timeout = step_timeout if step_timeout is not None else _env_timeout(
+        "X_HISTORY_STREAM_TIMEOUT", DEFAULT_STREAM_STEP_TIMEOUT
+    )
 
     async with activity_progress(db) as pulse, aclosing(gen) as stream:
-        async for tw in stream:
+        while (tw := await asyncio.wait_for(anext(stream, None), timeout=timeout)) is not None:
             fetched += 1
             user = getattr(tw, "user", None)
             if user is not None and int(getattr(user, "id", -1)) == int(target_user_id):
@@ -1097,6 +1296,8 @@ async def search_window_once(
     end: date,
     suffix: str,
     search_limit: int,
+    *,
+    step_timeout: float | None = None,
 ):
     parts = [
         f"from:{username}",
@@ -1113,11 +1314,14 @@ async def search_window_once(
     duplicates = 0
     wrong_author = 0
     outside_window = 0
+    timeout = step_timeout if step_timeout is not None else _env_timeout(
+        "X_HISTORY_STREAM_TIMEOUT", DEFAULT_STREAM_STEP_TIMEOUT
+    )
 
     gen = api.search(query, limit=search_limit)
 
     async with activity_progress(db), aclosing(gen) as stream:
-        async for tw in stream:
+        while (tw := await asyncio.wait_for(anext(stream, None), timeout=timeout)) is not None:
             fetched += 1
             tid = str(getattr(tw, "id", ""))
 
@@ -1136,7 +1340,7 @@ async def search_window_once(
 
             tw_dt = getattr(tw, "date", None)
             if tw_dt is not None:
-                d = tw_dt.date()
+                d = tw_dt.astimezone(timezone.utc).date() if tw_dt.tzinfo is not None else tw_dt.date()
                 if not (start <= d < end):
                     outside_window += 1
                     continue
@@ -1502,7 +1706,7 @@ async def async_main(args):
     if out_dir.is_symlink():
         raise ValueError("X_UNSAFE_PATH")
     out_dir.mkdir(parents=True, exist_ok=True)
-    for suffix in ("_archive.sqlite", "_archive.sqlite-wal", "_archive.sqlite-shm", "_posts.jsonl", "_media_urls.txt", "_summary.json"):
+    for suffix in ("_archive.sqlite", "_archive.sqlite-wal", "_archive.sqlite-shm", "_posts.jsonl", "_summary.json"):
         if (out_dir / (username + suffix)).is_symlink():
             raise ValueError("X_UNSAFE_PATH")
 
@@ -1678,11 +1882,11 @@ async def async_main(args):
         print(f"Unique posts/replies : {summary['posts']:,}")
         print(f"Reply-posts          : {summary['reply_posts']:,}")
         print(f"Posts with own media : {summary['posts_with_own_media']:,}")
-        print(f"Unique media URLs    : {summary['unique_media_urls_including_embedded_quotes_retweets']:,}")
         print(f"Oldest               : {summary['oldest_date']}")
         print(f"Newest               : {summary['newest_date']}")
         print(f"JSONL                : {jsonl_path}")
-        print(f"Media URL list       : {media_path}")
+        if media_path:
+            print(f"Media URL list       : {media_path}")
         print(f"Summary              : {summary_path}")
         print(f"SQLite/checkpoints   : {archive_db_path}")
         progress(summary["status"], "export")

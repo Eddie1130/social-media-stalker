@@ -2,6 +2,7 @@
 
 import json
 import os
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -294,6 +295,58 @@ def extract_streams_from_room_enter(payload):
     return candidates
 
 
+BLOCKED_RESOURCE_TYPES = frozenset({"image", "font", "media"})
+
+
+def is_tiktok_stream_url(url):
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    return host.endswith(".tiktokcdn.com") and path.endswith((".flv", ".m3u8"))
+
+
+def should_abort_request(resource_type, url):
+    if resource_type in BLOCKED_RESOURCE_TYPES:
+        return True
+    try:
+        path = (urlparse(url).path or "").lower()
+    except Exception:
+        return False
+    return path.endswith((".flv", ".m3u8", ".ts", ".m4s"))
+
+
+def clear_stale_singletons(profile_dir):
+    profile = Path(profile_dir)
+    if not profile.exists():
+        return
+    hostname = socket.gethostname()
+    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        link = profile / name
+        if not link.is_symlink():
+            continue
+        try:
+            target = os.readlink(link)
+        except OSError:
+            continue
+        if name == "SingletonLock":
+            host, sep, pid_text = target.rpartition("-")
+            if sep and host == hostname and pid_text.isdigit():
+                try:
+                    os.kill(int(pid_text), 0)
+                    continue
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    continue
+        try:
+            link.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def resolve_live(user):
     live_url = (
         f"https://www.tiktok.com/"
@@ -301,6 +354,7 @@ def resolve_live(user):
     )
 
     with RESOLVE_LOCK:
+        clear_stale_singletons(PROFILE_DIR)
         with sync_playwright() as p:
             context = (
                 p.chromium
@@ -316,10 +370,6 @@ def resolve_live(user):
                     args=[
                         "--no-sandbox",
                         "--disable-dev-shm-usage",
-                        (
-                            "--autoplay-policy="
-                            "no-user-gesture-required"
-                        ),
                     ],
                 )
             )
@@ -341,6 +391,21 @@ def resolve_live(user):
                 room_enter = []
                 media_requests = []
 
+                def record_media_url(url):
+                    if is_tiktok_stream_url(url) and url not in media_requests:
+                        media_requests.append(url)
+
+                def handle_route(route):
+                    request = route.request
+                    url = request.url
+                    record_media_url(url)
+                    if should_abort_request(request.resource_type, url):
+                        route.abort()
+                        return
+                    route.continue_()
+
+                page.route("**/*", handle_route)
+
                 def response_seen(response):
                     try:
                         if (
@@ -358,39 +423,7 @@ def resolve_live(user):
 
                 def request_seen(request):
                     try:
-                        parsed = urlparse(
-                            request.url
-                        )
-
-                        host = (
-                            parsed.hostname
-                            or ""
-                        ).lower()
-
-                        path = (
-                            parsed.path
-                            or ""
-                        ).lower()
-
-                        if (
-                            host.endswith(
-                                ".tiktokcdn.com"
-                            )
-                            and
-                            path.endswith(
-                                (
-                                    ".flv",
-                                    ".m3u8",
-                                )
-                            )
-                        ):
-                            if (
-                                request.url
-                                not in media_requests
-                            ):
-                                media_requests.append(
-                                    request.url
-                                )
+                        record_media_url(request.url)
                     except Exception:
                         pass
 
@@ -634,8 +667,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         print(
-            f"[resolver] Resolving "
-            f"@{user}...",
+            "[resolver] Resolving live stream...",
             flush=True,
         )
 
@@ -646,8 +678,7 @@ class Handler(BaseHTTPRequestHandler):
 
             if not result["ok"]:
                 print(
-                    f"[resolver] @{user}: "
-                    f"no stream URL found; "
+                    f"[resolver] no stream URL found; "
                     f"room_enter_seen="
                     f"{result['room_enter_seen']}, "
                     f"room_enter_status="
@@ -663,8 +694,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             print(
-                f"[resolver] @{user}: "
-                f"found "
+                f"[resolver] found "
                 f"{result['count']} "
                 f"stream candidate(s) "
                 f"via "
@@ -679,8 +709,7 @@ class Handler(BaseHTTPRequestHandler):
 
         except Exception as error:
             print(
-                f"[resolver] @{user}: "
-                f"failed "
+                f"[resolver] resolve failed "
                 f"({type(error).__name__})",
                 flush=True,
             )
@@ -697,6 +726,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    clear_stale_singletons(PROFILE_DIR)
     print(
         f"[resolver] Listening on "
         f"{BIND}:{PORT}",

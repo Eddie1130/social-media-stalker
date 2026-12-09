@@ -24,7 +24,7 @@ compose() {
 # e.g. ./igctl preflight --env-file custom.env. It never mutates containers.
 if [ "${1:-}" = preflight ]; then
     shift
-    config=$(compose "$@" config)
+    config=$(compose "$@" --profile '*' config)
     warnings=$(docker info --format '{{json .Warnings}}')
     case "$warnings" in
         *'No cpu cfs quota support'*|*'No cpu cfs period support'*)
@@ -40,16 +40,18 @@ fi
 
 is_up=0
 no_deps=0
-catalog=0
+vpn_dependent=""
 for arg in "$@"; do
     case "$arg" in
         up) is_up=1 ;;
         --no-deps) no_deps=1 ;;
-        tiktok-catalog) catalog=1 ;;
+        tiktok-catalog|tiktok-watch|tiktok-browser-resolver|tiktok-login|x-watch)
+            vpn_dependent=$arg
+            ;;
     esac
 done
-if [ "$is_up" = 1 ] && [ "$catalog" = 1 ] && [ "$no_deps" = 1 ]; then
-    echo 'Use: ./igctl up -d --no-build tiktok-vpn tiktok-catalog (service network namespace requires dependencies).' >&2
+if [ "$is_up" = 1 ] && [ -n "$vpn_dependent" ] && [ "$no_deps" = 1 ]; then
+    printf 'Use: ./igctl up -d --no-build tiktok-vpn %s (service network namespace requires dependencies).\n' "$vpn_dependent" >&2
     exit 1
 fi
 compose "$@"

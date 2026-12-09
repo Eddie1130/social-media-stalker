@@ -30,9 +30,19 @@ const eventKey = event => `${event.kind}:${event.statusId}`;
 const nextDay = now => new Date(now + 86400000).toISOString().slice(0,10);
 const day = now => new Date(now).toISOString().slice(0,10);
 const active = status => ['queued','working','importing','retry'].includes(status);
-const safeReason = error => /^[A-Z][A-Z0-9_]{1,90}$/.test(error?.message || '') ? error.message : 'X_OPERATION_FAILED';
+const diskErrorCodes = new Set(['ENOSPC', 'EACCES', 'EROFS']);
+const safeReason = error => {
+  if (typeof error?.code === 'string' && diskErrorCodes.has(error.code)) return error.code;
+  return /^[A-Z][A-Z0-9_]{1,90}$/.test(error?.message || '') ? error.message : 'X_OPERATION_FAILED';
+};
+const startBefore = (left, right) => {
+  if (!left && !right) return false;
+  if (!left) return true;
+  if (!right) return false;
+  return left < right;
+};
 const circuitBreakerReason = reason => /^(X_ACCOUNT_SUSPECTED_BANNED|X_SEARCH_CIRCUIT_OPEN|X_UPSTREAM_BLOCKED)$/.test(reason || '');
-const recoverable = reason => /^(X_HTTP_(404|408|429|5\d\d)|X_NETWORK_ERROR|X_MEDIA_DOWNLOAD_INCOMPLETE|X_HISTORY_PROCESS_FAILED|X_HISTORY_TIMEOUT)$/.test(reason);
+const recoverable = reason => /^(X_HTTP_(404|408|429|5\d\d)|X_NETWORK_ERROR|X_FETCH_FAILED|X_MEDIA_DOWNLOAD_INCOMPLETE|X_HISTORY_PROCESS_FAILED|X_HISTORY_TIMEOUT)$/.test(reason);
 const goneMediaError = item => item?.reason === 'X_HTTP_404' || item?.reason === 'X_HTTP_410';
 const onlyGoneMediaErrors = result => Array.isArray(result?.errors) && result.errors.length > 0 && result.errors.every(goneMediaError);
 const pythonScript = name => fileURLToPath(new URL('../../x_worker/' + name, import.meta.url));
@@ -49,6 +59,7 @@ export class XWatcher {
     this.dir = path.join(stateDir,'x'); this.file = path.join(this.dir,'worker.json');
     this.archive = archive || new XArchive({root,fetchImpl});
     this.archiveCoverage = new Map();
+    this.writtenJobSnapshots = new Map();
     const interval = Number(env.X_CHECK_INTERVAL_SECONDS || 300);
     if (!Number.isInteger(interval) || interval < 60 || interval > 86400) throw Error('X_INVALID_INTERVAL');
     this.interval = interval * 1000;
@@ -425,23 +436,41 @@ export class XWatcher {
     try { response=await this.fetchImpl(url,{redirect:'error',headers:{Accept:'application/json','User-Agent':'ig-x-monitor/1.0'},signal:AbortSignal.timeout(30000)}); }
     catch { throw Error('X_NETWORK_ERROR'); }
     if (!response.ok) throw Error(`X_HTTP_${response.status}`);
+    if (!response.body) throw Error('X_INVALID_RESPONSE');
     const max=20_000_000;
     if (Number(response.headers.get('content-length'))>max) throw Error('X_RESPONSE_TOO_LARGE');
     const chunks=[]; let bytes=0;
-    for await (const chunk of response.body) { bytes+=chunk.length;if(bytes>max)throw Error('X_RESPONSE_TOO_LARGE');chunks.push(chunk); }
+    try {
+      for await (const chunk of response.body) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        bytes += buf.length;
+        if (bytes > max) throw Error('X_RESPONSE_TOO_LARGE');
+        chunks.push(buf);
+      }
+    } catch (error) {
+      if (error?.message === 'X_RESPONSE_TOO_LARGE') throw error;
+      throw Error('X_FETCH_FAILED');
+    }
     try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw Error('X_INVALID_RESPONSE'); }
   }
-  enqueueHistory({username,start,end,userId,requestId,gap=false},now) {
+  enqueueHistory({username,start,end,userId,requestId,gap=false,gapSince,gapAnchor},now) {
     // Share a running full-history job; narrower requests already fit its range.
     let job=Object.values(this.state.history).find(j=>j.username===username && active(j.status) && !j.cancelRequested &&
       ((!j.start || (start && j.start<=start)) && j.end >= (end || nextDay(now))));
+    const created = !job;
     if (!job) {
       job={id:randomUUID(),username,...(start?{start}:{}),end:end||nextDay(now),at:now,status:'queued',requestIds:[],userIds:[],gap,attempts:0};
       this.state.history[job.id]=job;
     }
     if(requestId&&!job.requestIds.includes(requestId))job.requestIds.push(requestId);
     if(userId&&!job.userIds.includes(userId))job.userIds.push(userId);
-    if(gap)job.gap=true;
+    if(gap) {
+      job.gap=true;
+      if (!['working', 'importing'].includes(job.status) && (created || job.gapSince === undefined || (gapSince !== undefined && gapSince < job.gapSince))) {
+        if (gapSince !== undefined) job.gapSince = gapSince;
+        if (gapAnchor !== undefined) job.gapAnchor = gapAnchor;
+      }
+    }
     return job;
   }
   historyReport(job,now=Date.now()) {
@@ -454,6 +483,8 @@ export class XWatcher {
       const done=job.archiveKeys.filter(key=>account.seen[key]&&!account.pending[key]).length;
       archive={total:job.archiveKeys.length,done,remaining:job.archiveKeys.length-done,
         failed:job.archiveKeys.filter(key=>account.pending[key]?.failed).length,unit:'post'};
+    } else if (job.archiveSummary) {
+      archive = { ...job.archiveSummary };
     }
     if(archive&&!Number.isFinite(job.archiveStartedAt)){job.archiveStartedAt=now;job.archiveStartedDone=archive.done;}
     const terminal=['needs_start','failed','cancelled'].includes(job.status);
@@ -470,9 +501,17 @@ export class XWatcher {
         currentPass:progress.currentPass,windowStart:progress.windowStart,windowEnd:progress.windowEnd,lastWorkStage:progress.lastWorkStage,
         passes:Array.isArray(progress.passes)?progress.passes.filter(item=>item&&typeof item==='object'&&!Array.isArray(item)).map(({name,total,completed,partial,failed})=>({name,total,completed,partial,failed})):undefined}};
   }
-  writeJob(job,now=Date.now()) {
+  writeJob(job,now=Date.now(),{force=false}={}) {
     const report=this.historyReport(job,now);
-    for(const id of job.requestIds) atomic(path.join(this.dir,'jobs',id+'.json'),{...report,requestId:id});
+    const { at: _ignoredAt, ...stable } = report;
+    const snapshot = JSON.stringify(stable);
+    for(const id of job.requestIds) {
+      const target = path.join(this.dir,'jobs',id+'.json');
+      if (force || this.writtenJobSnapshots.get(id) !== snapshot || !fs.existsSync(target)) {
+        atomic(target,{...report,requestId:id});
+        this.writtenJobSnapshots.set(id, snapshot);
+      }
+    }
     if((!job.gap||job.requestIds.length) && job.userIds.length && (active(job.status)||job.fetchDone&&!job.reported) && !['queued','failed','cancelled','needs_start'].includes(job.status) && now-(job.lastProgressNoticeAt||0)>=60000) {
       this.notice(simpleXHistory(report,now),job.username,`${job.id}:progress:${now}`,job.userIds,{noticeKey:`history:${job.id}`,noticeKind:'progress'});
       job.lastProgressNoticeAt=now;
@@ -537,16 +576,18 @@ export class XWatcher {
         }
       }
       const shortTimeline=!fallback&&rows.length>0&&rawRows.length<100;
-      const covers=anchor=>shortTimeline||!!(anchor&&rows.some(e=>eventKey(e)===anchor));
+      const hasAnchor=anchor=>!!(anchor&&rows.some(e=>eventKey(e)===anchor));
+      const covers=anchor=>shortTimeline||hasAnchor(anchor);
       if(fallback) {
         log('X_TIMELINE_FALLBACK',{username:name,count:rows.length});
         if(a.baseline&&a.lastSuccess&&!covers(a.timelineAnchor))a.gapStart ||= a.lastSuccess;
       }
       // Recheck old automatic jobs on every successful poll, including after upgrades.
-      // A new checkpoint must never dismiss an older unresolved gap.
+      // A new checkpoint must never dismiss an older unresolved gap; explicit anchors must actually appear.
       for(const job of Object.values(this.state.history)) {
         if(job.username!==name||!job.gap||job.requestIds.length||!['queued','retry'].includes(job.status))continue;
-        if(covers(job.gapAnchor)) {
+        const jobCovered = job.gapAnchor ? hasAnchor(job.gapAnchor) : covers(a.timelineAnchor);
+        if(jobCovered) {
           job.status='cancelled';job.reason='X_GAP_COVERED_BY_TIMELINE';job.reported=true;
         }
       }
@@ -565,10 +606,11 @@ export class XWatcher {
           // Only widen work that has not started; never change a running search's range.
           let job=Object.values(this.state.history).find(j=>j.username===name&&j.gap&&!j.requestIds.length&&
             !j.cancelRequested&&['queued','retry'].includes(j.status));
-          if(job) {job.start=job.start<day(a.gapStart)?job.start:day(a.gapStart);job.end=job.end>nextDay(now)?job.end:nextDay(now);}
-          else {
-            job=this.enqueueHistory({username:name,start:day(a.gapStart),end:nextDay(now),gap:true},now);
-            job.gapSince=a.gapStart;job.gapAnchor=a.timelineAnchor;
+          if(job) {
+            if (job.start) job.start = job.start < day(a.gapStart) ? job.start : day(a.gapStart);
+            job.end = job.end > nextDay(now) ? job.end : nextDay(now);
+          } else {
+            job=this.enqueueHistory({username:name,start:day(a.gapStart),end:nextDay(now),gap:true,gapSince:a.gapStart,gapAnchor:a.timelineAnchor},now);
           }
           job.userIds=[...new Set([...job.userIds,...subscribers.map(s=>s.userId)])];
         }
@@ -579,8 +621,10 @@ export class XWatcher {
         !j.cancelRequested&&['queued','retry'].includes(j.status)).sort((left,right)=>left.at-right.at);
       const merged=queuedGaps[0];
       for(const duplicate of queuedGaps.slice(1)) {
-        if(duplicate.start<merged.start) {
-          merged.start=duplicate.start;merged.gapSince=duplicate.gapSince;merged.gapAnchor=duplicate.gapAnchor;
+        if(startBefore(duplicate.start, merged.start)) {
+          if (duplicate.start) merged.start = duplicate.start;
+          else delete merged.start;
+          merged.gapSince=duplicate.gapSince;merged.gapAnchor=duplicate.gapAnchor;
         } else if(duplicate.start===merged.start&&(!duplicate.gapSince||duplicate.gapSince<(merged.gapSince||Infinity))) {
           merged.gapSince=duplicate.gapSince;merged.gapAnchor=duplicate.gapAnchor;
         }
@@ -621,6 +665,16 @@ export class XWatcher {
     const liveCount=Math.min(live.length,quiet.length?49:50);
     const candidates=[...live.slice(0,Math.min(2,liveCount)),...quiet.slice(0,1),
       ...live.slice(2,liveCount),...quiet.slice(1,50-liveCount)];
+    const historyKeysByUser = new Map();
+    if (candidates.length) {
+      const candidateUsers = new Set(candidates.map(item => item.name));
+      for (const job of Object.values(this.state.history)) {
+        if (job.reported || !candidateUsers.has(job.username) || !Array.isArray(job.archiveKeys) || !job.archiveKeys.length) continue;
+        let list = historyKeysByUser.get(job.username);
+        if (!list) { list = []; historyKeysByUser.set(job.username, list); }
+        list.push({ job, keys: new Set(job.archiveKeys) });
+      }
+    }
     const completed=[];let changed=false;
     const deadline=performance.now()+15000;let next=0;
     try {
@@ -629,7 +683,9 @@ export class XWatcher {
         const {name,key,p}=candidates[next++];
         changed=true;
         const a=this.account(name);p.lastAttempt=now;
-        for(const job of Object.values(this.state.history))if(job.username===name&&job.archiveKeys?.includes(key))job.archiveUpdatedAt=now;
+        for (const entry of historyKeysByUser.get(name) || []) {
+          if (entry.keys.has(key)) entry.job.archiveUpdatedAt = now;
+        }
         try {
           const event=p.event||this.pendingStore.read(p.eventRef);
           const result=await this.archive.save(event);
@@ -768,19 +824,43 @@ export class XWatcher {
     const out=this.historyDirectory(job.username), progress=path.join(this.dir,'progress',job.id+'.json');
     const args=[pythonScript('x_history_worker.py'),'history','--username',job.username,'--out',out,'--accounts-db',this.env.X_ACCOUNTS_DB||'/app/x-accounts/accounts.db','--progress',progress,'--end',job.end,...(job.start?['--start',job.start]:[])];
     if(this.historyRunner)return this.historyRunner(job,{out,progress,args});
-    await this.child(args,{allowedCodes:[0,1,2]});
+    const configuredTimeout = Number(this.env.X_HISTORY_TIMEOUT_MS);
+    const timeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : undefined;
+    await this.child(args,{allowedCodes:[0,1,2],...(timeoutMs?{timeoutMs}:{})});
     const result=load(progress,null);
     if(!result || !['complete','partial','needs_start','failed'].includes(result.status))throw Error('X_HISTORY_RESULT_MISSING');
     return result;
   }
-  child(args,{capture=false,allowedCodes=[0],track=true}={}) {
+  child(args,{capture=false,allowedCodes=[0],track=true,timeoutMs}={}) {
     return new Promise((resolve,reject)=>{
       const child=spawn('python3',args,{stdio:['ignore',capture?'pipe':'ignore','ignore']});
       const field=track?'childProcess':'poolProcess';
-      this[field]=child;let output='';
+      this[field]=child;let output='',settled=false,timedOut=false,timer=null;
+      const clear=()=>{
+        if(timer){clearTimeout(timer);timer=null;}
+        if(this[field]===child)this[field]=null;
+      };
+      const finish=(fn,value)=>{
+        if(settled)return;
+        settled=true;
+        clear();
+        fn(value);
+      };
+      if(Number.isFinite(timeoutMs)&&timeoutMs>0) {
+        timer=setTimeout(()=>{
+          timedOut=true;
+          try{child.kill('SIGTERM');}catch{/* ignore */}
+          finish(reject,Error('X_HISTORY_TIMEOUT'));
+        },timeoutMs);
+        timer.unref?.();
+      }
       if(capture)child.stdout.on('data',chunk=>{if(output.length<100000)output+=chunk;else child.kill('SIGTERM');});
-      child.on('error',()=>reject(Error('X_PYTHON_UNAVAILABLE')));
-      child.on('close',code=>{if(this[field]===child)this[field]=null;allowedCodes.includes(code)?resolve(output):reject(Error('X_HISTORY_PROCESS_FAILED'));});
+      child.on('error',()=>finish(reject,Error('X_PYTHON_UNAVAILABLE')));
+      child.on('close',code=>{
+        if(timedOut)return;
+        if(allowedCodes.includes(code))finish(resolve,output);
+        else finish(reject,Error('X_HISTORY_PROCESS_FAILED'));
+      });
     });
   }
   historyAllowed(job) {
@@ -884,7 +964,7 @@ export class XWatcher {
     };
     for await(const record of this.historyRecords(jsonl))aliases(record.media),aliases(record.quoted_tweet),aliases(record.retweeted_tweet);
     atomic(path.join(out,'media_manifest.json'),{media,generated_at:new Date().toISOString()});
-    await this.child([pythonScript('extract_x_archive.py'),out,'--render-only']);
+    await this.child([pythonScript('extract_x_archive.py'),out,'--render-only'],{timeoutMs:300000});
   }
   async finishHistories() {
     if(this.historyTask)return;
@@ -901,6 +981,12 @@ export class XWatcher {
       }
       const labels={complete:'搜尋流程已完成',partial:'部分完成，仍有未完成區段',needs_start:'無法取得帳號建立日期，請稍後重試',failed:'失敗'};
       if(!job.gap||job.requestIds.length||job.status!=='complete')this.notice(`X @${job.username} 歷史回補：${labels[job.status]||job.status}；已匯入 ${job.posts||0} 篇並封存可取得的媒體。搜尋完成不代表歷史完整無缺。`,job.username,`${job.id}:result`,job.userIds,{noticeKey:`history:${job.id}`,noticeKind:'progress'});
+      if (job.archiveKeysReady && Array.isArray(job.archiveKeys)) {
+        const done = job.archiveKeys.filter(key => account.seen[key] && !account.pending[key]).length;
+        const failed = job.archiveKeys.filter(key => account.pending[key]?.failed).length;
+        job.archiveSummary = { total: job.archiveKeys.length, done, remaining: job.archiveKeys.length - done, failed, unit: 'post' };
+        delete job.archiveKeys;
+      }
       job.reported=true;delete job.phase;this.persist();this.writeJob(job);
     }
   }
@@ -922,7 +1008,7 @@ export class XWatcher {
     let rescheduled=false;
     try {
       // Status reads use a separate handle so cancellation still targets the history job.
-      const output=await this.child([pythonScript('x_history_worker.py'),'status','--accounts-db',this.env.X_ACCOUNTS_DB||'/app/x-accounts/accounts.db'],{capture:true,track:false});
+      const output=await this.child([pythonScript('x_history_worker.py'),'status','--accounts-db',this.env.X_ACCOUNTS_DB||'/app/x-accounts/accounts.db'],{capture:true,track:false,timeoutMs:30000});
       const pool=JSON.parse(output);
       if(!Number.isInteger(pool.active)||!Number.isInteger(pool.locked)||pool.locked<0||pool.locked>pool.active)throw Error('X_POOL_INVALID');
       const nextAvailableAt=Number.isFinite(pool.nextAvailableAt)&&pool.nextAvailableAt>now?pool.nextAvailableAt:null;
@@ -979,7 +1065,10 @@ export class XWatcher {
     this.relationshipDue.set(name, now + this.relationshipInterval);
     const child = this.spawnRelationship(name);
     this.relationshipProcess = child;
-    child.on('error', () => log('X_RELATIONSHIP_PROCESS_FAILED', {}));
+    child.on('error', () => {
+      if (this.relationshipProcess === child) this.relationshipProcess = null;
+      log('X_RELATIONSHIP_PROCESS_FAILED', {});
+    });
     child.on('close', code => {
       this.relationshipProcess = null;
       if (this.stopping) return;
@@ -1068,7 +1157,7 @@ export async function run({env=process.env,args=process.argv}={}) {
   const watcher=new XWatcher({stateDir,root,env,settings:()=>readSettings(settingsFile(env))});
   log('X_WATCH_STARTED',{intervalSeconds:watcher.interval/1000,avatarEnabled:watcher.avatarEnabled,avatarIntervalSeconds:watcher.avatarInterval/1000,headerEnabled:watcher.headerEnabled,headerIntervalSeconds:watcher.headerInterval/1000,historyEnabled:env.X_HISTORY_ENABLED==='1'});
   let stopping=false;
-  const stop=()=>{stopping=true;watcher.stopping=true;watcher.childProcess?.kill('SIGTERM');watcher.poolProcess?.kill('SIGTERM');};
+  const stop=()=>{stopping=true;watcher.stopping=true;watcher.childProcess?.kill('SIGTERM');watcher.poolProcess?.kill('SIGTERM');watcher.relationshipProcess?.kill('SIGTERM');};
   for(const signal of ['SIGINT','SIGTERM'])process.on(signal,stop);
   const heartbeat=setInterval(()=>{try{watcher.health();}catch{stop();}},15000);
   try {

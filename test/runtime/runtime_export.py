@@ -1,6 +1,8 @@
+from contextlib import closing
 import copy
 import http.client
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -9,7 +11,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from export_service.server import DownloadServer, ExportService, TTL, atomic, byte_range
+from export_service.server import DownloadServer, ExportService, MAX_RANGE_HEADER, REQUEST_TIMEOUT, RETENTION, TTL, atomic, byte_range
 from export_service.snapshot import Snapshot, safe_open
 
 
@@ -84,7 +86,7 @@ class ExportTest(unittest.TestCase):
     def test_tiktok_export_preserves_historical_names_statuses_and_row_order(self):
         path = self.watch / "tiktok/catalog/catalog.sqlite"
         path.parent.mkdir(parents=True)
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.execute("CREATE TABLE items(target TEXT, kind TEXT, id TEXT, data TEXT)")
             for uid, username, status, folder, iid in [
                 ("1", "alice", "ready", "old", "90"),
@@ -429,9 +431,141 @@ class ExportTest(unittest.TestCase):
         snap = Snapshot(self.root, self.watch, "tt", "alice").collect()
         self.assertEqual([f["path"] for f in snap["files"]], ["tiktok/alice/live/final.mp4"])
 
+    def test_settings_cache_downloads_cleanup_and_missing_zip_http_404(self):
+        self.assertFalse(hasattr(self.service, "accounts"))
+        with patch("export_service.server.safe_open", wraps=safe_open) as open_spy:
+            self.service.settings()
+            self.service.settings()
+            self.service.settings()
+            self.assertEqual(open_spy.call_count, 1)
+            self.settings["users"]["2"]["xTargets"] = {}
+            self.save_settings()
+            updated = self.service.settings()
+            self.assertEqual(updated["users"]["2"]["xTargets"], {})
+            self.assertEqual(open_spy.call_count, 2)
+        self.settings["users"]["2"]["xTargets"] = {"alice": {"generation": "generation-1"}}
+        self.save_settings()
 
-if __name__ == "__main__":
-    unittest.main()
+        job, token = self.ready()
+        with self.service.download(token) as (found, _):
+            self.assertIsNotNone(found)
+            self.assertEqual(self.service.downloads.get(job["id"]), 1)
+        self.assertNotIn(job["id"], self.service.downloads)
+
+        server = DownloadServer(("127.0.0.1", 0), self.service)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        connection = http.client.HTTPConnection(*server.server_address)
+        self.addCleanup(connection.close)
+        connection.request("GET", "/files/" + token, headers={"Range": "bytes=" + "0" * MAX_RANGE_HEADER + "-1"})
+        response = connection.getresponse()
+        self.assertEqual(response.status, 416)
+        response.read()
+        with self.assertRaises(ValueError):
+            byte_range("bytes=" + "0" * MAX_RANGE_HEADER + "-1", 100)
+
+        # Multiple Range headers must be rejected with 416.
+        connection.putrequest("GET", "/files/" + token)
+        connection.putheader("Range", "bytes=0-1")
+        connection.putheader("Range", "bytes=2-3")
+        connection.endheaders()
+        response = connection.getresponse()
+        self.assertEqual(response.status, 416)
+        response.read()
+
+        # Deleted ready zip returns 404 instead of dropping the connection.
+        (self.out / (job["id"] + ".zip")).unlink()
+        connection.request("GET", "/files/" + token)
+        response = connection.getresponse()
+        self.assertEqual(response.status, 404)
+        response.read()
+
+    def test_download_server_sets_request_timeout_and_build_unlinks_part_before_persist(self):
+        class FakeSocket:
+            def __init__(self):
+                self.timeout = None
+
+            def settimeout(self, value):
+                self.timeout = value
+
+        fake = FakeSocket()
+        server = DownloadServer(("127.0.0.1", 0), self.service)
+        self.addCleanup(server.server_close)
+        with patch.object(DownloadServer.__mro__[1], "get_request", return_value=(fake, ("127.0.0.1", 12345))):
+            sock, _ = server.get_request()
+        self.assertIs(sock, fake)
+        self.assertEqual(fake.timeout, REQUEST_TIMEOUT)
+
+        job = {"id": "b" * 24, "platform": "x", "name": "alice", "status": "building", "waiters": {"2": {"generation": "generation-1"}}, "at": self.now, "done": 0}
+        self.service.state["jobs"][job["id"]] = job
+        part = self.out / (job["id"] + ".part")
+        observed_part_exists = []
+        original_persist = self.service.persist
+
+        def fail_disk_usage(_):
+            part.write_bytes(b"partial")
+            raise OSError("ENOSPC")
+
+        def spy_persist():
+            observed_part_exists.append(part.exists())
+            return original_persist()
+
+        with patch("export_service.server.shutil.disk_usage", side_effect=fail_disk_usage), \
+                patch.object(self.service, "persist", side_effect=spy_persist):
+            self.service.build(job)
+        self.assertEqual(job["status"], "failed")
+        self.assertEqual(observed_part_exists, [False])
+        self.assertFalse(part.exists())
+
+    def test_tick_runs_preview_outside_guard_and_prunes_old_terminal_jobs(self):
+        job, token = self.ready()
+        entered = threading.Event()
+        release = threading.Event()
+        original_collect = Snapshot.collect
+
+        def slow_collect(snap_self):
+            entered.set()
+            release.wait(5)
+            return original_collect(snap_self)
+
+        self.counter += 1
+        cmd = {"id": f"2-{self.counter}", "userId": "2", "action": "preview", "platform": "x", "name": "alice"}
+        self.settings["exportRequests"][cmd["id"]] = cmd
+        self.save_settings()
+        with patch.object(Snapshot, "collect", slow_collect):
+            tick_thread = threading.Thread(target=self.service.tick)
+            tick_thread.start()
+            self.assertTrue(entered.wait(5))
+            # Download must not block while preview scans disk.
+            with self.service.download(token) as (found, _):
+                self.assertEqual(found["id"], job["id"])
+            release.set()
+            tick_thread.join(5)
+            self.assertFalse(tick_thread.is_alive())
+
+        # Expired job zip is unlinked once, and job is pruned after retention.
+        self.now += TTL + 1
+        original_unlink = Path.unlink
+        unlinks = []
+
+        def spy_unlink(path_self, *args, **kwargs):
+            if path_self.name == job["id"] + ".zip":
+                unlinks.append(path_self.name)
+            return original_unlink(path_self, *args, **kwargs)
+
+        with patch.object(Path, "unlink", spy_unlink):
+            self.service.tick()
+            self.service.tick()
+            self.service.tick()
+        self.assertEqual(len(unlinks), 1)
+        self.assertIn(job["id"], self.service.state["jobs"])
+        self.now += RETENTION + 1
+        self.service.tick()
+        self.assertNotIn(job["id"], self.service.state["jobs"])
+
 
 class ExportFalseMissingTest(unittest.TestCase):
     def test_unicode_catalog_paths_and_empty_captions(self):
@@ -579,3 +713,78 @@ class ExportFalseMissingTest(unittest.TestCase):
             self.assertEqual(bob_snap["missing"], [])
             self.assertEqual(len(bob_snap["records"]), 1)
             self.assertEqual(bob_snap["records"][0]["kind"], "avatar")
+
+    def test_synology_exclusion_highlight_prefix_fast_path_and_safety(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "downloads"
+            state = Path(tmp) / "state"
+            state.mkdir()
+            hl_dir = root / "instagram/alice/highlight/01_trip"
+            hl_dir.mkdir(parents=True)
+            (hl_dir / "001.jpg").write_bytes(b"img1")
+            (hl_dir / "002.jpg").write_bytes(b"img2")
+            (hl_dir / "@eaDir").mkdir()
+            (hl_dir / "@eaDir/SYNOFILE_THUMB_M.jpg").write_bytes(b"thumb")
+            (hl_dir / "SYNOFILE_THUMB_S.jpg").write_bytes(b"thumb2")
+            atomic(state / "health.json", {"targets": [{"username": "alice", "target": "123"}]})
+            atomic(state / "catalog-123.json", {"assets": {
+                "1": {"archiveDone": True, "relativePath": "highlight/01_trip/001.jpg", "kind": "highlight", "parent": "highlight:17890001"},
+                "2": {"archiveDone": True, "relativePath": "highlight/01_trip/002.jpg", "kind": "highlight"},
+            }})
+            snap = Snapshot(root, state, "ig", "alice")
+            result = snap.collect()
+            paths = {f["path"] for f in result["files"]}
+            self.assertEqual(paths, {"instagram/alice/highlight/01_trip/001.jpg", "instagram/alice/highlight/01_trip/002.jpg"})
+            self.assertEqual(result["missing"], [])
+            urls = {r["files"][0]: r["url"] for r in result["records"]}
+            self.assertEqual(urls["instagram/alice/highlight/01_trip/001.jpg"], "https://www.instagram.com/stories/highlights/17890001/")
+            self.assertIsNone(urls["instagram/alice/highlight/01_trip/002.jpg"])
+
+            # Expected hit in self.files short-circuits without calling safe_open.
+            with patch("export_service.snapshot.safe_open", side_effect=AssertionError("should not reopen")):
+                self.assertEqual(snap.add("instagram/alice/highlight/01_trip/001.jpg", True), "instagram/alice/highlight/01_trip/001.jpg")
+
+            # safe_open closes fd if fstat fails.
+            closed = []
+            real_close = os.close
+
+            def track_close(fd):
+                closed.append(fd)
+                return real_close(fd)
+
+            with patch("export_service.snapshot.os.fstat", side_effect=OSError("stat failed")), \
+                    patch("export_service.snapshot.os.close", side_effect=track_close):
+                with self.assertRaises(OSError):
+                    safe_open(root, "instagram/alice/highlight/01_trip/001.jpg")
+            self.assertGreaterEqual(len(closed), 2)
+
+            # TikTok catalog symlink rejection & processing TOCTOU resilience.
+            tt_dir = state / "tiktok/catalog"
+            tt_dir.mkdir(parents=True)
+            outside = Path(tmp) / "outside.sqlite"
+            outside.write_bytes(b"")
+            (tt_dir / "catalog.sqlite").symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "UNSAFE_PATH"):
+                Snapshot(root, state, "tt", "alice").collect()
+            (tt_dir / "catalog.sqlite").unlink()
+            (tt_dir / "catalog.sqlite").write_bytes(b"")
+            (tt_dir / "catalog.sqlite-wal").symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "UNSAFE_PATH"):
+                Snapshot(root, state, "tt", "alice").collect()
+            (tt_dir / "catalog.sqlite-wal").unlink()
+            (tt_dir / "catalog.sqlite").unlink()
+
+            live = root / "tiktok/alice/live/final.mp4"
+            live.parent.mkdir(parents=True)
+            live.write_bytes(b"video")
+            proc = state / "tiktok/processing"
+            proc.mkdir(parents=True)
+            vanishing = proc / "job.json"
+            vanishing.write_text("{}", encoding="utf-8")
+            with patch("export_service.snapshot.read_json", side_effect=FileNotFoundError("gone")):
+                tt_snap = Snapshot(root, state, "tt", "alice").collect()
+            self.assertEqual([f["path"] for f in tt_snap["files"]], ["tiktok/alice/live/final.mp4"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -79,7 +79,7 @@ export async function main({ env = process.env, args = process.argv, dir = '/app
     emit('TELEGRAM_TEST_OK'); return;
   }
   for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, stop);
-  const manualJobs = managed ? new ManualJobs({ root: env.IG_ARCHIVE_DIR || '/downloads', stateDir: dir, settings: () => readSettings(settingsFile(env)), control, env, log: emit, fetcher: manualFetcher, downloader: manualDownloader }) : null;
+  const manualJobs = managed ? new ManualJobs({ root: env.IG_ARCHIVE_DIR || '/downloads', stateDir: dir, settings: () => readSettings(settingsFile(env)), settingsPath: settingsFile(env), control, env, log: emit, fetcher: manualFetcher, downloader: manualDownloader }) : null;
   const profileEnrichment = env.IG_ARCHIVE_DIR && env.IG_RELATIONSHIPS_ENABLED === '1' && env.IG_PROFILE_ENRICH_ENABLED === '1'
     ? new InstagramProfileEnrichment({ root: env.IG_ARCHIVE_DIR, stateDir: dir, env: { ...env, IG_STATE_DIR: dir }, control, log: emit }) : null;
   const makeEntry = config => ({ config, watcher: null, failures: 0, runtimeFailures: 0, runtimeCritical: false, nextFetchAt: 0, nextCycleAt: 0, retryAt: 0, error: null,
@@ -130,7 +130,18 @@ export async function main({ env = process.env, args = process.argv, dir = '/app
     archiveEnabled: !!env.IG_ARCHIVE_DIR, catalogEnabled: env.IG_CATALOG_ENABLED === '1' });
   try {
     while (!stopping) {
-      const checkpoint = load(checkpointFile, null);
+      let checkpoint = null;
+      try {
+        const parsed = load(checkpointFile, null);
+        if (parsed !== null) {
+          if (typeof parsed !== 'object' || Array.isArray(parsed)) throw Error('CHECKPOINT_STATE_INVALID');
+          checkpoint = parsed;
+        }
+      } catch {
+        // Fail closed: keep monitoring paused on a corrupt checkpoint file instead of crash-looping.
+        checkpoint = { alerted: sessionAlerted };
+        if (!checkpointPaused) emit('CHECKPOINT_STATE_CORRUPT');
+      }
       if (checkpoint) {
         if (!checkpointPaused) {
           checkpointPaused = true;
@@ -165,7 +176,8 @@ export async function main({ env = process.env, args = process.argv, dir = '/app
           await checkSession(emit);
           sessionBlocked = null; emit('SHARED_SESSION_RECOVERED');
           sessionRecoveryPending = sessionAlerted; sessionAlerted = false;
-        } catch {
+        } catch (error) {
+          if (checkpointRequired(error)) { blockCheckpoint(); continue; }
           sessionBlocked.probeAt = Date.now() + 300000;
           emit('SHARED_SESSION_INVALID'); await notifySession();
           if (args.includes('--once')) { process.exitCode = 1; break; }
@@ -180,7 +192,7 @@ export async function main({ env = process.env, args = process.argv, dir = '/app
       // Resolve all due usernames first, so legacy ownership can be named even when
       // the old account is not the first entry in the new list.
       for (const entry of entries) {
-        if (stopping || sessionBlocked || manualJobs?.due()) break;
+        if (stopping || sessionBlocked || checkpointPaused || manualJobs?.due()) break;
         if (entry.target || Date.now() < entry.nextFetchAt) continue;
         const { config } = entry;
         const log = (event, data = {}) => emit(event, { ...data, username: config.username, target: config.username });
@@ -190,6 +202,7 @@ export async function main({ env = process.env, args = process.argv, dir = '/app
           ids.add(target); entry.target = target; entry.failures = 0;
         } catch (error) {
           if (error.message === 'DUPLICATE_TARGET_ACCOUNT') throw error;
+          if (checkpointRequired(error)) { blockCheckpoint(); break; }
           entry.failures++;
           entry.nextFetchAt = Date.now() + Math.min(interval * 2 ** Math.min(entry.failures, 5), Math.max(interval, 1800)) * 1000;
           log('WATCH_CHECK_FAILED', { reason: error.message, consecutiveFailures: entry.failures });
@@ -207,7 +220,7 @@ export async function main({ env = process.env, args = process.argv, dir = '/app
         const entry = group.find(e => !/^\d+$/.test(e.config.username)) || scheduled;
         if (processedIds.has(entry.target)) continue;
         processedIds.add(entry.target);
-        if (stopping || sessionBlocked || manualJobs?.due()) break;
+        if (stopping || sessionBlocked || checkpointPaused || manualJobs?.due()) break;
         if (!entry.target || Date.now() < entry.retryAt || Date.now() < entry.nextCycleAt) continue;
         const { config, target } = entry;
         try {
@@ -312,7 +325,8 @@ export function createTargetWatcher({ target, username, dir, root, interval, con
     root: root || '', stateDir: dir, target, username, log,
     subscriptionPolicy: notifications ? () => {
       const s = readSettings(settingsFile(env));
-      const subs = s.allowedIds.map(id => s.users[id]?.targets?.[username]).filter(Boolean);
+      const names = [...new Set([username, ...(notifications.aliases?.(target) || [])])];
+      const subs = s.allowedIds.flatMap(id => names.map(name => s.users[id]?.targets?.[name]).filter(Boolean));
       return {
         cutoff: subs.length && subs.every(sub => sub.monitorOnly) ? Math.min(...subs.map(sub => sub.joinedAt)) : 0,
         historyAt: Math.max(0, ...subs.map(sub => sub.historyAt || 0)),

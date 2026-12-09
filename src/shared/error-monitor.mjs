@@ -15,16 +15,19 @@ export function isRelationshipAlertKey(key) {
   return relationshipAlertEvents.has(event);
 }
 export function atomic(file,value) {
- const started=performance.now();let outcome='error';
+ const started=performance.now();let outcome='error';let tmp=null;let renamed=false;
  try {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = file + '.' + randomUUID() + '.tmp';
+  tmp = file + '.' + randomUUID() + '.tmp';
   const fd = fs.openSync(tmp, 'wx', 0o600);
   try { fs.writeFileSync(fd, JSON.stringify(value)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   fs.renameSync(tmp, file);
-
- outcome='ok';
- } finally {record('settings_commit',performance.now()-started,{outcome});}
+  renamed = true;
+  outcome='ok';
+ } finally {
+  if (tmp && !renamed) { try { fs.unlinkSync(tmp); } catch {} }
+  record('settings_commit',performance.now()-started,{outcome});
+ }
 }
 export function load(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
@@ -104,11 +107,16 @@ export class Issues {
     if (changed) atomic(this.file, this.state);
   }
   clearRelationshipAlerts() {
+    let changed = false;
+    const now = Date.now();
     for (const key of Object.keys(this.state)) {
-      if (isRelationshipAlertKey(key)) {
-        this.resolve(key, { notify: false });
+      const old = this.state[key];
+      if (isRelationshipAlertKey(key) && (old?.active || old?.pending)) {
+        this.state[key] = { ...old, active: false, pending: false, count: 0, resolvedAt: now };
+        changed = true;
       }
     }
+    if (changed) atomic(this.file, this.state);
   }
   activeCount() { return Object.values(this.state).filter(x => x.active).length; }
 }

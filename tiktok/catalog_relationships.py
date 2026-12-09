@@ -31,6 +31,14 @@ PRIVACY_RECHECK = 7 * DAY
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_PROFILE_BYTES = 16 * 1024 * 1024
 TRANSIENT_RETRY = {"empty_response", "timeout", "session_bootstrap_failed", "network_error"}
+TRANSIENT_ERROR_CODES = frozenset({
+    "TIKTOK_ANON_SESSION_BOOTSTRAP_FAILED",
+    "TIKTOK_EMPTY_RESPONSE",
+    "TIKTOK_NETWORK_FAILED",
+    "TIKTOK_BROWSER_TRANSPORT_FAILED",
+    "TIKTOK_BROWSER_QUERY_TIMEOUT",
+    "TIKTOK_PROVIDER_TIMEOUT",
+})
 TRANSIENT_BACKOFF_STEPS = (300, 900, 3600, 10800, 21600, 43200)
 LARGE_PARTIAL_MIN_PAGES = 50
 LARGE_PARTIAL_MIN_BACKOFF = 900
@@ -202,7 +210,10 @@ class RelationshipScan:
             return "invalid_response"
         if not isinstance(data, dict):
             return "invalid_response"
-        status = str(data.get("statusCode", data.get("status_code")))
+        status_val = data.get("statusCode")
+        if status_val is None:
+            status_val = data.get("status_code")
+        status = str(status_val)
         if status == "10102":
             return "login_required"
         if status == "10222":
@@ -409,10 +420,13 @@ class TikTokRelationships:
             wall_offset = time.time() - current
             emit = log or (lambda *_args, **_kwargs: None)
             try:
-                future.result()
+                result = future.result()
             except Exception as error:
                 if str(error) == "TIKTOK_STOPPING":
                     self._handle_fetch_error(key, error, root, current, wall_offset, attempt, recent, emit)
+            else:
+                pending = self._build_pending(result, current, attempt)
+                self._persist_pending(key, pending, root, current, wall_offset, recent, emit)
 
     def _handle_fetch_error(self, key, error, root, now, wall_offset, attempt, recent, log):
         name, kind = key
@@ -431,12 +445,32 @@ class TikTokRelationships:
         log("TIKTOK_RELATIONSHIP_FETCH_FAILED", name, kind, reason=failure.safe_code,
             exception=diagnostic.get("exception"), networkError=diagnostic.get("networkError"),
             frames=diagnostic.get("frames", [])[-5:])
-        next_due = now + max(DAY, getattr(error, "retry_after", 0) or 0)
-        if next_due > now + DAY:
+        retry_after = getattr(error, "retry_after", 0) or 0
+        transient = (
+            failure.safe_code in TRANSIENT_ERROR_CODES
+            or failure.category in ("empty_response", "network", "transport", "storage_busy")
+            or failure.retryable
+        )
+        if transient:
+            delay = TRANSIENT_BACKOFF_STEPS[min(len(TRANSIENT_BACKOFF_STEPS) - 1, attempt)]
+            if self.jitter_ratio > 0:
+                delay += int(delay * random.uniform(0, self.jitter_ratio))
+            streak = min(len(TRANSIENT_BACKOFF_STEPS), attempt + 1)
+            next_due = now + max(delay, retry_after)
+            self.transient_attempts[key] = streak
             try:
-                store_stream_state(root, key, wall_offset, next_due, attempt, recent)
+                store_stream_state(root, key, wall_offset, next_due, streak, recent)
             except (OSError, sqlite3.Error):
                 log("TIKTOK_RELATIONSHIP_BACKOFF_WRITE_FAILED", name, kind)
+        else:
+            next_due = now + max(DAY, retry_after)
+            if next_due > now + DAY:
+                try:
+                    store_stream_state(root, key, wall_offset, next_due, attempt, recent)
+                except (OSError, sqlite3.Error):
+                    log("TIKTOK_RELATIONSHIP_BACKOFF_WRITE_FAILED", name, kind)
+        if self.max_daily_scans and len(recent) >= self.max_daily_scans:
+            next_due = max(next_due, recent[-self.max_daily_scans] + DAY)
         if key in self.streams:
             self.streams[key] = (next_due, None)
         if self.cooldown_seconds > 0:

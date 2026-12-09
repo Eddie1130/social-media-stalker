@@ -1,10 +1,11 @@
 """Build immutable-by-convention archive indexes from the existing export readers."""
 
 from collections import Counter
-from contextlib import suppress
-from dataclasses import dataclass
+from contextlib import closing, suppress
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
+import json
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -59,7 +60,9 @@ def safe_number(value):
 
 
 def first_value(query, key, default=""):
-    return query.get(key, [default])[0]
+    values = query.get(key)
+    value = values[0] if values else ""
+    return value if value != "" else default
 
 
 def validate_platform(value):
@@ -175,11 +178,53 @@ def x_metadata(event, account):
     return extra
 
 
+def load_tiktok_catalog(state):
+    db_file = state / "tiktok/catalog/catalog.sqlite"
+    if not db_file.exists():
+        return {}
+    grouped = {}
+    with closing(sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True, timeout=15.0)) as db:
+        db.execute("PRAGMA busy_timeout=15000")
+        db.execute("PRAGMA temp_store=MEMORY")
+        for row_id, owner, raw in db.execute(
+            "SELECT rowid, json_extract(data, '$.username'), data FROM items"
+        ):
+            if isinstance(owner, str) and owner:
+                grouped.setdefault(owner, []).append((row_id, raw))
+    return grouped
+
+
+def load_tiktok_active_jobs(root, state):
+    grouped = {}
+    prefixes = (str(root.resolve()) + "/", "/downloads/")
+    for subdir in ("captures", "processing"):
+        folder = state / "tiktok" / subdir
+        if not folder.is_dir() or folder.is_symlink():
+            continue
+        for file in folder.glob("*.json"):
+            with suppress(*READ_ERRORS):
+                job = read_json(state, str(file.relative_to(state)))
+                owner = job.get("username") if isinstance(job, dict) else None
+                if not isinstance(owner, str) or not owner:
+                    continue
+                for key in ("source", "dest"):
+                    value = job.get(key, "")
+                    if not isinstance(value, str):
+                        continue
+                    for prefix in prefixes:
+                        if value.startswith(prefix):
+                            grouped.setdefault(owner, set()).add(value[len(prefix):])
+    return grouped
+
+
 class ViewerSnapshot(Snapshot):
-    def __init__(self, root, state, platform, name, *, ig_id=None, ig_folder=None):
+    def __init__(self, root, state, platform, name, *, ig_id=None, ig_folder=None,
+                 tiktok_rows=None, tiktok_active_jobs=None):
         super().__init__(root, state, platform, name)
         self.ig_id = ig_id
         self.ig_folder = ig_folder
+        self._tiktok_rows = tiktok_rows
+        self._tiktok_active_jobs = tiktok_active_jobs
 
     def walk(self, relative):
         if not metadata_path(relative):
@@ -255,6 +300,49 @@ class ViewerSnapshot(Snapshot):
         record = super().x_record(result, event, files)
         record["meta"] = x_metadata({"kind": record.get("kind"), **event}, self.name)
         return record
+
+    def tiktok(self):
+        if self._tiktok_rows is None:
+            return super().tiktok()
+        folders = {self.name}
+        ready = []
+        for row_id, raw in self._tiktok_rows:
+            record = json.loads(raw)
+            folders.add(folder_name(record["folder"]))
+            if record.get("status") != "ready":
+                continue
+            item = record["item"]
+            ready.append((row_id, {
+                "kind": record["kind"], "id": item.get("id"),
+                "caption": item.get("caption", ""), "publishedAt": item.get("publishedAt"),
+                "url": public_url(item.get("url"), "tt") or f"https://www.tiktok.com/@{item.get('author', self.name)}/video/{item.get('id', '')}",
+                "files": record.get("files", []),
+            }))
+        self.records.extend(record for _, record in sorted(ready, key=lambda row: row[0]))
+        self.account_roots = ["tiktok/" + folder_name(folder) for folder in sorted(folders)]
+        for base in self.account_roots:
+            for category in ("posts", "reposts", "stories", "profile", "likes", "live"):
+                self.walk(base + "/" + category)
+        for record in self.records:
+            originals = []
+            for relative in record["files"]:
+                parts = PurePosixPath(relative).parts
+                if len(parts) >= 2 and parts[-2].endswith("_parts"):
+                    original = str(PurePosixPath(*parts[:-2]) / (parts[-2][:-6] + ".mp4"))
+                    self.add(original, True)
+                    if original in self.files:
+                        originals.append(original)
+                        continue
+                self.add(relative, True)
+                originals.append(relative)
+            record["files"] = list(dict.fromkeys(originals))
+        for relative in self._tiktok_active_jobs or ():
+            self.files.pop(relative, None)
+        for relative in self.files:
+            if "/live/" in relative:
+                stamp = re.search(r"(\d{8}_\d{6})_JST", relative)
+                self.records.append({"kind": "live", "url": f"https://www.tiktok.com/@{self.name}/live",
+                                     "recordedAtJST": stamp[1] if stamp else None, "files": [relative]})
 
 def health_rows(state):
     def optional(path):
@@ -483,6 +571,8 @@ class Catalog:
     accounts: tuple
     media: dict
     by_id: dict
+    by_account: dict = field(default_factory=dict)
+    by_platform: dict = field(default_factory=dict)
 
     def account_results(self, platform):
         summaries = {key: {"totalAccounts": 0, "totalPosts": 0, "countsByKind": {}} for key in PLATFORMS}
@@ -520,13 +610,29 @@ class Catalog:
             raise ValueError("INVALID_SORT")
         offset = query_int(query, "offset", 0, 0, 2**31 - 1)
         limit = query_int(query, "limit", 30, 1, 100)
+        needs_default_sort = False
+        if platform and account and self.by_account:
+            candidates = self.by_account.get((platform, account), ())
+        elif platform and self.by_platform:
+            candidates = self.by_platform.get(platform, ())
+        elif account and self.by_account:
+            buckets = [bucket for key in PLATFORMS if (bucket := self.by_account.get((key, account)))]
+            if len(buckets) == 1:
+                candidates = buckets[0]
+            else:
+                candidates = [post for bucket in buckets for post in bucket]
+                needs_default_sort = len(buckets) > 1
+        else:
+            candidates = self.posts
         matched = []
         facet_kinds, facet_media = Counter(), Counter()
-        for post in self.posts:
+        for post in candidates:
             value = post.value
             if (platform and value["platform"] != platform) or (account and value["account"] != account):
                 continue
             if alt == "1" and not value["meta"].get("hasAlt"):
+                continue
+            if alt == "0" and value["meta"].get("hasAlt"):
                 continue
             if start is not None and (post.published is None or post.published < start):
                 continue
@@ -545,6 +651,8 @@ class Catalog:
                 matched.append(post)
         if sort != "published_desc":
             matched.sort(key=POST_SORTS[sort])
+        elif needs_default_sort:
+            matched.sort(key=POST_SORTS["published_desc"])
         return {"total": len(matched), "offset": offset, "limit": limit, "hasMore": offset + limit < len(matched),
                 "facets": {"kinds": dict(facet_kinds), "mediaTypes": dict(facet_media)},
                 "items": [post.value for post in matched[offset:offset + limit]]}
@@ -580,8 +688,10 @@ def build_catalog(root, state, stats):
     ig_layout = object_value(read_json(state, "archive-layout.json", {}).get("accounts"))
     ig_active = {str(row.get("target")): name for name, row in health["ig"].items()
                  if str(row.get("target")).isdecimal()}
+    tiktok_catalog_present = False
     try:
         sqlite_guard(state, "tiktok/catalog/catalog.sqlite")
+        tiktok_catalog_present = True
     except FileNotFoundError:
         # The worker creates this marker once the catalog exists. A missing
         # required DB is a refresh failure rather than a fresh empty archive.
@@ -590,6 +700,8 @@ def build_catalog(root, state, stats):
                 raise ValueError("VIEWER_TIKTOK_HISTORY_REQUIRED")
         except FileNotFoundError:
             pass
+    tiktok_catalog = load_tiktok_catalog(state) if tiktok_catalog_present else {}
+    tiktok_active_jobs = load_tiktok_active_jobs(root, state)
     for platform, folder in PLATFORMS.items():
         directories = list_directories(root, platform, folder)
         names = set(directories) | set(health[platform])
@@ -625,8 +737,13 @@ def build_catalog(root, state, stats):
             row = object_value(health[platform].get(name))
             target_id = target_ids.get(name) or identifier(row.get("targetId"))
             try:
-                snapshot = ViewerSnapshot(root, state, platform, name, ig_id=target_ids.get(name) if platform == "ig" and str(target_ids.get(name)).isdecimal() else None,
-                                          ig_folder=ig_folders.get(name) or directories.get(name))
+                snapshot = ViewerSnapshot(
+                    root, state, platform, name,
+                    ig_id=target_ids.get(name) if platform == "ig" and str(target_ids.get(name)).isdecimal() else None,
+                    ig_folder=ig_folders.get(name) or directories.get(name),
+                    tiktok_rows=tiktok_catalog.get(name, ()) if platform == "tt" else None,
+                    tiktok_active_jobs=tiktok_active_jobs.get(name, ()) if platform == "tt" else None,
+                )
                 snapshot.collect()
                 archived, attachments = account_posts(snapshot, stats)
             except READ_ERRORS as error:
@@ -665,7 +782,19 @@ def build_catalog(root, state, stats):
                 **({"liveNow": row.get("liveNow")} if platform == "tt" else {}),
             })
     posts.sort(key=POST_SORTS["published_desc"])
-    return Catalog(tuple(posts), tuple(accounts), media, {post.value["id"]: post.value for post in posts})
+    by_account_lists = {}
+    by_platform_lists = {}
+    for post in posts:
+        p = post.value["platform"]
+        a = post.value["account"]
+        by_account_lists.setdefault((p, a), []).append(post)
+        by_platform_lists.setdefault(p, []).append(post)
+    by_account = {key: tuple(bucket) for key, bucket in by_account_lists.items()}
+    by_platform = {key: tuple(bucket) for key, bucket in by_platform_lists.items()}
+    return Catalog(
+        tuple(posts), tuple(accounts), media, {post.value["id"]: post.value for post in posts},
+        by_account, by_platform,
+    )
 
 
 class CatalogIndex:

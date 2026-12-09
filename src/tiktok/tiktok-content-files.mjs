@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { splitCaption, textChunks } from '../telegram/telegram-text.mjs';
 import { imageDimensions, photoFitsTelegram } from '../shared/video-attributes.mjs';
 
@@ -48,7 +48,7 @@ export function contentBody(root, event, action) {
     if (!category || !relative.startsWith(prefix) || relative.includes('\0') || relative.split(/[\\/]/).some(p => !p || p === '.' || p === '..') || !/\.(mp4|jpg|png|webp)$/.test(relative)) throw Error('TIKTOK_FILE_INVALID');
     const base = fs.realpathSync(root), file = fs.realpathSync(path.join(base, relative)), stat = fs.statSync(file);
     if (!file.startsWith(base + path.sep) || !stat.isFile() || stat.size < 12 || stat.size > 2_000_000_000) throw Error('TIKTOK_FILE_INVALID');
-    return 'file://' + file;
+    return pathToFileURL(file).href;
   };
   const body = structuredClone(action.body);
   if (body.media) for (const item of body.media) item.media = resolve(item.media);

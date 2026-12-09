@@ -34,6 +34,26 @@ export function showMember(id, filter, viewed) {
   return filter === 'all' || viewed.has(id) === (filter === 'viewed');
 }
 
+export function anySignal(signals) {
+  const active = signals.filter(Boolean);
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
+    return AbortSignal.any(active);
+  }
+  const controller = new AbortController();
+  const onAbort = (event) => {
+    for (const item of active) item.removeEventListener('abort', onAbort);
+    controller.abort(event?.target?.reason);
+  };
+  for (const item of active) {
+    if (item.aborted) {
+      controller.abort(item.reason);
+      return controller.signal;
+    }
+    item.addEventListener('abort', onAbort, { once: true });
+  }
+  return controller.signal;
+}
+
 export function changeFilters(query) {
   const kind = query.get('direction');
   const actionType = query.get('action');
@@ -528,7 +548,7 @@ export async function renderPage({ container, route, signal, navigate, updateQue
     activeRequest?.abort();
     const controller = new AbortController();
     activeRequest = controller;
-    const requestSignal = AbortSignal.any([signal, controller.signal]);
+    const requestSignal = anySignal([signal, controller.signal]);
     const current = { ...state };
     if (!append) {
       entries = new Map();

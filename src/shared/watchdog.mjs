@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { atomic, load, queue, Issues, staleReason, safe, log } from './error-monitor.mjs';
 
+const stateDir = process.env.IG_STATE_DIR || '/app/state';
 const shared = process.env.IG_MONITOR_DIR || '/app/state/monitor';
 const managed = controlEnabled(process.env);
 const own = process.env.IG_WATCHDOG_DIR || '/app/watchdog-state';
@@ -81,7 +82,7 @@ async function main() {
       let alert;
       try {
         alert = load(file, null);
-        if (!alert || typeof alert.text !== 'string' || alert.text.length > 3500) throw Error();
+        if (!alert || typeof alert.id !== 'string' || !alert.id || alert.id.length > 128 || typeof alert.text !== 'string' || alert.text.length > 3500) throw Error();
       } catch {
         corruptSeen = true;
         issues.fail('outbox-record', 'ALERT_RECORD_CORRUPT');
@@ -95,9 +96,14 @@ async function main() {
           const oldKey = /\n(target:([a-z0-9_.]+):[^\n]+)\n/.exec(alert.text);
           const issueKey = alert.issueKey || oldKey?.[1];
           const username = alert.username || oldKey?.[2];
+          let healthTargets = [];
+          if (!alert.usernames?.length && alert.target) {
+            try { healthTargets = load(path.join(stateDir, 'health.json'), {})?.targets || []; }
+            catch { healthTargets = []; }
+          }
           publishEvent(eventDirectory(process.env), { ...alert, version: 1, type: 'alert',
             at: Number.isFinite(alert.at) ? alert.at : Date.now(), issueKey, username,
-            usernames: alert.usernames?.length ? alert.usernames : alert.target ? (load(path.join('/app/state', 'health.json'), {})?.targets || []).filter(t => t.target === alert.target).map(t => t.username) : undefined }, 'alert:' + alert.id);
+            usernames: alert.usernames?.length ? alert.usernames : alert.target ? healthTargets.filter(t => t?.target === alert.target).map(t => t.username) : undefined }, 'alert:' + alert.id);
         }
         fs.unlinkSync(file);
         log('WATCHDOG_ALERT_ROUTED', { kind: safe(alert.kind), id: safe(alert.id) });

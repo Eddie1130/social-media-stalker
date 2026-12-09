@@ -423,6 +423,40 @@ class AnonymousRelationshipClientTest(unittest.TestCase):
                 row = db.execute("SELECT next_due_at, recent FROM tiktok_scan_schedule WHERE username='alice'").fetchone()
                 self.assertEqual(json.loads(row[1]), [])
 
+    def test_duplicate_request_breaks_loop_without_infinite_pagination(self):
+        calls = []
+
+        def list_handler(_s, qs, _h):
+            cursor = (qs["minCursor"][0], qs["maxCursor"][0])
+            calls.append(cursor)
+            if len(calls) == 1:
+                return HttpResponse(
+                    200,
+                    {"content-type": "application/json"},
+                    _list_json([_member(1)], has_more=True, min_cursor="50", max_cursor="10"),
+                )
+            # Same minCursor with different maxCursor bypasses seen_cursors,
+            # causing the client to re-request ("50", "0") -> duplicate_request.
+            return HttpResponse(
+                200,
+                {"content-type": "application/json"},
+                _list_json([_member(2)], has_more=True, min_cursor="50", max_cursor="20"),
+            )
+
+        factory, _, _ = self._make_factory(list_handler, detail_followers=100)
+        client = AnonymousRelationshipClient(
+            transport_factory=factory,
+            page_delay=0.0,
+            rotate_delay=0.0,
+            jitter_fn=lambda: 0.0,
+            max_pages=20,
+        )
+        result = client.fetch("alice", "followers")
+        self.assertEqual(calls, [("0", "0"), ("50", "0"), ("50", "0")])
+        self.assertEqual(result["scanStatus"], "partial")
+        self.assertEqual(result["diagnostics"]["reason"], "duplicate_request")
+        self.assertEqual(result["rows"], {"1": "member1", "2": "member2"})
+
 
 if __name__ == "__main__":
     unittest.main()

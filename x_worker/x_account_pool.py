@@ -17,7 +17,35 @@ import uuid
 
 ACCOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 ALLOWED_COOKIE_DOMAINS = {"x.com", "twitter.com"}
+COOKIE_DOMAIN_PRIORITY = {"x.com": 2, "twitter.com": 1}
 ALLOWED_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
+TWSCRAPE_DB_USER_VERSION = 4
+
+
+def _open_temp_file(target: Path) -> tuple[Path, object]:
+    tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        return tmp, os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _parse_lock_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        until = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=timezone.utc)
+    return until
 
 
 def _validate_proxy(proxy: str | None) -> tuple[bool, str | None]:
@@ -87,9 +115,9 @@ def parse_cookie_input(raw: str) -> dict[str, str]:
     elif "\t" in text or text.startswith("# Netscape HTTP Cookie File") or text.startswith("# HTTP Cookie File"):
         temp_path = None
         try:
-            with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as stream:
-                temp_path = Path(stream.name)
-                os.chmod(temp_path, 0o600)
+            temp_target = Path(tempfile.gettempdir()) / f"x-cookies-{uuid.uuid4().hex}.txt"
+            temp_path, stream = _open_temp_file(temp_target)
+            with stream:
                 if not text.startswith("#"):
                     stream.write("# Netscape HTTP Cookie File\n")
                 stream.write(text)
@@ -97,10 +125,14 @@ def parse_cookie_input(raw: str) -> dict[str, str]:
                     stream.write("\n")
             jar = http.cookiejar.MozillaCookieJar(str(temp_path))
             jar.load(ignore_discard=True, ignore_expires=True)
+            priorities: dict[str, int] = {}
             for cookie in jar:
                 domain = cookie.domain.lstrip(".").lower()
-                if domain in ALLOWED_COOKIE_DOMAINS and cookie.name and cookie.value:
-                    values[cookie.name] = cookie.value
+                priority = COOKIE_DOMAIN_PRIORITY.get(domain, 0)
+                if priority and cookie.name and cookie.value:
+                    if priority >= priorities.get(cookie.name, 0):
+                        values[cookie.name] = cookie.value
+                        priorities[cookie.name] = priority
         except Exception as error:
             raise ValueError("X_COOKIES_INVALID") from error
         finally:
@@ -149,6 +181,9 @@ def _ensure_accounts_table(conn: sqlite3.Connection) -> set[str]:
         # twscrape Account.from_rs unpacks every column into Account(**doc); extra columns raise TypeError.
         conn.execute("ALTER TABLE accounts DROP COLUMN inactive_reason")
         columns.discard("inactive_reason")
+    user_version_row = conn.execute("PRAGMA user_version").fetchone()
+    if user_version_row and user_version_row[0] == 0:
+        conn.execute(f"PRAGMA user_version = {TWSCRAPE_DB_USER_VERSION}")
     return columns
 
 
@@ -161,10 +196,8 @@ def _count_locks(locks_raw: str | None, now: datetime) -> tuple[int, int]:
     total = len(locks)
     active = 0
     for value in locks.values():
-        until = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        if until.tzinfo is None:
-            until = until.replace(tzinfo=timezone.utc)
-        if until > now:
+        until = _parse_lock_time(value)
+        if until is not None and until > now:
             active += 1
     return total, active
 
@@ -190,9 +223,10 @@ def upsert_account_cookies(
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     now = now or datetime.now(timezone.utc)
 
-    conn = sqlite3.connect(path, timeout=10)
+    conn = sqlite3.connect(path, timeout=10, isolation_level=None)
     try:
         conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("BEGIN IMMEDIATE")
         columns = _ensure_accounts_table(conn)
         if not {"username", "active", "locks", "cookies"}.issubset(columns):
             raise ValueError("X_ACCOUNTS_DB_INVALID")
@@ -259,9 +293,21 @@ def upsert_account_cookies(
             final_active = bool(reactivate)
             final_has_proxy = bool(proxy_value) if update_proxy else False
 
-        conn.commit()
+        conn.execute("COMMIT")
     except sqlite3.Error as error:
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
         raise ValueError("X_ACCOUNTS_DB_INVALID") from error
+    except BaseException:
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        raise
     finally:
         conn.close()
 
@@ -282,17 +328,20 @@ def upsert_account_cookies(
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
+    if path.is_symlink():
+        raise ValueError("X_UNSAFE_PATH")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    tmp = None
     try:
-        with tmp.open("x", encoding="utf-8") as stream:
-            os.chmod(tmp, 0o600)
+        tmp, stream = _open_temp_file(path)
+        with stream:
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
-        tmp.replace(path)
+        os.replace(tmp, path)
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def _select_sync_account(db_path: Path, explicit: str | None) -> str | None:
@@ -321,6 +370,9 @@ def sync_cookie_file(
     username: str | None = None,
     marker_path: Path | str | None = None,
     now: datetime | None = None,
+    force: bool = False,
+    proxy: str | None = None,
+    user_agent: str | None = None,
 ) -> dict:
     """Sync a cookie file into accounts.db only when explicitly updated.
 
@@ -335,7 +387,7 @@ def sync_cookie_file(
     if target_account is None:
         return {"status": "skipped", "reason": "multiple_accounts_require_explicit_name", "updated": False}
 
-    marker = _validate_path(marker_path) if marker_path else db.parent / f".cookie-{target_account}.sha256"
+    marker = _validate_path(marker_path) if marker_path else _validate_path(db.parent / f".cookie-{target_account}.sha256")
     fingerprint = hashlib.sha256(
         json.dumps([parsed, source.stat().st_mtime_ns], sort_keys=True).encode("utf-8")
     ).hexdigest()
@@ -354,9 +406,17 @@ def sync_cookie_file(
         finally:
             conn.close()
 
-    if account_exists and marker.is_file() and marker.read_text(encoding="utf-8").strip() == fingerprint:
+    if not force and account_exists and marker.is_file() and marker.read_text(encoding="utf-8").strip() == fingerprint:
         return {"status": "unchanged", "updated": False}
 
-    result = upsert_account_cookies(db, target_account, parsed, reactivate=True, now=now)
+    result = upsert_account_cookies(
+        db,
+        target_account,
+        parsed,
+        reactivate=True,
+        now=now,
+        proxy=proxy,
+        user_agent=user_agent,
+    )
     _atomic_write_text(marker, fingerprint)
     return {**result, "updated": True}

@@ -29,3 +29,23 @@ for (const [platform, key, create, prefix] of [
   assert.ok(!account.reply_markup.inline_keyboard.flat().some(b => b.callback_data === action));
   assert.match(click(4, action).text, /已封存/);
 });
+
+test('createCachedJsonReader caches unchanged catalog files and invalidates on update or deletion', async t => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { createCachedJsonReader } = await import('../../src/telegram/telegram-control.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'json-cache-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'catalog-1.json');
+  fs.writeFileSync(file, JSON.stringify({ version: 1 }));
+  const read = createCachedJsonReader();
+  const first = read(file, null);
+  const second = read(file, null);
+  assert.strictEqual(first, second, 'unchanged file should return cached object');
+  fs.writeFileSync(file, JSON.stringify({ version: 2, changed: true }));
+  const third = read(file, null);
+  assert.deepEqual(third, { version: 2, changed: true });
+  fs.unlinkSync(file);
+  assert.equal(read(file, null), null);
+});

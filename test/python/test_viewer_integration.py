@@ -90,6 +90,17 @@ class ViewerIntegrationTest(unittest.TestCase):
         self.assertIn("text/html", reply.getheader("Content-Type"))
         self.assertIn("frame-ancestors 'none'", reply.getheader("Content-Security-Policy"))
         self.assertIn(b"/app.js", page)
+        page_etag = reply.getheader("ETag")
+        self.assertTrue(page_etag)
+        reply_304, body_304 = self.response(conn, "/status", status=304, headers={"If-None-Match": page_etag})
+        self.assertEqual(body_304, b"")
+        self.assertEqual(reply_304.getheader("ETag"), page_etag)
+
+        js_reply, _ = self.response(conn, "/app.js")
+        js_etag = js_reply.getheader("ETag")
+        self.assertTrue(js_etag)
+        _, js_304 = self.response(conn, "/app.js", status=304, headers={"If-None-Match": js_etag})
+        self.assertEqual(js_304, b"")
 
     def test_origin_denies_unauthenticated_requests(self):
         try:
@@ -134,6 +145,30 @@ class ViewerIntegrationTest(unittest.TestCase):
         server._stop_index.wait = fake_wait
         server._refresh()
         self.assertEqual(waits, [15, 900])
+
+    def test_server_close_joins_index_worker_before_closing_relationships(self):
+        server = build_server(env=self.env, address=("127.0.0.1", 0))
+        events = []
+        started = threading.Event()
+
+        def fake_refresh():
+            started.set()
+            server._stop_index.wait(2)
+            events.append("index_exited")
+
+        original_close = server.relationships.close
+
+        def tracked_close():
+            events.append("relationships_closed")
+            original_close()
+
+        server._refresh = fake_refresh
+        server.relationships.close = tracked_close
+        server.start_index()
+        self.assertTrue(started.wait(timeout=2))
+        self.assertEqual(server._executor._max_workers, 16)
+        server.server_close()
+        self.assertEqual(events, ["index_exited", "relationships_closed"])
 
 
 if __name__ == "__main__":

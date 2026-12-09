@@ -9,6 +9,11 @@ services:
       - telegram-local-data:/var/lib/telegram-bot-api
       - ${IG_DOWNLOAD_DIR:-./downloads}:/downloads:ro
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
 
   tiktok-vpn:
     ports:
@@ -24,6 +29,11 @@ services:
     healthcheck:
       interval: 30s
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
 
   tiktok-browser-resolver:
     build: ./tiktok/browser-resolver
@@ -35,10 +45,21 @@ services:
       RESOLVER_BIND: 127.0.0.1
       RESOLVER_PORT: "8787"
     volumes:
-      - ./data/tiktok/cookies.json:/app/cookies.json:ro
+      - ${IG_DATA_DIR:-./data}/tiktok/cookies.json:/app/cookies.json:ro
       - tiktok-browser-profile:/data/profile
     shm_size: 512mb
     restart: unless-stopped
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; assert urlopen('http://127.0.0.1:8787/health', timeout=3).status == 200"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
 
   tiktok-watch:
     platform: linux/amd64
@@ -60,7 +81,7 @@ services:
       TIKTOK_COOKIE_FILE: /app/cookies.json
       IG_TELEGRAM_CONTROL: ${IG_TELEGRAM_CONTROL:-1}
     volumes:
-      - ${TIKTOK_LIVE_WATCH_COOKIE_PATH:-./data/tiktok/cookies.json}:/app/cookies.json:ro
+      - ${TIKTOK_LIVE_WATCH_COOKIE_PATH:-${IG_DATA_DIR:-./data}/tiktok/cookies.json}:/app/cookies.json:ro
       - ${IG_DATA_DIR:-./data}/control:/app/control:ro
       - ${IG_DATA_DIR:-./data}/watch:/app/state
       - ${IG_DOWNLOAD_DIR:-./downloads}:/downloads
@@ -71,6 +92,11 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
 
   tiktok-catalog:
     shm_size: 512mb
@@ -98,6 +124,7 @@ services:
         condition: service_started
       stalker-telegram:
         condition: service_healthy
+    env_file: [.env.tiktok]
     environment:
       ARCHIVE_PRESSURE_ENABLED: ${ARCHIVE_PRESSURE_ENABLED:-1}
       TIKTOK_CATALOG_QUERY_TIMEOUT_SECONDS: ${TIKTOK_CATALOG_QUERY_TIMEOUT_SECONDS:-180}
@@ -124,7 +151,7 @@ services:
       IG_TELEGRAM_CONTROL: ${IG_TELEGRAM_CONTROL:-1}
     volumes:
       - tiktok-catalog-profile:/data/catalog-profile
-      - ./data/tiktok/cookies.json:/app/cookies.json:ro
+      - ${IG_DATA_DIR:-./data}/tiktok/cookies.json:/app/cookies.json:ro
       - ${IG_DATA_DIR:-./data}/control:/app/control:ro
       - ${IG_DATA_DIR:-./data}/watch:/app/state
       - ${IG_DOWNLOAD_DIR:-./downloads}:/downloads
@@ -136,7 +163,11 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
 
   tiktok-login:
     profiles: [tiktok-login]
@@ -152,9 +183,14 @@ services:
       TIKTOK_COOKIE_FILE: /app/cookies.json
     volumes:
       - tiktok-catalog-profile:/data/catalog-profile
-      - ./data/tiktok/cookies.json:/app/cookies.json:ro
+      - ${IG_DATA_DIR:-./data}/tiktok/cookies.json:/app/cookies.json:ro
     shm_size: 512mb
     restart: "no"
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
 
   stalker-telegram:
     environment:

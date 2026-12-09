@@ -181,6 +181,9 @@ export function createShell(navigate) {
 
     accountNav.replaceChildren();
     if (!route.platform) return;
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function' && !window.matchMedia('(min-width: 768px)').matches) {
+      return;
+    }
     fetchJson(`/api/accounts?platform=${route.platform}`, { signal }).then(({ items }) => {
       if (signal.aborted || !items?.length) return;
       accountNav.append(node('h2', '', '切換帳號'));

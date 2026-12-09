@@ -4,13 +4,15 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { writeSnapshot } from '../shared/atomic-state-store.mjs';
 import { archiveLimits } from '../shared/archive-pressure.mjs';
 import { fetchCatalog } from './catalog-watch.mjs';
+import { PROFILE_ENRICH_MAX_BATCH } from './catalog-api.mjs';
 import { boundedInt, relationshipArchive, relationshipMember, relationshipProfileRequest,
   validRelationshipUsername, verifyProfileIdentity } from './ig-relationships.mjs';
+
+export { PROFILE_ENRICH_MAX_BATCH };
 
 const MINUTE_MS = 60000;
 const DAY_MS = 24 * 60 * MINUTE_MS;
 const REQUEST_TIMEOUT = 12000;
-const MAX_BATCH = 50;
 const MAX_DAILY_LIMIT = 50000;
 const MIN_IDLE_TIME = 22000;
 const MAX_IDLE_TIME = 105000;
@@ -30,15 +32,15 @@ const breakerReason = reason => ['CATALOG_SESSION_INVALID_CHECKPOINT_REQUIRED', 
 const structuralError = reason => ['CATALOG_RELATIONSHIP_PROFILE_INVALID', 'CATALOG_PROFILE_ENRICH_SCHEMA_ERROR',
   'CATALOG_SERVER_OR_GRAPHQL_ERROR', 'CATALOG_NON_JSON_RESPONSE'].includes(reason);
 
-export function validateEnrichmentPlan({ candidates, deadline, delayMs, structureErrors }, now = Date.now()) {
-  if (!Array.isArray(candidates) || candidates.length < 1 || candidates.length > MAX_BATCH ||
+export function validateEnrichmentPlan({ candidates, deadline, delayMs, structureErrors }, now = Date.now(), profileDoc) {
+  if (!Array.isArray(candidates) || candidates.length < 1 || candidates.length > PROFILE_ENRICH_MAX_BATCH ||
       !candidates.every(validCandidate) || new Set(candidates.map(candidate => candidate.id)).size !== candidates.length ||
       !Number.isSafeInteger(deadline) || deadline <= now || deadline > now + MAX_IDLE_TIME ||
       !Number.isSafeInteger(delayMs) || delayMs < 1000 || delayMs > MINUTE_MS ||
       !Number.isSafeInteger(structureErrors) || structureErrors < 0 || structureErrors >= STRUCTURE_FAILURES) {
     throw Error('CATALOG_PROFILE_ENRICH_INVALID_PLAN');
   }
-  return candidates.map(candidate => relationshipProfileRequest(candidate.id));
+  return candidates.map(candidate => relationshipProfileRequest(candidate.id, profileDoc));
 }
 
 export function profileEnrichmentDetails(user, candidate, now = Date.now()) {
@@ -127,7 +129,7 @@ export class InstagramProfileEnrichment {
     now = Date.now, pressure = archiveLimits }) {
     Object.assign(this, { root, env, control, log, fetcher, archive, now, pressure });
     this.file = path.join(stateDir, 'relationships', 'instagram-profile-enrichment.json');
-    this.batchSize = boundedInt(env.IG_PROFILE_ENRICH_BATCH_SIZE, 20, 1, MAX_BATCH);
+    this.batchSize = boundedInt(env.IG_PROFILE_ENRICH_BATCH_SIZE, 20, 1, PROFILE_ENRICH_MAX_BATCH);
     this.delay = boundedInt(env.IG_PROFILE_ENRICH_DELAY_MS, 8000, 1000, MINUTE_MS);
     this.dailyLimit = boundedInt(env.IG_PROFILE_ENRICH_DAILY_LIMIT, 400, 1, MAX_DAILY_LIMIT);
     this.ttlMs = boundedInt(env.IG_PROFILE_ENRICH_TTL_DAYS, 30, 1, 365) * DAY_MS;

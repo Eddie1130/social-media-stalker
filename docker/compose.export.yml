@@ -5,8 +5,11 @@ services:
       context: .
       dockerfile: docker/Dockerfile.export
     init: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: ${ARCHIVE_EXPORT_MEMORY_LIMIT:-256m}
     environment:
-      ARCHIVE_EXPORT_BASE_URL: ${ARCHIVE_EXPORT_BASE_URL:-https://download.eddieli1130.dpdns.org}
+      ARCHIVE_EXPORT_BASE_URL: ${ARCHIVE_EXPORT_BASE_URL:-https://download.example.com}
       IG_ARCHIVE_DIR: /downloads
       IG_STATE_DIR: /watch
       IG_CONTROL_DIR: /control

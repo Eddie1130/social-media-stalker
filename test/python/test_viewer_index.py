@@ -1,6 +1,8 @@
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -277,6 +279,60 @@ class CatalogTests(unittest.TestCase):
         headers = catalog.search({"platform": ["x"], "account": ["alice"], "kind": ["header"], "sort": ["published_desc"]})
         self.assertEqual(headers["total"], 1)
         self.assertEqual(account["headerUrl"], headers["items"][0]["media"][0]["url"])
+
+    def test_has_alt_zero_blank_params_and_account_bucket_index(self):
+        self.x()
+        self.ig()
+        self.assertTrue(self.index.refresh())
+        catalog = self.index.current
+
+        # hasAlt=0 excludes posts with ALT text and keeps posts without ALT text.
+        with_alt = catalog.search({"platform": ["x"], "account": ["alice"], "hasAlt": ["1"]})
+        without_alt = catalog.search({"platform": ["x"], "account": ["alice"], "hasAlt": ["0"]})
+        self.assertEqual(with_alt["total"], 1)
+        self.assertEqual(with_alt["items"][0]["caption"], "Timeline")
+        self.assertEqual(without_alt["total"], 1)
+        self.assertEqual(without_alt["items"][0]["caption"], "Text only")
+
+        # Blank query parameters fall back to defaults instead of raising 400.
+        defaulted = catalog.search({
+            "platform": ["x"], "account": ["alice"], "limit": [""], "offset": [""],
+            "sort": [""], "mediaType": [""], "hasAlt": [""], "from": [""], "to": [""],
+        })
+        self.assertEqual(defaulted["total"], 2)
+        self.assertEqual(defaulted["limit"], 30)
+        self.assertEqual(defaulted["offset"], 0)
+
+        # by_account bucket holds only posts for that (platform, account).
+        self.assertIn(("x", "alice"), catalog.by_account)
+        self.assertEqual(len(catalog.by_account[("x", "alice")]), 2)
+        self.assertEqual(len(catalog.by_account[("ig", "alice")]), 2)
+
+    def test_tiktok_catalog_sqlite_opened_once_for_multiple_accounts(self):
+        db_file = self.state / "tiktok/catalog/catalog.sqlite"
+        db_file.parent.mkdir(parents=True, exist_ok=True)
+        for user, video_id in (("alice", "1001"), ("bravo", "2002"), ("carol", "3003")):
+            rel = f"tiktok/{user}/posts/{video_id}.mp4"
+            self.write(self.root, rel, b"video-bytes")
+        with closing(sqlite3.connect(db_file)) as db:
+            with db:
+                db.execute("CREATE TABLE items (data TEXT NOT NULL)")
+                for user, video_id in (("alice", "1001"), ("bravo", "2002"), ("carol", "3003")):
+                    payload = {
+                        "username": user, "folder": user, "kind": "post", "status": "ready",
+                        "item": {"id": video_id, "caption": f"clip-{user}", "publishedAt": 1767225600},
+                        "files": [f"tiktok/{user}/posts/{video_id}.mp4"],
+                    }
+                    db.execute("INSERT INTO items(data) VALUES (?)", (json.dumps(payload),))
+        with patch("viewer.catalog_index.sqlite3.connect", wraps=sqlite3.connect) as connect:
+            self.assertTrue(self.index.refresh())
+        connect.assert_called_once()
+        catalog = self.index.current
+        self.assertEqual(len(catalog.account_results("tt")["items"]), 3)
+        for user in ("alice", "bravo", "carol"):
+            result = catalog.search({"platform": ["tt"], "account": [user]})
+            self.assertEqual(result["total"], 1)
+            self.assertEqual(result["items"][0]["caption"], f"clip-{user}")
 
 
 if __name__ == "__main__":

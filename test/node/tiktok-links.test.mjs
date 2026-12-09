@@ -47,3 +47,19 @@ test('accepts shared LIVE links and preserves the intended room', () => {
   assert.equal(parseTikTokLink(short), short);
   assert.equal(parseTikTokLink('https://www.tiktok.com/@alice/live?room_id=123&tracking=x'), 'https://www.tiktok.com/@alice/live?room_id=123');
 });
+
+test('supports m.tiktok.com and mobile.tiktok.com links and encodes special filenames via pathToFileURL', async t => {
+  const { fileURLToPath } = await import('node:url');
+  assert.equal(parseTikTokLink('https://m.tiktok.com/@alice/video/123?foo=bar'), 'https://m.tiktok.com/@alice/video/123');
+  assert.equal(parseTikTokLink('https://mobile.tiktok.com/@alice/photo/456'), 'https://mobile.tiktok.com/@alice/photo/456');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tt-url-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const rel = 'tiktok/alice/posts/1/clip #1 50%.mp4';
+  const abs = path.join(root, rel);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, Buffer.alloc(32));
+  const body = contentBody(root, { username: 'alice', kind: 'post' }, { body: { video: 'local:' + rel } });
+  assert.ok(body.video.includes('%23') && body.video.includes('%25') && body.video.includes('%20'));
+  assert.equal(fileURLToPath(body.video), fs.realpathSync(abs));
+});

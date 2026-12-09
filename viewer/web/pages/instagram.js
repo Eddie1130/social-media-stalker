@@ -208,7 +208,7 @@ function openStories(groups, firstGroup, firstPost, account, routeSignal) {
       video.controls = false;
       video.addEventListener('timeupdate', () => {
         if (Number.isFinite(video.duration) && video.duration > 0) {
-          setBar(segment, (mediaIndex + video.currentTime / video.duration) / post.media.length);
+          setBar(segment, (mediaIndex + video.currentTime / video.duration) / (post.media?.length || 1));
         }
       });
       video.addEventListener('ended', () => step(1), { once: true });
@@ -277,36 +277,107 @@ function groupByDate(items) {
   return groups;
 }
 
-function renderItems(body, items, context) {
-  const { account, tab, view, signal, routeSignal, playback } = context;
+function feedCard(item, context) {
+  const { account, signal, playback } = context;
+  return element('article', 'ig-feed-card',
+    archiveEmbed(item, mediaSignal => element('div', '',
+      item.media?.length > 0 ? carousel(item.media, {
+        signal: mediaSignal, muted: playback.muted, rememberMuted: value => { playback.muted = value; },
+      }) : null,
+      postContents(account, item)), { signal }));
+}
+
+function appendStoryItems(body, items, context, state) {
+  const { account, tab, routeSignal } = context;
+  for (const item of items) {
+    if (!['story', 'highlight'].includes(item.kind)) continue;
+    const highlight = item.kind === 'highlight';
+    const key = highlight ? `highlight:${item.meta?.highlightId || item.meta?.parent || item.id}` : 'stories';
+    let group = state.groupById.get(key);
+    if (!group) {
+      group = { id: key, label: highlight ? item.meta?.highlightTitle || '精選' : '限時動態', posts: [] };
+      state.groupById.set(key, group);
+      state.groups.push(group);
+    }
+    group.posts.push(item);
+    const sectionLabel = tab === 'stories'
+      ? (Number.isNaN(Date.parse(item.publishedAt)) ? '日期不明' : `${jstDay.format(Date.parse(item.publishedAt))} JST`)
+      : group.label;
+    const sectionKey = `${group.id}\0${sectionLabel}`;
+    let grid = state.grids.get(sectionKey);
+    if (!grid) {
+      grid = element('div', 'ig-grid is-story');
+      state.grids.set(sectionKey, grid);
+      body.append(element('section', 'ig-story-collection', element('h2', '', sectionLabel), grid));
+    }
+    const targetGroup = group;
+    grid.append(tile(item, () => openStories(
+      state.groups, state.groups.indexOf(targetGroup), targetGroup.posts.indexOf(item), account, routeSignal,
+    )));
+  }
+}
+
+function renderItems(body, items, context, storyState) {
+  const { account, tab, view, routeSignal } = context;
   if (tab === 'stories' || tab === 'highlights') {
     const groups = storyGroups(items);
+    const state = {
+      groups,
+      groupById: new Map(groups.map(group => [group.id, group])),
+      grids: new Map(),
+    };
+    storyState.current = state;
     for (const [groupIndex, group] of groups.entries()) {
       const collections = tab === 'stories' ? groupByDate(group.posts) : new Map([[group.label, group.posts]]);
       for (const [label, posts] of collections) {
         const grid = element('div', 'ig-grid is-story', posts.map(item => tile(item,
-          () => openStories(groups, groupIndex, group.posts.indexOf(item), account, routeSignal))));
+          () => openStories(state.groups, groupIndex, group.posts.indexOf(item), account, routeSignal))));
+        state.grids.set(`${group.id}\0${label}`, grid);
         body.append(element('section', 'ig-story-collection', element('h2', '', label), grid));
       }
     }
     return;
   }
+  storyState.current = null;
   if (tab === 'avatars') {
     body.append(element('ol', 'ig-avatar-timeline', items.map(item =>
       element('li', '', postTime(item), tile(item, () => openPost(item, context))))));
     return;
   }
   if (view === 'feed' && tab === 'posts') {
-    body.append(element('div', 'ig-feed', items.map(item => element('article', 'ig-feed-card',
-      archiveEmbed(item, mediaSignal => element('div', '',
-        item.media?.length > 0 ? carousel(item.media, {
-          signal: mediaSignal, muted: playback.muted, rememberMuted: value => { playback.muted = value; },
-        }) : null,
-        postContents(account, item)), { signal })))));
+    body.append(element('div', 'ig-feed', items.map(item => feedCard(item, context))));
     return;
   }
   const style = tab === 'reels' ? 'is-reels' : view === 'portrait' ? 'is-portrait' : '';
   body.append(element('div', `ig-grid ${style}`, items.map(item => tile(item, () => openPost(item, context)))));
+}
+
+function appendItems(body, added, context, storyState) {
+  const { tab, view } = context;
+  if (tab === 'stories' || tab === 'highlights') {
+    if (storyState.current) {
+      appendStoryItems(body, added, context, storyState.current);
+      return;
+    }
+  }
+  if (tab === 'avatars') {
+    const list = body.querySelector('.ig-avatar-timeline');
+    if (list) {
+      list.append(...added.map(item => element('li', '', postTime(item), tile(item, () => openPost(item, context)))));
+      return;
+    }
+  }
+  if (view === 'feed' && tab === 'posts') {
+    const feed = body.querySelector('.ig-feed');
+    if (feed) {
+      feed.append(...added.map(item => feedCard(item, context)));
+      return;
+    }
+  }
+  const grid = body.querySelector('.ig-grid');
+  if (grid) {
+    grid.append(...added.map(item => tile(item, () => openPost(item, context))));
+  }
 }
 
 async function renderStoryTray(slot, { route, signal, account }) {
@@ -332,6 +403,7 @@ async function renderStoryTray(slot, { route, signal, account }) {
 
 export async function renderPage(context) {
   const playback = { muted: true };
+  const storyState = { current: null };
   await mountPlatform(context, {
     name: 'Instagram',
     tabs: instagramTabs,
@@ -345,6 +417,7 @@ export async function renderPage(context) {
         Number.isFinite(official) ? `官方 ${formatNumber(official)}` : null)];
     },
     supplement: renderStoryTray,
-    renderItems: (body, items, details) => renderItems(body, items, { ...details, playback }),
+    renderItems: (body, items, details) => renderItems(body, items, { ...details, playback }, storyState),
+    appendItems: (body, added, details) => appendItems(body, added, { ...details, playback }, storyState),
   });
 }

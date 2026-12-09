@@ -80,17 +80,17 @@ def cookie_version(cookies):
 
 
 class BrowserTransport:
-    def __init__(self, name, cookies, manual=False):
+    def __init__(self, name, cookies):
         self.lease = None
         self.engine = None
         self.context = None
         try:
-            self.open(name, cookies, manual)
+            self.open(name, cookies)
         except Exception:
             self.close()
             raise
 
-    def open(self, name, cookies, manual):
+    def open(self, name, cookies):
         from playwright.sync_api import sync_playwright
 
         self.engine = sync_playwright().start()
@@ -101,34 +101,21 @@ class BrowserTransport:
         self.lease = ProfileLease(profile)
         self.context = self.engine.chromium.launch_persistent_context(
             str(profile),
-            headless=not manual,
-            service_workers="allow" if manual else "block",
+            headless=True,
+            service_workers="block",
             args=["--no-sandbox", "--disable-dev-shm-usage"],
             viewport={"width": 1280, "height": 800},
         )
-        if not manual:
-            self.context.route("**/*", self.guard)
-            # A routed socket stays disconnected unless connect_to_server() is called.
-            # Do not synchronously close it inside this callback: that can stall the sync driver.
-            self.context.route_web_socket("**/*", lambda socket: None)
+        self.context.route("**/*", self.guard)
+        # A routed socket stays disconnected unless connect_to_server() is called.
+        # Do not synchronously close it inside this callback: that can stall the sync driver.
+        self.context.route_web_socket("**/*", lambda socket: None)
         self.restore_cookies(profile, cookies)
-        if manual:
-            self.page = self.context.new_page()
-        else:
-            self.prepare_reader_page()
-        self.profile_url = (
-            "https://www.tiktok.com/login"
-            if manual
-            else f"https://www.tiktok.com/@{name}"
+        self.prepare_reader_page()
+        self.profile_url = f"https://www.tiktok.com/@{name}"
+        self.navigation = self.page.goto(
+            self.profile_url, wait_until="domcontentloaded", timeout=60000
         )
-        try:
-            self.navigation = self.page.goto(
-                self.profile_url, wait_until="domcontentloaded", timeout=60000
-            )
-        except Exception:
-            if not manual:
-                raise
-            self.navigation = None
         self.page.wait_for_timeout(5000)
 
     def restore_cookies(self, profile, cookies):

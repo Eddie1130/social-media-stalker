@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
-from threading import BoundedSemaphore, Event, RLock, Thread
+from threading import BoundedSemaphore, Event, Lock, RLock, Thread
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -112,6 +112,7 @@ class AvatarCache:
         self.max_bytes = max_bytes if max_bytes is not None else positive_env("AVATAR_CACHE_MAX_MB", 500) * 1024**2
         self.max_files = max_files if max_files is not None else positive_env("AVATAR_CACHE_MAX_FILES", 50000)
         self.lock = RLock()
+        self._prune_lock = Lock()
         self.gate = BoundedSemaphore(4)
         self.stop = Event()
         self.prune_requested = Event()
@@ -129,8 +130,8 @@ class AvatarCache:
             self.thread.join(timeout=1)
 
     def health(self):
-        with self.lock:
-            return dict(self.summary)
+        # Read the atomically replaced summary snapshot without blocking /health on prune I/O.
+        return dict(self.summary)
 
     def _run(self):
         while not self.stop.is_set():
@@ -156,11 +157,17 @@ class AvatarCache:
                 with safe_open(self.root, path.relative_to(self.root).as_posix()) as stream:
                     info = os.fstat(stream.fileno())
                     data = stream.read(MAX_BYTES + 1)
-                if len(data) <= MAX_BYTES and image_type(data) == suffix:
-                    now = time.time()
-                    if now - info.st_mtime > 3600:
-                        os.utime(path, (now, now), follow_symlinks=False)
-                    return data, suffix
+                    if len(data) <= MAX_BYTES and image_type(data) == suffix:
+                        now = time.time()
+                        if now - info.st_mtime > 3600:
+                            if os.utime in os.supports_fd:
+                                try:
+                                    os.utime(stream.fileno(), (now, now))
+                                except NotImplementedError:
+                                    os.utime(path, (now, now), follow_symlinks=False)
+                            else:
+                                os.utime(path, (now, now), follow_symlinks=False)
+                        return data, suffix
             except (OSError, ValueError):
                 continue
         return None
@@ -172,6 +179,13 @@ class AvatarCache:
             if not stat.S_ISDIR(path.lstat().st_mode):
                 raise OSError("AVATAR_DIRECTORY_INVALID")
         path = directory / f"{identifier}.{suffix}"
+        old_size = None
+        try:
+            old_info = path.lstat()
+            if stat.S_ISREG(old_info.st_mode):
+                old_size = old_info.st_size
+        except FileNotFoundError:
+            pass
         with tempfile.NamedTemporaryFile(dir=directory, prefix=".avatar-", delete=False) as stream:
             temp = Path(stream.name)
             try:
@@ -180,13 +194,31 @@ class AvatarCache:
                 os.replace(temp, path)
             finally:
                 temp.unlink(missing_ok=True)
-        self.summary["files"] += 1
-        self.summary["bytes"] += len(data)
-        if self.summary["bytes"] > self.max_bytes or self.summary["files"] > self.max_files:
+        delta_files = 0 if old_size is not None else 1
+        delta_bytes = len(data) - (old_size or 0)
+        for other_suffix in TYPES:
+            if other_suffix == suffix:
+                continue
+            other = directory / f"{identifier}.{other_suffix}"
+            try:
+                other_info = other.lstat()
+                if not stat.S_ISREG(other_info.st_mode):
+                    continue
+                other.unlink()
+                delta_files -= 1
+                delta_bytes -= other_info.st_size
+            except FileNotFoundError:
+                continue
+        current = self.summary
+        files = max(0, current["files"] + delta_files)
+        total_bytes = max(0, current["bytes"] + delta_bytes)
+        self.summary = {"files": files, "bytes": total_bytes, "lastPruneAt": current["lastPruneAt"]}
+        if total_bytes > self.max_bytes or files > self.max_files:
             if self.thread:
                 self.prune_requested.set()
             else:
-                self.prune()
+                return True
+        return False
 
     def get(self, platform, identifier, source, refresh):
         directory = self._directory(platform, identifier)
@@ -200,6 +232,7 @@ class AvatarCache:
                 return None
             self.negative.pop(key, None)
             self.inflight.add(key)
+        need_prune = False
         try:
             result, expired = download(platform, source())
             if expired:
@@ -207,13 +240,18 @@ class AvatarCache:
             with self.lock:
                 if result:
                     try:
-                        self._store(directory, identifier, *result)
+                        need_prune = self._store(directory, identifier, *result)
                     except OSError:
                         pass
                 else:
                     self.negative[key] = time.monotonic() + 60
                     if len(self.negative) > 4096:
                         self.negative.popitem(last=False)
+            if need_prune:
+                try:
+                    self.prune()
+                except OSError:
+                    pass
             return result
         finally:
             with self.lock:
@@ -222,7 +260,7 @@ class AvatarCache:
 
     def prune(self, now=None):
         now = time.time() if now is None else now
-        with self.lock:
+        with self._prune_lock:
             files = []
             if self.root.is_dir() and not self.root.is_symlink():
                 for platform in HOSTS:
@@ -240,7 +278,7 @@ class AvatarCache:
                                 if path.suffix[1:] not in TYPES and not path.name.startswith(".avatar-"):
                                     continue
                                 if now - info.st_mtime > self.ttl:
-                                    path.unlink()
+                                    path.unlink(missing_ok=True)
                                 else:
                                     files.append((info.st_mtime, info.st_size, path))
                             except FileNotFoundError:

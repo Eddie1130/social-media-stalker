@@ -41,7 +41,7 @@ export async function fetchCatalog(plan,{signal,onChild=()=>{},script='/app/src/
       const kill=()=>{try{process.kill(-child.pid,'SIGKILL');}catch{}};
       const timer=setTimeout(()=>{if(!checkpointRequired(Error(reason)))reason='CATALOG_FETCH_TIMEOUT';kill();},115000);
       signal?.addEventListener('abort',kill,{once:true});if(signal?.aborted)kill();
-      readline.createInterface({input:child.stdout}).on('line',line=>{try{const r=JSON.parse(line);if(r.event==='CATALOG_HTTP_DIAGNOSTIC'&&['tray','highlight'].includes(r.kind)&&Number.isInteger(r.status)&&['www.instagram.com','i.instagram.com'].includes(r.host))console.log(JSON.stringify({ts:new Date().toISOString(),event:r.event,target:env.IG_TARGET_USER_ID,username:env.IG_TARGET_USERNAME,kind:r.kind,transport:'context_request',status:r.status,host:r.host,redirects:r.redirects}));if(r.event==='CATALOG_OWNER_DIAGNOSTIC')console.log(JSON.stringify({ts:new Date().toISOString(),event:r.event,target:env.IG_TARGET_USER_ID,username:env.IG_TARGET_USERNAME,paginated:r.paginated,owners:r.owners}));if(r.event==='CATALOG_FETCH_SUCCESS')success=true;if(r.event==='CATALOG_FETCH_ERROR'&&/^CATALOG_[A-Z0-9_]+$/.test(r.reason))reason=r.reason;}catch{}});
+      readline.createInterface({input:child.stdout}).on('line',line=>{try{const r=JSON.parse(line);if(r.event==='CATALOG_OWNER_DIAGNOSTIC')console.log(JSON.stringify({ts:new Date().toISOString(),event:r.event,target:env.IG_TARGET_USER_ID,username:env.IG_TARGET_USERNAME,paginated:r.paginated,owners:r.owners}));if(r.event==='CATALOG_FETCH_SUCCESS')success=true;if(r.event==='CATALOG_FETCH_ERROR'&&/^CATALOG_[A-Z0-9_]+$/.test(r.reason))reason=r.reason;}catch{}});
       child.stderr.resume();
       child.on('error',()=>{reason='CATALOG_PROCESS_START_ERROR';});
       child.on('close',code=>{clearTimeout(timer);signal?.removeEventListener('abort',kill);onChild(null);if(code===0&&success&&!signal?.aborted)resolve();else reject(Error(reason));});
@@ -444,6 +444,10 @@ export class CatalogWatcher {
       if(!posts.has(key)){const group=[];posts.set(key,group);groups.push(group);}
       posts.get(key).push(asset);
     }
+    const sentPostParents = new Set();
+    for (const a of Object.values(this.state.assets)) {
+      if (a.kind === 'post' && a.telegramDone) sentPostParents.add(a.parent);
+    }
     groups.sort((a,b)=>(this.state.posts.records[a[0].parent]?.index??Infinity)-(this.state.posts.records[b[0].parent]?.index??Infinity));
     for(const group of groups) {
       const first=group[0];
@@ -459,7 +463,7 @@ export class CatalogWatcher {
         const link=isPost?(asset.code?`https://www.instagram.com/${asset.isReel?'reel':'p'}/${asset.code}/`:''):`https://www.instagram.com/stories/highlights/${asset.parent}/`;
         const caption=[`@${this.username}`,label,asset.parent,time,text,link].filter(Boolean).join('\n');
         const {caption:mediaCaption,tail:captionTail}=splitCaption(caption);
-        const captionSent=asset.kind==='post'&&Object.values(this.state.assets).some(a=>a.kind==='post'&&a.parent===asset.parent&&a.telegramDone);
+        const captionSent=asset.kind==='post'&&sentPostParents.has(asset.parent);
         const media=batch.map((a,index)=>{
           const dims=a.mediaType===2&&validMediaDimensions(a.width,a.height)?{width:a.width,height:a.height}:{};
           return {type:a.mediaType===2?'video':'photo',media:a.mediaUrl,
@@ -474,6 +478,7 @@ export class CatalogWatcher {
         try{await sendTelegram(method,body,{id,ids,...(asset.kind==='post'?{postId:asset.parent,postOrder:this.state.posts.records[asset.parent].parts[asset.id]}:{}),...(!captionSent&&captionTail.length?{captionTail}:{}),kind:asset.kind==='post'?'post':'highlight',detectedAt:Math.min(...batch.map(a=>a.detectedAt)),publishedAt:asset.takenAt*1000,publishedTimes:batch.map(a=>a.takenAt*1000)});sent=true;}
         catch(e){if(!e.message?.startsWith('TELEGRAM_'))throw e;ok=false;const reason=/^TELEGRAM_[A-Z0-9_]+$/.test(e.message)?e.message:'CATALOG_TELEGRAM_ERROR';for(const a of batch)this.log('CATALOG_TELEGRAM_RETRY',{key:a.key,reason});if(/_(401|403|429)$/.test(reason)||reason==='TELEGRAM_RETRY_WAIT')tgBlocked=true;}
         for(const a of batch){if(sent)a.telegramDone=true;a.lastAttemptAt=Date.now();}
+        if(sent&&asset.kind==='post')sentPostParents.add(asset.parent);
         await this.persistAsync();
         if(sent)for(const a of batch)this.log('CATALOG_TELEGRAM_SENT',{key:a.key});
         // Keep a post's later chunks behind its failed chunk so captions and order stay stable.

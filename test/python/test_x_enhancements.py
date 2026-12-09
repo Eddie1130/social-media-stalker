@@ -1,6 +1,7 @@
 """Offline tests for X primary tweet filtering, cookie cooldown preservation, and non-regressive ALT backfill."""
 import asyncio
 import contextlib
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import importlib.machinery
 import importlib.util
@@ -143,6 +144,106 @@ class PrimaryTweetFilterTests(unittest.TestCase):
 
         self.assertEqual(asyncio.run(collect()), [100, 99])
 
+    def test_retain_photo_alt_preserves_alt_through_dataclass_normalize_tweet(self):
+        @dataclass
+        class RealPhoto:
+            url: str
+
+        @dataclass
+        class RealMedia:
+            photos: list[RealPhoto] = field(default_factory=list)
+            videos: list = field(default_factory=list)
+            animated: list = field(default_factory=list)
+
+        @dataclass
+        class RealUser:
+            id: int
+            username: str
+
+        @dataclass
+        class RealTweet:
+            id: int
+            user: RealUser
+            rawContent: str
+            date: datetime
+            media: RealMedia
+            quotedTweet: "RealTweet | None" = None
+            retweetedTweet: "RealTweet | None" = None
+
+        payload = {
+            "data": {
+                "instructions": [
+                    {
+                        "entries": [
+                            {
+                                "content": {
+                                    "itemContent": {
+                                        "itemType": "TimelineTweet",
+                                        "tweet_results": {
+                                            "result": {
+                                                "rest_id": "901",
+                                                "legacy": {
+                                                    "extended_entities": {
+                                                        "media": [
+                                                            {
+                                                                "type": "photo",
+                                                                "media_url_https": "https://pbs.twimg.com/media/dc1.jpg",
+                                                                "ext_alt_text": "Dataclass primary alt",
+                                                            }
+                                                        ]
+                                                    }
+                                                },
+                                                "quoted_status_result": {
+                                                    "result": {
+                                                        "rest_id": "902",
+                                                        "legacy": {
+                                                            "extended_entities": {
+                                                                "media": [
+                                                                    {
+                                                                        "type": "photo",
+                                                                        "media_url_https": "https://pbs.twimg.com/media/dc2.jpg",
+                                                                        "ext_alt_text": "Dataclass quoted alt",
+                                                                    }
+                                                                ]
+                                                            }
+                                                        },
+                                                    }
+                                                },
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+        quoted = RealTweet(
+            id=902,
+            user=RealUser(id=99, username="bob"),
+            rawContent="quoted",
+            date=datetime(2026, 11, 1, tzinfo=timezone.utc),
+            media=RealMedia(photos=[RealPhoto(url="https://pbs.twimg.com/media/dc2.jpg")]),
+        )
+        primary = RealTweet(
+            id=901,
+            user=RealUser(id=42, username="alice"),
+            rawContent="primary",
+            date=datetime(2026, 11, 2, tzinfo=timezone.utc),
+            media=RealMedia(photos=[RealPhoto(url="https://pbs.twimg.com/media/dc1.jpg")]),
+            quotedTweet=quoted,
+        )
+        retained = archive.retain_photo_alt(payload, [primary])
+        normalized = archive.normalize_tweet(retained[0], "user_tweets_and_replies")
+        self.assertEqual(normalized["media"]["photos"][0]["altText"], "Dataclass primary alt")
+        self.assertEqual(normalized["raw_twscrape"]["media"]["photos"][0]["altText"], "Dataclass primary alt")
+        self.assertEqual(normalized["quoted_tweet"]["media"]["photos"][0]["altText"], "Dataclass quoted alt")
+        self.assertEqual(
+            normalized["raw_twscrape"]["quotedTweet"]["media"]["photos"][0]["altText"],
+            "Dataclass quoted alt",
+        )
+
 
 class AccountPoolCooldownTests(unittest.TestCase):
     def setUp(self):
@@ -156,7 +257,7 @@ class AccountPoolCooldownTests(unittest.TestCase):
     def test_reimporting_cookies_preserves_existing_endpoint_locks_and_supports_formats(self):
         future = (datetime.now(timezone.utc) + timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
         locks = json.dumps({"SearchTimeline": future, "UserTweetsAndReplies": future})
-        with sqlite3.connect(self.db) as conn:
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
             pool_mod._ensure_accounts_table(conn)
             conn.execute(
                 "INSERT INTO accounts(username, password, email, email_password, user_agent, active, locks, cookies, error_msg) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -164,11 +265,13 @@ class AccountPoolCooldownTests(unittest.TestCase):
             )
             conn.commit()
 
-        # Re-import with Netscape cookie format
+        # Re-import with Netscape cookie format (x.com takes precedence over legacy twitter.com)
         netscape = "\n".join([
             "# Netscape HTTP Cookie File",
             ".x.com\tTRUE\t/\tTRUE\t0\tauth_token\tnew-token-secret",
             ".x.com\tTRUE\t/\tTRUE\t0\tct0\tnew-ct0-secret",
+            ".twitter.com\tTRUE\t/\tTRUE\t0\tauth_token\tstale-twitter-token",
+            ".twitter.com\tTRUE\t/\tTRUE\t0\tct0\tstale-twitter-ct0",
             ".example.com\tTRUE\t/\tTRUE\t0\tignored\tbad",
         ])
         res = pool_mod.upsert_account_cookies(self.db, "archive01", netscape)
@@ -179,7 +282,7 @@ class AccountPoolCooldownTests(unittest.TestCase):
         self.assertEqual(res["activeLocks"], 2)
         self.assertNotIn("secret", json.dumps(res))
 
-        with sqlite3.connect(self.db) as conn:
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
             active, saved_locks, saved_cookies, error_msg = conn.execute(
                 "SELECT active, locks, cookies, error_msg FROM accounts WHERE username='archive01'"
             ).fetchone()
@@ -203,7 +306,7 @@ class AccountPoolCooldownTests(unittest.TestCase):
         self.assertTrue(first["updated"])
 
         future = (datetime.now(timezone.utc) + timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S")
-        with sqlite3.connect(self.db) as conn:
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
             conn.execute(
                 "UPDATE accounts SET active = 0, locks = ? WHERE username = 'archive01'",
                 (json.dumps({"SearchTimeline": future}),),
@@ -214,7 +317,7 @@ class AccountPoolCooldownTests(unittest.TestCase):
         second = pool_mod.sync_cookie_file(self.db, cookie_file, username="archive01")
         self.assertEqual(second["status"], "unchanged")
         self.assertFalse(second["updated"])
-        with sqlite3.connect(self.db) as conn:
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
             active, saved_locks = conn.execute("SELECT active, locks FROM accounts WHERE username='archive01'").fetchone()
         self.assertEqual(active, 0)
         self.assertIn("SearchTimeline", json.loads(saved_locks))
@@ -225,7 +328,7 @@ class AccountPoolCooldownTests(unittest.TestCase):
         third = pool_mod.sync_cookie_file(self.db, cookie_file, username="archive01")
         self.assertTrue(third["updated"])
         self.assertEqual(third["activeLocks"], 1)
-        with sqlite3.connect(self.db) as conn:
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
             active, saved_locks = conn.execute("SELECT active, locks FROM accounts WHERE username='archive01'").fetchone()
         self.assertEqual(active, 1)
         self.assertEqual(json.loads(saved_locks)["SearchTimeline"], future)
@@ -245,6 +348,29 @@ class AccountPoolCooldownTests(unittest.TestCase):
             code = worker.main()
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out.getvalue())["reason"], "X_COOKIES_INVALID")
+
+    def test_import_cookie_cli_rejects_symlink_and_updates_marker(self):
+        real_cookie = self.root / "real_cookies.txt"
+        real_cookie.write_text("auth_token=tok1; ct0=ct1\n", encoding="utf-8")
+        link_cookie = self.root / "link_cookies.txt"
+        link_cookie.symlink_to(real_cookie)
+        with patch.object(
+            sys,
+            "argv",
+            ["x_history_worker.py", "import-cookie", "--accounts-db", str(self.db), "--account", "archive01", "--cookie-file", str(link_cookie), "--proxy", "none"],
+        ), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = worker.main()
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out.getvalue())["reason"], "X_UNSAFE_PATH")
+
+        with patch.object(
+            sys,
+            "argv",
+            ["x_history_worker.py", "import-cookie", "--accounts-db", str(self.db), "--account", "archive01", "--cookie-file", str(real_cookie), "--proxy", "none"],
+        ), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = worker.main()
+        self.assertEqual(code, 0)
+        self.assertTrue((self.db.parent / ".cookie-archive01.sha256").is_file())
 
 
 class AltBackfillTests(unittest.TestCase):
@@ -412,6 +538,56 @@ class AltBackfillTests(unittest.TestCase):
         for p in [f_bad_img, f_bad_author, f_bad_media, f_deleted]:
             self.assertEqual(p.read_text(encoding="utf-8"), orig[p.name])
 
+    def test_alt_backfill_skips_user_node_rest_id_collision_reads_ext_alt_text_and_isolates_corrupt_post(self):
+        # User node with same rest_id as target tweet must not shadow the Tweet node
+        payload = {
+            "data": {
+                "user": {"__typename": "User", "rest_id": "3001", "legacy": {"screen_name": "alice"}},
+                "tweet": {
+                    "__typename": "Tweet",
+                    "rest_id": "3001",
+                    "core": {"user_results": {"result": {"legacy": {"screen_name": "alice"}}}},
+                    "legacy": {
+                        "extended_entities": {
+                            "media": [
+                                {"type": "photo", "media_url_https": "https://pbs.twimg.com/media/abc1.jpg", "ext_alt_text": "Tweet alt"}
+                            ]
+                        }
+                    },
+                },
+            }
+        }
+        extracted = alt_mod.extract_tweet_details_metadata(payload, "3001")
+        self.assertIsNotNone(extracted)
+        self.assertEqual(extracted["photos"][("pbs.twimg.com", "/media/abc1.jpg")], "Tweet alt")
+
+        # existing_media_alts recognizes ext_alt_text
+        existing = alt_mod.existing_media_alts({
+            "media": [{"sourceId": "3001", "index": 1, "url": "https://pbs.twimg.com/media/abc1.jpg", "ext_alt_text": "Legacy ext alt"}]
+        })
+        self.assertEqual(existing[("3001", 1)], "Legacy ext alt")
+
+        # Corrupt post JSON is isolated without aborting remaining posts
+        (self.posts / "3000.json").write_text("{broken json", encoding="utf-8")
+        good_file, _ = self.write_post("3001")
+        state = self.root / "state.json"
+
+        async def tweet_details_raw(twid):
+            return self.details_response(str(twid), alt="Recovered alt")
+
+        summary = asyncio.run(
+            alt_mod.backfill_account_alt(
+                root=self.root,
+                username="alice",
+                api=types.SimpleNamespace(tweet_details_raw=tweet_details_raw),
+                state_file=state,
+            )
+        )
+        self.assertEqual(summary["skippedIntegrity"], 1)
+        self.assertEqual(summary["updatedPosts"], 1)
+        self.assertEqual(json.loads(good_file.read_text(encoding="utf-8"))["event"]["media"][0]["altText"], "Recovered alt")
+        self.assertIn("3001", json.loads(state.read_text(encoding="utf-8"))["checked"])
+
 
 class AntiBanCircuitBreakerAndProxyTests(unittest.TestCase):
     def setUp(self):
@@ -524,7 +700,7 @@ class AntiBanCircuitBreakerAndProxyTests(unittest.TestCase):
         self.assertTrue(payload["hasProxy"])
         self.assertNotIn("secretpass", out.getvalue())
 
-        with sqlite3.connect(self.db_path) as conn:
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
             saved_proxy, saved_ua = conn.execute("SELECT proxy, user_agent FROM accounts WHERE username='archive01'").fetchone()
         self.assertEqual(saved_proxy, proxy_url)
         self.assertEqual(saved_ua, ua)
@@ -537,12 +713,14 @@ class AntiBanCircuitBreakerAndProxyTests(unittest.TestCase):
 
     def test_fresh_and_migrated_accounts_db_omit_unsupported_inactive_reason_column(self):
         pool_mod.upsert_account_cookies(self.db_path, "archive01", "auth_token=tok; ct0=ct")
-        with sqlite3.connect(self.db_path) as conn:
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
         self.assertNotIn("inactive_reason", cols)
+        self.assertEqual(version, 4)
 
         legacy_db = self.root / "legacy_accounts.db"
-        with sqlite3.connect(legacy_db) as conn:
+        with contextlib.closing(sqlite3.connect(legacy_db)) as conn:
             conn.execute(
                 "CREATE TABLE accounts (username TEXT PRIMARY KEY, password TEXT, email TEXT, "
                 "email_password TEXT, user_agent TEXT, active BOOLEAN, locks TEXT, stats TEXT, "
@@ -551,7 +729,7 @@ class AntiBanCircuitBreakerAndProxyTests(unittest.TestCase):
             )
             conn.commit()
         pool_mod.upsert_account_cookies(legacy_db, "archive01", "auth_token=tok; ct0=ct")
-        with sqlite3.connect(legacy_db) as conn:
+        with contextlib.closing(sqlite3.connect(legacy_db)) as conn:
             cols_after = {r[1] for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
         self.assertNotIn("inactive_reason", cols_after)
 

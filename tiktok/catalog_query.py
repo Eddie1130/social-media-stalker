@@ -1,7 +1,7 @@
 """Single browser subprocess; the SQLite owner cooperatively pumps media IO."""
 import json,os,queue,signal,subprocess,sys,tempfile,threading,time,uuid
 from pathlib import Path
-MAX_MESSAGE=8*1024*1024
+MAX_MESSAGE=24*1024*1024
 class BrowserWorker:
     def __init__(self,command=None,pump=None,timeout=None,stop=None):
         if timeout is None:
@@ -45,7 +45,7 @@ class BrowserWorker:
         return rid
     def __call__(self,name,kind,cursor='0',item_id=None):
         rid=self.submit(name,kind,cursor,item_id)
-        effective_timeout=max(self.timeout,510) if kind in ('followers','following') else self.timeout
+        effective_timeout=max(self.timeout,570) if kind in ('followers','following') else self.timeout
         deadline=time.monotonic()+effective_timeout
         try:
             while time.monotonic()<deadline:
@@ -85,8 +85,12 @@ class BrowserWorker:
             # thread can hold that pipe's lock while an orphan keeps it open.
             try:os.killpg(proc.pid,signal.SIGKILL)
             except ProcessLookupError:pass
-            proc.wait(timeout=5)
-            for f in (proc.stdin,proc.stdout):
-                if f:f.close()
-            if self.scratch:
-                self.scratch.cleanup();self.scratch=None
+            try:proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:pass
+            finally:
+                for f in (proc.stdin,proc.stdout):
+                    if f:
+                        try:f.close()
+                        except OSError:pass
+                if self.scratch:
+                    self.scratch.cleanup();self.scratch=None

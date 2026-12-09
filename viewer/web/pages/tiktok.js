@@ -63,6 +63,7 @@ function openClips(items, initialIndex, context, onClose) {
   let audio;
   let mediaHost;
   let attachmentHost;
+  let slideController;
   let embed = false;
   let allowPlay = false;
 
@@ -96,7 +97,7 @@ function openClips(items, initialIndex, context, onClose) {
     mediaHost.replaceChildren();
     releaseMedia(attachmentHost);
     attachmentHost.replaceChildren();
-    if (!allowPlay || embed || document.hidden) return;
+    if (!allowPlay || embed) return;
     const file = visual[selectedMedia];
     const media = mediaNode(file, { muted: playback.muted, preload: 'metadata', visible: false });
     mediaHost.append(media);
@@ -105,7 +106,7 @@ function openClips(items, initialIndex, context, onClose) {
         playback.muted = media.muted;
         syncMute();
       });
-      if (!isLiveRecording(items[active])) media.play().catch(() => {});
+      if (!isLiveRecording(items[active]) && !document.hidden) media.play().catch(() => {});
     }
     if (file?.type === 'image') {
       const tracks = audio.map((sound, index) => {
@@ -141,10 +142,12 @@ function openClips(items, initialIndex, context, onClose) {
   function activate(index) {
     if (index < 0 || index >= slides.length || index === active) return;
     if (active >= 0) {
+      slideController?.abort();
       releaseMedia(slides[active]);
       releaseMedia(details);
       slides[active].replaceChildren();
     }
+    slideController = new AbortController();
     active = index;
     const item = items[index];
     const live = isLiveRecording(item);
@@ -176,6 +179,7 @@ function openClips(items, initialIndex, context, onClose) {
     // LIVE has an archive file but no supported official historical player.
     const info = () => element('div', 'tt-player-information', identity, stats, fullCaption, mobileCaption, attachmentHost);
     const embeds = archiveEmbed(live ? { ...item, embedUrl: '' } : item, info, {
+      signal: slideController.signal,
       onModeChange: mode => {
         if (active !== index || signal.aborted) return;
         embed = mode === 'official';
@@ -208,11 +212,14 @@ function openClips(items, initialIndex, context, onClose) {
   }
 
   const onVisibility = () => {
-    if (active >= 0) renderMedia();
+    if (!document.hidden) return;
+    mediaHost?.querySelectorAll('video, audio').forEach(node => node.pause());
+    attachmentHost?.querySelectorAll('video, audio').forEach(node => node.pause());
   };
   document.addEventListener('visibilitychange', onVisibility, { signal });
   controls.append(exit, element('div', 'tt-clip-controls', previous, next, mute));
   signal.addEventListener('abort', () => {
+    slideController?.abort();
     observer?.disconnect();
     releaseMedia(dialog);
     if (!routeSignal.aborted) onClose?.();
@@ -257,17 +264,25 @@ function clipTile(item, open) {
 }
 
 function renderItems(body, items, context) {
+  const list = context.allItems || items;
   body.append(element('div', 'tt-clip-grid', items.map((item, index) =>
-    clipTile(item, () => openClips(items, index, context)))));
+    clipTile(item, () => openClips(list, index, context)))));
   if (context.view === 'immersive') {
     queueMicrotask(() => {
       if (!context.signal.aborted && !context.routeSignal.aborted) {
-        openClips(items, 0, context, () => {
+        openClips(list, 0, context, () => {
           if (!context.signal.aborted) context.selectView('grid');
         });
       }
     });
   }
+}
+
+function appendItems(body, added, context) {
+  const list = context.allItems || added;
+  const startIndex = context.startIndex ?? (list.length - added.length);
+  body.querySelector('.tt-clip-grid')?.append(...added.map((item, offset) =>
+    clipTile(item, () => openClips(list, startIndex + offset, context))));
 }
 
 export async function renderPage(context) {
@@ -287,5 +302,6 @@ export async function renderPage(context) {
       ];
     },
     renderItems: (body, items, details) => renderItems(body, items, { ...details, playback }),
+    appendItems: (body, added, details) => appendItems(body, added, { ...details, playback }),
   });
 }

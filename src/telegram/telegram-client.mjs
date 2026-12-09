@@ -3,8 +3,15 @@ import { telegramApiBase } from './telegram-endpoint.mjs';
 import path from 'node:path';
 import { atomic, load } from '../shared/error-monitor.mjs';
 
+const defaultSleep = (ms, signal) => new Promise(resolve => {
+  if (signal?.aborted) { resolve(); return; }
+  const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
+  const timer = setTimeout(done, ms);
+  signal?.addEventListener('abort', done, { once: true });
+});
+
 export class TelegramClient {
-  constructor({ token, dir, signal, fetchImpl = fetch, baseUrl = telegramApiBase(), sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
+  constructor({ token, dir, signal, fetchImpl = fetch, baseUrl = telegramApiBase(), sleep = defaultSleep }) {
     if (!/^\d+:[A-Za-z0-9_-]+$/.test(token || '')) throw Error('INVALID_TELEGRAM_CONFIG');
     Object.assign(this, { token, signal, fetchImpl, sleep, baseUrl });
     this.file = path.join(dir, 'api-rate.json');
@@ -35,11 +42,18 @@ export class TelegramClient {
           const at = Math.min(...this.slots.map(readyAt));
           // New interactive work can interrupt a wait for a media chat. Do not
           // reserve future slots: that lets many media lanes block every chat.
-          const wake = new Promise(resolve => { this.wakeSlots = () => resolve(false); });
+          const wakeController = new AbortController();
+          const wake = new Promise(resolve => { this.wakeSlots = () => { wakeController.abort(); resolve(false); }; });
           try {
-            const elapsed = await Promise.race([this.sleep(at - now).then(() => true), wake]);
+            const elapsed = await Promise.race([
+              Promise.resolve(this.sleep(at - now, wakeController.signal)).then(() => !wakeController.signal.aborted),
+              wake,
+            ]);
             if (elapsed) now = Math.max(at, Date.now());
-          } finally { this.wakeSlots = null; }
+          } finally {
+            this.wakeSlots = null;
+            wakeController.abort();
+          }
           continue;
         }
         this.slots.splice(this.slots.indexOf(slot), 1);
@@ -83,6 +97,7 @@ export class TelegramClient {
     try {
       response=await (polling?send():this.acquireSlot(method==='answerCallbackQuery'?'':String(body.chat_id||''),priority||method==='answerCallbackQuery',send));
       data=await response.json();
+      if (!data || typeof data !== 'object') throw Error('TELEGRAM_NETWORK_OR_RESPONSE_ERROR');
     }catch(error){if(/^TELEGRAM_[A-Z0-9_]+$/.test(error.message))throw error;throw Error('TELEGRAM_NETWORK_OR_RESPONSE_ERROR');}
     finally {if(httpStarted!==undefined)record('api_http',performance.now()-httpStarted,{outcome:data?.ok===true?'ok':'error'});}
     if (!response.ok || data.ok !== true) {

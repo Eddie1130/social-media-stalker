@@ -1,6 +1,7 @@
 """Independent durable catalog scheduler; never shares LIVE recording threads."""
 
 from concurrent.futures import ThreadPoolExecutor, Future, wait, FIRST_COMPLETED
+from contextlib import nullcontext
 import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -24,7 +25,7 @@ from catalog_errors import classify_failure, safe_diagnostic, sqlite_busy
 from catalog_metrics import record, snapshot as metrics_snapshot
 from catalog_provider import POST_REQUEST_GAP_MS, identifier, media_url
 from catalog_media import delivery_parts
-from catalog_layout import migrate_media_layout, account_media
+from catalog_layout import migrate_media_layout, account_media, find_media_file
 from archive_links import ensure_archive_link
 from worker import atomic, cookies, subscriptions, needs_attention
 
@@ -32,6 +33,20 @@ KINDS = ("story", "post", "repost", "profile", "like")
 PERIOD = {"post": 300, "repost": 300, "story": 120, "profile": 1800, "like": 600}
 POST_POLL_TEST_INTERVAL = int(os.getenv("TIKTOK_CATALOG_POST_POLL_TEST_SECONDS", "0"))
 STOP = threading.Event()
+SAFE_REASON_RE = re.compile(r"TIKTOK_[A-Z0-9_]{1,64}")
+
+
+def atomic_text(file, text):
+    file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = file.with_name(file.name + "." + str(threading.get_ident()) + ".tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as out:
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+        tmp.replace(file)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def now_ms():
@@ -323,86 +338,88 @@ def download(url, file, kind, session=None, headers=None):
     if session is None:
         import requests
 
-        session = requests.Session()
-    client = session
-    url = media_url(url)
-    # Every redirect is validated before making the next request. Never attach TikTok cookies.
-    for _ in range(6):
-        response = client.get(
-            url,
-            stream=True,
-            timeout=(15, 30),
-            allow_redirects=False,
-            headers={
-                "Referer": "https://www.tiktok.com/",
-                "User-Agent": "Mozilla/5.0",
-                **{
-                    k: v
-                    for k, v in (headers or {}).items()
-                    if k in ("User-Agent", "Referer")
-                },
-            },
-        )
-        if response.status_code in (301, 302, 303, 307, 308):
-            from urllib.parse import urljoin
-
-            following = response.headers.get("Location", "")
-            response.close()
-            url = media_url(urljoin(url, following))
-            continue
-        break
+        session_ctx = requests.Session()
     else:
-        raise RuntimeError("TIKTOK_MEDIA_REDIRECT_LIMIT")
-    try:
-        response.raise_for_status()
-    except Exception:
-        response.close()
-        raise
-    file.parent.mkdir(parents=True, exist_ok=True)
-    part = file.with_suffix(".part")
-    count = 0
-    started = time.monotonic()
-    try:
-        with part.open("wb") as out:
-            for chunk in response.iter_content(256 * 1024):
-                if STOP.is_set() or time.monotonic() - started > 180:
-                    raise RuntimeError("TIKTOK_DOWNLOAD_INTERRUPTED")
-                count += len(chunk)
-                if count > 20_000_000_000:
-                    raise RuntimeError("TIKTOK_MEDIA_TOO_LARGE")
-                out.write(chunk)
-            out.flush()
-            os.fsync(out.fileno())
-        with part.open("rb") as inp:
-            magic = inp.read(32)
-        if count < 12:
-            raise RuntimeError("TIKTOK_MEDIA_INCOMPLETE")
-        if kind == "video":
-            ext = "mp4" if b"ftyp" in magic[:20] else None
+        session_ctx = nullcontext(session)
+    url = media_url(url)
+    with session_ctx as client:
+        # Every redirect is validated before making the next request. Never attach TikTok cookies.
+        for _ in range(6):
+            response = client.get(
+                url,
+                stream=True,
+                timeout=(15, 30),
+                allow_redirects=False,
+                headers={
+                    "Referer": "https://www.tiktok.com/",
+                    "User-Agent": "Mozilla/5.0",
+                    **{
+                        k: v
+                        for k, v in (headers or {}).items()
+                        if k in ("User-Agent", "Referer")
+                    },
+                },
+            )
+            if response.status_code in (301, 302, 303, 307, 308):
+                from urllib.parse import urljoin
+
+                following = response.headers.get("Location", "")
+                response.close()
+                url = media_url(urljoin(url, following))
+                continue
+            break
         else:
-            ext = (
-                "jpg"
-                if magic.startswith(b"\xff\xd8\xff")
-                else (
-                    "png"
-                    if magic.startswith(b"\x89PNG\r\n\x1a\n")
+            raise RuntimeError("TIKTOK_MEDIA_REDIRECT_LIMIT")
+        try:
+            response.raise_for_status()
+        except Exception:
+            response.close()
+            raise
+        file.parent.mkdir(parents=True, exist_ok=True)
+        part = file.with_suffix(".part")
+        count = 0
+        started = time.monotonic()
+        try:
+            with part.open("wb") as out:
+                for chunk in response.iter_content(256 * 1024):
+                    if STOP.is_set() or time.monotonic() - started > 180:
+                        raise RuntimeError("TIKTOK_DOWNLOAD_INTERRUPTED")
+                    count += len(chunk)
+                    if count > 20_000_000_000:
+                        raise RuntimeError("TIKTOK_MEDIA_TOO_LARGE")
+                    out.write(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+            with part.open("rb") as inp:
+                magic = inp.read(32)
+            if count < 12:
+                raise RuntimeError("TIKTOK_MEDIA_INCOMPLETE")
+            if kind == "video":
+                ext = "mp4" if b"ftyp" in magic[:20] else None
+            else:
+                ext = (
+                    "jpg"
+                    if magic.startswith(b"\xff\xd8\xff")
                     else (
-                        "webp"
-                        if magic.startswith(b"RIFF") and magic[8:12] == b"WEBP"
-                        else None
+                        "png"
+                        if magic.startswith(b"\x89PNG\r\n\x1a\n")
+                        else (
+                            "webp"
+                            if magic.startswith(b"RIFF") and magic[8:12] == b"WEBP"
+                            else None
+                        )
                     )
                 )
-            )
-        if not ext:
-            raise RuntimeError("TIKTOK_MEDIA_SIGNATURE_INVALID")
-        destination = file.with_suffix("." + ext)
-        part.replace(destination)
-        record("media_download",(time.monotonic()-started)*1000,{"platform":"tt","outcome":"ok"})
-        record("media_bytes",count,{"platform":"tt"})
-        return destination
-    finally:
-        response.close()
-        part.unlink(missing_ok=True)
+            if not ext:
+                raise RuntimeError("TIKTOK_MEDIA_SIGNATURE_INVALID")
+            destination = file.with_suffix("." + ext)
+            part.replace(destination)
+            record("media_download",(time.monotonic()-started)*1000,{"platform":"tt","outcome":"ok"})
+            record("media_bytes",count,{"platform":"tt"})
+            return destination
+        finally:
+            response.close()
+            part.unlink(missing_ok=True)
 
 
 class Catalog:
@@ -414,6 +431,7 @@ class Catalog:
         fetcher=provider,
         downloader=download,
         clock=now_ms,
+        sqlite_timeout=5,
     ):
         self.root, self.state_dir, self.control = (
             Path(root).resolve(),
@@ -425,6 +443,8 @@ class Catalog:
         self._next_post_poll_at = 0
         self.active_names = None
         self.health_snapshot = {"targets": {}, "pending": 0, "phase": "running"}
+        self._health_lock = threading.Lock()
+        self._health_stopped = False
         self.folder = self.state_dir / "tiktok/catalog"
         self.folder.mkdir(parents=True, exist_ok=True)
         os.chmod(self.folder, 0o700)
@@ -432,7 +452,8 @@ class Catalog:
         marker = file.with_suffix(".required")
         if marker.exists() and not file.exists():
             raise RuntimeError("TIKTOK_CATALOG_HISTORY_MISSING")
-        self.db = sqlite3.connect(file)
+        self.db = sqlite3.connect(file, timeout=sqlite_timeout)
+        self.db.execute(f"PRAGMA busy_timeout={int(sqlite_timeout * 1000)}")
         os.chmod(file, 0o600)
         self.db.executescript(
             """
@@ -441,8 +462,11 @@ class Catalog:
           CREATE TABLE IF NOT EXISTS streams(name TEXT, kind TEXT, data TEXT NOT NULL, PRIMARY KEY(name,kind));
           CREATE TABLE IF NOT EXISTS items(target TEXT, kind TEXT, id TEXT, data TEXT NOT NULL, PRIMARY KEY(target,kind,id));
           CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS manual_jobs(id TEXT PRIMARY KEY, attempts INTEGER, done INTEGER);
           CREATE INDEX IF NOT EXISTS items_work ON items(
             json_extract(data,'$.status'), coalesce(json_extract(data,'$.retryAt'),0));
+          CREATE INDEX IF NOT EXISTS items_work_kind ON items(
+            json_extract(data,'$.status'), kind, coalesce(json_extract(data,'$.retryAt'),0));
           CREATE INDEX IF NOT EXISTS items_counts ON items(
             json_extract(data,'$.status'), json_extract(data,'$.username'), kind);
         """
@@ -654,7 +678,9 @@ class Catalog:
                 if kind != "profile":
                     identifier(iid)
                 if monitor and not state.get("backfill"):
-                    old = kind in ("post", "story") and item.get("publishedAt", 0) < cutoff
+                    published_at = item.get("publishedAt", 0) or 0
+                    unresolved = bool(item.get("unresolvedReason")) or published_at == 0
+                    old = kind in ("post", "story") and not unresolved and published_at < cutoff
                     if old or initial and kind in ("repost", "like"):
                         reached_old = iid == rows[-1]["id"]
                         continue
@@ -697,12 +723,33 @@ class Catalog:
                                 self.root,
                                 Path("tiktok") / record["folder"] / category / iid,
                             )
-                            (destination / "caption.txt").write_text(
-                                record["item"]["caption"], encoding="utf-8"
+                            atomic_text(
+                                destination / "caption.txt",
+                                record["item"]["caption"],
                             )
                             metadata_file = destination / "metadata.json"
-                            metadata = json.loads(metadata_file.read_text())
-                            metadata["caption"] = record["item"]["caption"]
+                            metadata = None
+                            if metadata_file.is_file():
+                                try:
+                                    metadata = json.loads(
+                                        metadata_file.read_text(encoding="utf-8")
+                                    )
+                                except (OSError, ValueError):
+                                    metadata = None
+                            if not isinstance(metadata, dict):
+                                metadata = {
+                                    k: v
+                                    for k, v in record["item"].items()
+                                    if k != "assets"
+                                }
+                                metadata.update(
+                                    kind=kind,
+                                    target=uid,
+                                    observedAt=record["at"],
+                                    files=record.get("files", []),
+                                )
+                            else:
+                                metadata["caption"] = record["item"]["caption"]
                             atomic(metadata_file, metadata)
                     if kind == "story":
                         new = [
@@ -852,9 +899,11 @@ class Catalog:
             }), flush=True)
             state["failures"] += 1
             previous_reason = state.get("reason")
+            error_text = str(error)
             state["reason"] = (
-                str(error)
-                if isinstance(error, RuntimeError) and str(error).startswith("TIKTOK_")
+                error_text
+                if isinstance(error, RuntimeError)
+                and SAFE_REASON_RE.fullmatch(error_text)
                 else "TIKTOK_CATALOG_FETCH_FAILED"
             )
             state["errorType"] = type(error).__name__
@@ -884,14 +933,37 @@ class Catalog:
         if not names or limit <= 0:
             return []
         placeholders = ",".join("?" for _ in names)
-        order = "ORDER BY CASE kind WHEN 'story' THEN 0 ELSE 1 END" if stories_first else ""
+        now = self.clock()
+        if stories_first:
+            stories = self.db.execute(
+                f"""SELECT target,kind,id,data FROM items
+                  WHERE json_extract(data,'$.status')=?
+                    AND kind='story'
+                    AND coalesce(json_extract(data,'$.retryAt'),0)<=?
+                    AND json_extract(data,'$.username') IN ({placeholders})
+                  LIMIT ?""",
+                [status, now, *names, limit],
+            ).fetchall()
+            remaining = limit - len(stories)
+            if remaining <= 0:
+                return stories
+            others = self.db.execute(
+                f"""SELECT target,kind,id,data FROM items
+                  WHERE json_extract(data,'$.status')=?
+                    AND kind!='story'
+                    AND coalesce(json_extract(data,'$.retryAt'),0)<=?
+                    AND json_extract(data,'$.username') IN ({placeholders})
+                  LIMIT ?""",
+                [status, now, *names, remaining],
+            ).fetchall()
+            return stories + others
         return self.db.execute(
             f"""SELECT target,kind,id,data FROM items
               WHERE json_extract(data,'$.status')=?
                 AND coalesce(json_extract(data,'$.retryAt'),0)<=?
                 AND json_extract(data,'$.username') IN ({placeholders})
-              {order} LIMIT ?""",
-            [status, self.clock(), *names, limit],
+              LIMIT ?""",
+            [status, now, *names, limit],
         ).fetchall()
 
     def repair(self, settings, limit=1):
@@ -925,7 +997,7 @@ class Catalog:
                     self.notice(
                         record["username"],
                         f"TikTok @{record['username']} 有一筆待補查內容已恢復，將繼續下載。",
-                        self.target_recipients(settings, record["username"]),
+                        self.target_recipients(settings, record["username"], kind),
                         f"repaired:{target}:{kind}:{iid}:{record['at']}",
                         notice_key=f"repair:{target}:{kind}:{iid}", notice_kind="recovery",
                     )
@@ -939,8 +1011,7 @@ class Catalog:
                 reason = str(error)
                 code = (
                     reason
-                    if reason.startswith("TIKTOK_")
-                    and reason.replace("_", "").isalnum()
+                    if SAFE_REASON_RE.fullmatch(reason)
                     else "TIKTOK_ITEM_REPAIR_FAILED"
                 )
                 record["reason"] = code
@@ -971,7 +1042,7 @@ class Catalog:
                         self.notice(
                             record["username"],
                             f"TikTok @{record['username']} 待補查內容已確認無法取得媒體，已停止重試。",
-                            self.target_recipients(settings, record["username"]),
+                            self.target_recipients(settings, record["username"], kind),
                             f"repair-dropped:{target}:{kind}:{iid}:{record['at']}",
                             notice_key=f"repair:{target}:{kind}:{iid}",
                             notice_kind="recovery",
@@ -986,7 +1057,7 @@ class Catalog:
                         self.notice(
                             record["username"],
                             f"TikTok @{record['username']} 有一筆內容連續補查失敗，其餘內容會繼續封存。",
-                            self.target_recipients(settings, record["username"]),
+                            self.target_recipients(settings, record["username"], kind),
                             f"repair-error:{target}:{kind}:{iid}:{record['at']}",
                             notice_key=f"repair:{target}:{kind}:{iid}",
                             notice_kind="error",
@@ -1029,14 +1100,10 @@ class Catalog:
                 self.root,
                 Path("tiktok") / folder / "media" / f'{item["id"]}_{index:02d}',
             )
-            existing = [
-                p
-                for p in shared.parent.glob(shared.name + ".*")
-                if p.suffix in (".jpg", ".png", ".webp", ".mp4")
-            ]
+            existing = find_media_file(self.root, shared)
             saved = (
-                existing[0]
-                if len(existing) == 1
+                existing
+                if existing is not None
                 else (reusable[index - 1] if reusable is not None else account_media(
                     self.root, self.db, folder, item["id"], index
                 )) or self.download_asset(asset, shared)
@@ -1054,8 +1121,7 @@ class Catalog:
             kind=kind, target=record["target"], observedAt=record["at"], files=files
         )
         atomic(destination / "metadata.json", metadata)
-        caption = destination / "caption.txt"
-        caption.write_text(item.get("caption", ""), encoding="utf-8")
+        atomic_text(destination / "caption.txt", item.get("caption", ""))
         return files
 
     def queue_event(self, record, files):
@@ -1071,8 +1137,18 @@ class Catalog:
             "files": files,
             "recipients": record["recipients"],
         }
+        recipient_sig = hashlib.sha256(
+            json.dumps(
+                sorted(
+                    (str(r.get("userId", "")), str(r.get("generation", "")))
+                    for r in record.get("recipients", [])
+                    if isinstance(r, dict)
+                ),
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()[:16]
         key = hashlib.sha256(
-            f'{record["target"]}:{record["kind"]}:{record["item"]["id"]}:{record["at"]}'.encode()
+            f'{record["target"]}:{record["kind"]}:{record["item"]["id"]}:{record["at"]}:{recipient_sig}'.encode()
         ).hexdigest()
         self.db.execute(
             "INSERT OR IGNORE INTO outbox VALUES(?,?)", (key, json.dumps(event))
@@ -1153,17 +1229,14 @@ class Catalog:
                 metadata={k:v for k,v in record["item"].items() if k!="assets"}
                 metadata.update(kind=kind,target=target,observedAt=record["at"],files=files)
                 atomic(destination/"metadata.json",metadata)
-                temp=destination/"caption.txt.tmp"
-                with temp.open("w") as out:
-                    out.write(record["item"].get("caption", ""));out.flush();os.fsync(out.fileno())
-                temp.replace(destination/"caption.txt")
+                atomic_text(destination/"caption.txt", record["item"].get("caption", ""))
             self.queue_event(record, files)
             for extra in record.get("extraRecipients", []):
                 self.queue_event({**record, **extra}, files)
             record.pop("extraRecipients", None)
             if record.get("archiveAlerted"):
                 self.notice(
-                    record["username"], "", self.target_recipients(settings, record["username"]),
+                    record["username"], "", self.target_recipients(settings, record["username"], kind),
                     f"archive-recovered:{target}:{kind}:{iid}",
                     notice_key=f"archive:{target}:{kind}:{iid}", notice_kind="recovery",
                 )
@@ -1184,7 +1257,7 @@ class Catalog:
                 self.notice(
                     record["username"],
                     f"TikTok @{record['username']} 內容下載失敗，原進度已保留，將持續重試。",
-                    self.target_recipients(settings, record["username"]),
+                    self.target_recipients(settings, record["username"], kind),
                     f'archive:{target}:{kind}:{iid}:{record["failures"]}',
                     notice_key=f"archive:{target}:{kind}:{iid}", notice_kind="error",
                 )
@@ -1197,11 +1270,19 @@ class Catalog:
 
     def flush(self):
         events = self.state_dir / "tiktok/events"
-        for key, data in self.db.execute("SELECT id,data FROM outbox").fetchall():
-            file = events / (key + ".json")
-            atomic(file, json.loads(data))
-            self.db.execute("DELETE FROM outbox WHERE id=?", (key,))
-            self.db.commit()
+        rows = self.db.execute("SELECT id,data FROM outbox").fetchall()
+        if not rows:
+            return
+        flushed = []
+        try:
+            for key, data in rows:
+                file = events / (key + ".json")
+                atomic(file, json.loads(data))
+                flushed.append((key,))
+        finally:
+            if flushed:
+                self.db.executemany("DELETE FROM outbox WHERE id=?", flushed)
+                self.db.commit()
 
     def health(self):
         if getattr(self,"coordinator",None):
@@ -1261,17 +1342,29 @@ class Catalog:
         }
         if not getattr(self,"coordinator",None):self.heartbeat()
 
-    def heartbeat(self):
-        atomic(
-            self.folder / "health.json", {**self.health_snapshot, "at": self.clock(), "storageBlocked": getattr(self, "storage_blocked", False), "performance": metrics_snapshot()}
-        )
+    def heartbeat(self, stop=None):
+        with self._health_lock:
+            if self._health_stopped or (stop is not None and stop.is_set()):
+                return
+            atomic(
+                self.folder / "health.json",
+                {
+                    **self.health_snapshot,
+                    "at": self.clock(),
+                    "storageBlocked": getattr(self, "storage_blocked", False),
+                    "performance": metrics_snapshot(),
+                },
+            )
+
+    def mark_stopped(self):
+        with self._health_lock:
+            self._health_stopped = True
+            atomic(self.folder / "health.json", {"at": self.clock(), "phase": "stopped"})
 
     def manual_requests(self, settings):
-        import re
         from urllib.parse import urlparse, urljoin, parse_qs
         import requests
 
-        self.db.execute("CREATE TABLE IF NOT EXISTS manual_jobs(id TEXT PRIMARY KEY, attempts INTEGER, done INTEGER)")
         for rid, request in settings.get("tiktokRequests", {}).items():
             uid = request.get("userId")
             if uid not in settings["allowedIds"] or not re.fullmatch(r"[1-9]\d{0,19}-\d+-\d+", rid) or not rid.startswith(uid + "-"):
@@ -1411,6 +1504,8 @@ def run_catalog_loop(catalog, session, stop):
 
 def heartbeat_loop(catalog, stop, errors, interval=15):
     while not stop.wait(interval):
+        if stop.is_set() is True:
+            return
         try:
             catalog.heartbeat()
         except Exception as error:
@@ -1474,7 +1569,7 @@ def main():
             catalog.coordinator.close(catalog.read_settings())
         finally:
             catalog.db.close()
-            atomic(catalog.folder / "health.json", {"at": now_ms(), "phase": "stopped"})
+            catalog.mark_stopped()
     if heartbeat_errors:
         raise RuntimeError("TIKTOK_CATALOG_HEARTBEAT_FAILED") from None
 

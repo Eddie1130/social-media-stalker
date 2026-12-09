@@ -276,3 +276,28 @@ test('cross-device retention cleans interrupted copies and publishes only comple
   await archive.retainManual(result);
   assert.deepEqual(fs.readFileSync(destination), jpeg);
 });
+
+test('parseXLink supports /i/status/<id> while rejecting /i profile and bestVideo skips m3u8 playlists', () => {
+  assert.deepEqual(parseXLink('https://x.com/i/status/123456'), {
+    kind: 'post',
+    username: 'i',
+    statusId: '123456',
+    url: 'https://x.com/i/status/123456',
+  });
+  assert.throws(() => parseXLink('https://x.com/i'), /X_INVALID_LINK/);
+  assert.throws(() => normalizeFxTimeline({
+    code: 200,
+    results: [{
+      type: 'status',
+      id: '99',
+      author: { screen_name: 'alice' },
+      text: 'hls only',
+      media: {
+        videos: [{
+          url: 'https://video.twimg.com/ext_tw_video/99/pl/master.m3u8?tag=12',
+          variants: [{ url: 'https://video.twimg.com/ext_tw_video/99/pl/master.m3u8', content_type: 'application/x-mpegURL' }],
+        }],
+      },
+    }],
+  }, 'alice'), /X_INVALID_MEDIA/);
+});

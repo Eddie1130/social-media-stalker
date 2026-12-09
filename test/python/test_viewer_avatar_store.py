@@ -218,3 +218,46 @@ class ViewerAvatarStoreTest(TestCase):
         finally:
             release.set()
             holder.join(timeout=2)
+
+    def test_covering_index_no_cross_lock_transaction_and_error_rollback(self):
+        self._seed_platform(
+            "x", "200", "bob", "following",
+            {"1": "u1", "2": "u2"},
+            {
+                "1": {"username": "u1", "avatar": "https://pbs.twimg.com/p/1.jpg", "has_avatar": True},
+                "2": {"username": "u2", "avatar": "https://pbs.twimg.com/p/2.jpg", "has_avatar": True},
+            },
+        )
+        observed_in_tx = []
+
+        def fake_download(platform, url):
+            observed_in_tx.append(store.conn.in_transaction)
+            return (JPEG_A, "jpg"), False
+
+        store = AvatarSQLiteArchive(
+            self.cache / "avatars.sqlite3", self.downloads,
+            delay_ms=0, batch_size=10, background=False, downloader=fake_download,
+        )
+        self.addCleanup(store.close)
+        result = store.sync_once(now=1700000000)
+        self.assertEqual(result, {"saved": 2, "failed": 0})
+        self.assertEqual(observed_in_tx, [False, False])
+        self.assertFalse(store.conn.in_transaction)
+
+        with closing(sqlite3.connect(self.cache / "avatars.sqlite3")) as db:
+            plan = " ".join(
+                row[3] for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT platform, COUNT(*), COALESCE(SUM(size), 0) FROM avatars GROUP BY platform"
+                )
+            )
+            self.assertIn("idx_avatars_platform_size", plan)
+
+        # Simulate SQLite error mid-batch and verify rollback clears dirty transaction state.
+        store.conn.execute("CREATE TEMP TRIGGER fail_second_avatar BEFORE INSERT ON avatars WHEN NEW.account_id = '99' BEGIN SELECT RAISE(ABORT, 'boom'); END;")
+        batch = [
+            ("ok", "x", "98", JPEG_A, "jpg", "https://pbs.twimg.com/p/98.jpg", 1700000001),
+            ("ok", "x", "99", JPEG_B, "jpg", "https://pbs.twimg.com/p/99.jpg", 1700000001),
+        ]
+        self.assertEqual(store._flush_batch(batch), (0, 0, False))
+        self.assertFalse(store.conn.in_transaction)
+        self.assertIsNone(store._read_existing("x", "98"))

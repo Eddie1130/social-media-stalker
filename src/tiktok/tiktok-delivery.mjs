@@ -6,7 +6,7 @@ import { tikTokContentPlan, contentBody } from './tiktok-content-files.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { load } from '../shared/error-monitor.mjs';
 import { XDelivery } from '../x/x-delivery.mjs';
 import { tikTokName } from './tiktok-settings.mjs';
@@ -29,6 +29,7 @@ export class TikTokDelivery extends XDelivery {
     this.uploadTimeoutMs = 3600000;
     this.probe = options.probe || videoAttributes;
     this.preview = options.preview || videoPreview;
+    this.badEvents = new Map();
   }
   async enrichVideo(item, index, files, { kind = 'video' } = {}) {
     const media = item.video || item.media;
@@ -98,19 +99,31 @@ export class TikTokDelivery extends XDelivery {
     fs.mkdirSync(dir, { recursive: true });
     let ok = true;
     let processed = 0;
-    for (const name of fs.readdirSync(dir).filter(n => /^[a-f0-9]{64}\.json$/.test(n)).sort()) {
+    const names = fs.readdirSync(dir).filter(n => /^[a-f0-9]{64}\.json$/.test(n)).sort();
+    const present = new Set(names);
+    for (const key of this.badEvents.keys()) if (!present.has(key)) this.badEvents.delete(key);
+    for (const name of names) {
       if (stopping()) break;
+      const now = Date.now();
+      if (now < (this.badEvents.get(name) || 0)) { ok = false; continue; }
       let event;
+      let parsedValid = false;
       try {
       event = load(path.join(dir, name), null);
-      if (!event || !tikTokName(event.username) || !['start','video','notice', ...tikTokContentKinds].includes(event.kind) || !Number.isFinite(event.at) || !Array.isArray(event.recipients) || event.recipients.some(r => !/^[1-9]\d{0,19}$/.test(r?.userId) || typeof r.generation !== 'string') || typeof event.text !== 'string' || event.text.length > 100000 || !Array.isArray(event.files) || event.files.some(f => typeof f !== 'string')) throw Error('TIKTOK_EVENT_INVALID');
+      if (!event) { this.badEvents.delete(name); continue; }
+      if (!tikTokName(event.username) || !['start','video','notice', ...tikTokContentKinds].includes(event.kind) || !Number.isFinite(event.at) || !Array.isArray(event.recipients) || event.recipients.some(r => !/^[1-9]\d{0,19}$/.test(r?.userId) || typeof r.generation !== 'string') || typeof event.text !== 'string' || event.text.length > 100000 || !Array.isArray(event.files) || event.files.some(f => typeof f !== 'string')) throw Error('TIKTOK_EVENT_INVALID');
+      parsedValid = true;
+      this.badEvents.delete(name);
       if (lane === 'video' && event.kind !== 'video' || lane === 'notice' && !['notice', 'start'].includes(event.kind) || lane === 'content' && (!tikTokContentKinds.includes(event.kind) || event.kind === 'story') || lane === 'story' && event.kind !== 'story') continue;
       if (++processed > 100) break;
       event.recipients = noticeRecipients(this.state, event);
+      const content = tikTokContentKinds.includes(event.kind);
+      let items;
       for (const recipient of event.recipients) {
         const key = createHash('sha256').update(`${name}:${recipient.userId}:${recipient.generation}`).digest('hex');
         const entry = this.state.receipts[key] ||= { nextText: 0, nextGroup: 0, failures: 0 };
-        if (entry.done || Date.now() < (entry.retryAt || 0)) continue;
+        if (entry.done) continue;
+        if (Date.now() < (entry.retryAt || 0)) { ok = false; continue; }
         if (!this.eligible(event, recipient)) { entry.done = true; this.persist(); continue; }
         if ((event.kind === 'notice' && typeof event.noticeKey === 'string') || event.kind === 'start') {
           try {
@@ -123,13 +136,12 @@ export class TikTokDelivery extends XDelivery {
           continue;
         }
         if (entry.uncertain) {
-          const result = await this.send(client, entry, 'sendMessage', { chat_id: recipient.userId, text: `TikTok @${event.username} 傳送結果不確定，避免重複上傳；本機錄影保留。` }, [], 1, () => this.eligible(event, recipient));
+          const result = await this.send(client, entry, 'sendMessage', { chat_id: recipient.userId, text: `TikTok @${event.username} 傳送結果不確定，避免重複上傳；${event.kind === 'video' ? '本機錄影保留' : '本機檔案保留'}。` }, [], 1, () => this.eligible(event, recipient));
           if (result === 'sent' || result === 'uncertain') { entry.done = true; this.persist(); }
           else ok = false;
           continue;
         }
-        const content = tikTokContentKinds.includes(event.kind);
-        const items = content ? tikTokContentPlan(event, this.root) : [null, ...event.files];
+        items ??= content ? tikTokContentPlan(event, this.root) : [null, ...event.files];
         for (let i = entry.nextGroup; i < items.length && !stopping(); i++) {
           if (event.kind === 'video' && !items[i]) { entry.nextGroup = i + 1; this.persist(); continue; }
           let files = [];
@@ -160,7 +172,7 @@ export class TikTokDelivery extends XDelivery {
               if (!relative.startsWith(`tiktok/${event.username}/live/`) || relative.split(/[\\/]/).some(p => !p || p === '.' || p === '..') || !relative.endsWith('.mp4')) throw Error('TIKTOK_FILE_INVALID');
               const root = fs.realpathSync(this.root), filename = fs.realpathSync(path.join(root, relative));
               if (!filename.startsWith(root + path.sep) || !fs.statSync(filename).isFile() || fs.statSync(filename).size > 2_000_000_000) throw Error('TIKTOK_FILE_INVALID');
-              const item = {type:'video', media:'file://' + filename, supports_streaming:true};
+              const item = {type:'video', media: pathToFileURL(filename).href, supports_streaming:true};
               if (i === 1 && index === 0) item.caption = (event.text || `🎥 TikTok LIVE recording\n${path.basename(filename)}`).slice(0,1024);
               const enriched = await this.enrichVideo(item, index, files, { kind: event.kind });
               if (enriched.retryable) retryableEnrichFailure = true;
@@ -198,20 +210,24 @@ export class TikTokDelivery extends XDelivery {
       }
       if (event.recipients.every(r => this.state.receipts[createHash('sha256').update(`${name}:${r.userId}:${r.generation}`).digest('hex')]?.done)) {
         if (event.kind !== 'start' && !event.noticeKey) {
+          let manualUpdated = false;
           for (const recipient of event.recipients) {
             const ids = recipient.requestIds || [recipient.requestId || event.requestId];
             for (const id of ids) {
               if (id && this.settings().tiktokRequests?.[id]?.userId === recipient.userId) {
                 (this.state.manualDone ||= {})[id] = true;
+                manualUpdated = true;
               }
             }
           }
-          if (event.requestId || event.recipients.some(r => r.requestId)) this.persist();
+          if (manualUpdated) this.persist();
         }
-        fs.unlinkSync(path.join(dir, name));
+        try { fs.unlinkSync(path.join(dir, name)); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
+        this.badEvents.delete(name);
       }
       } catch {
         ok = false;
+        if (!parsedValid) this.badEvents.set(name, Date.now() + 60000);
         this.log('TIKTOK_DELIVERY_FAILED', { event: name, reason: 'TIKTOK_EVENT_OR_FILE_UNAVAILABLE' });
       }
     }

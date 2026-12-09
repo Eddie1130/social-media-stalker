@@ -17,6 +17,39 @@ SCAN_STATUSES = ("exhausted", "capped", "privacy_restricted", "partial")
 PROFILE_STRINGS = {"username": 100, "name": 200, "bio": 2000, "avatar": 2000, "created_at": 64}
 PROFILE_COUNTS = ("followers", "following", "posts", "listed")
 PROFILE_FLAGS = ("verified", "is_private", "has_avatar", "has_bio")
+SCHEMA_VERSION = 2
+KNOWN_TABLES = frozenset({
+    "snapshots",
+    "snapshot_diagnostics",
+    "changes",
+    "member_profiles",
+    "checkpoint_receipts",
+    "pending_removals",
+})
+SCHEMA_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS snapshots (
+        id INTEGER PRIMARY KEY, target_id TEXT NOT NULL, username TEXT NOT NULL,
+        kind TEXT NOT NULL, observed_at INTEGER NOT NULL, expected INTEGER NOT NULL,
+        complete INTEGER NOT NULL, members TEXT NOT NULL,
+        completeness TEXT NOT NULL, coverage_ratio REAL)""",
+    "CREATE INDEX IF NOT EXISTS snapshot_lookup ON snapshots(target_id, kind, complete, id)",
+    "CREATE INDEX IF NOT EXISTS snapshot_latest ON snapshots(target_id, kind, id)",
+    "CREATE INDEX IF NOT EXISTS snapshot_target ON snapshots(target_id, id)",
+    "CREATE INDEX IF NOT EXISTS snapshot_username ON snapshots(username COLLATE NOCASE, id)",
+    """CREATE TABLE IF NOT EXISTS snapshot_diagnostics (
+        snapshot_id INTEGER PRIMARY KEY REFERENCES snapshots(id), details TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS changes (
+        snapshot_id INTEGER NOT NULL REFERENCES snapshots(id), account_id TEXT NOT NULL,
+        action TEXT NOT NULL, username TEXT NOT NULL, previous_username TEXT,
+        confidence TEXT NOT NULL DEFAULT 'high',
+        PRIMARY KEY(snapshot_id, account_id))""",
+    "CREATE TABLE IF NOT EXISTS member_profiles (account_id TEXT PRIMARY KEY, data TEXT NOT NULL)",
+    """CREATE TABLE IF NOT EXISTS checkpoint_receipts (
+        observation_id TEXT PRIMARY KEY, snapshot_id INTEGER NOT NULL REFERENCES snapshots(id))""",
+    """CREATE TABLE IF NOT EXISTS pending_removals (
+        target_id TEXT NOT NULL, kind TEXT NOT NULL, account_id TEXT NOT NULL, username TEXT,
+        PRIMARY KEY(target_id, kind, account_id))""",
+)
 
 
 def account_id(value):
@@ -63,43 +96,30 @@ def archive_path(root, platform):
 
 
 def open_writer(file):
+    file = Path(file)
+    if file.parent.is_symlink() or file.is_symlink():
+        raise ValueError("RELATIONSHIP_UNSAFE_PATH")
     file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if file.parent.is_symlink() or not file.parent.is_dir():
+        raise ValueError("RELATIONSHIP_UNSAFE_PATH")
     fd = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     os.close(fd)
     return sqlite3.connect(file, timeout=10)
 
 
 def columns(db, table):
+    if table not in KNOWN_TABLES:
+        raise ValueError("RELATIONSHIP_INVALID_TABLE")
     return {column[1] for column in db.execute(f"PRAGMA table_info({table})")}
 
 
 def begin_archive_write(db):
     db.execute("PRAGMA foreign_keys=ON")
-    db.executescript("""
-            BEGIN IMMEDIATE;
-            CREATE TABLE IF NOT EXISTS snapshots (
-                id INTEGER PRIMARY KEY, target_id TEXT NOT NULL, username TEXT NOT NULL,
-                kind TEXT NOT NULL, observed_at INTEGER NOT NULL, expected INTEGER NOT NULL,
-                complete INTEGER NOT NULL, members TEXT NOT NULL,
-                completeness TEXT NOT NULL, coverage_ratio REAL);
-            CREATE INDEX IF NOT EXISTS snapshot_lookup
-                ON snapshots(target_id, kind, complete, id);
-            CREATE INDEX IF NOT EXISTS snapshot_latest ON snapshots(target_id, kind, id);
-            CREATE TABLE IF NOT EXISTS snapshot_diagnostics (
-                snapshot_id INTEGER PRIMARY KEY REFERENCES snapshots(id), details TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS changes (
-                snapshot_id INTEGER NOT NULL REFERENCES snapshots(id), account_id TEXT NOT NULL,
-                action TEXT NOT NULL, username TEXT NOT NULL, previous_username TEXT,
-                confidence TEXT NOT NULL DEFAULT 'high',
-                PRIMARY KEY(snapshot_id, account_id));
-            CREATE TABLE IF NOT EXISTS member_profiles (
-                account_id TEXT PRIMARY KEY, data TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS checkpoint_receipts (
-                observation_id TEXT PRIMARY KEY, snapshot_id INTEGER NOT NULL REFERENCES snapshots(id));
-            CREATE TABLE IF NOT EXISTS pending_removals (
-                target_id TEXT NOT NULL, kind TEXT NOT NULL, account_id TEXT NOT NULL, username TEXT,
-                PRIMARY KEY(target_id, kind, account_id));
-        """)
+    db.execute("BEGIN IMMEDIATE")
+    if db.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+        return
+    for statement in SCHEMA_STATEMENTS:
+        db.execute(statement)
     snapshot_columns = columns(db, "snapshots")
     if "completeness" not in snapshot_columns:
         db.execute("ALTER TABLE snapshots ADD COLUMN completeness TEXT NOT NULL DEFAULT 'partial'")
@@ -114,6 +134,7 @@ def begin_archive_write(db):
         """)
     if "confidence" not in columns(db, "changes"):
         db.execute("ALTER TABLE changes ADD COLUMN confidence TEXT NOT NULL DEFAULT 'high'")
+    db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 def valid_avatar(value):
@@ -143,6 +164,10 @@ def normalize_profile(profile):
     for field in PROFILE_FLAGS:
         if type(profile.get(field)) is bool:
             normalized[field] = profile[field]
+    if normalized.get("has_bio") is False:
+        normalized["bio"] = None
+    if normalized.get("has_avatar") is False:
+        normalized["avatar"] = None
     if profile.get("detail_source") in ("list", "enrich", "viewer"):
         normalized["detail_source"] = profile["detail_source"]
     detail_updated_at = profile.get("detail_updated_at")
@@ -166,13 +191,26 @@ def observation_profiles(rows, profiles, observed_at):
             yield key, json_text(profile)
 
 
+MERGED_PROFILE_SQL = """json_patch(
+    json_patch(
+        json_patch(
+            member_profiles.data,
+            CASE WHEN json_type(member_profiles.data,'$.detail_updated_at') IS NOT NULL
+                      AND json_type(excluded.data,'$.detail_updated_at') IS NULL
+                 THEN json_remove(excluded.data,'$.detail_source') ELSE excluded.data END
+        ),
+        CASE WHEN json_type(excluded.data,'$.has_bio')='false' THEN '{"bio":null}' ELSE '{}' END
+    ),
+    CASE WHEN json_type(excluded.data,'$.has_avatar')='false' THEN '{"avatar":null}' ELSE '{}' END
+)"""
+
+
 def merge_observation_profiles(db, profiles):
-    db.executemany("""
-        INSERT INTO member_profiles(account_id,data) VALUES(?,?)
-        ON CONFLICT(account_id) DO UPDATE SET data=json_patch(member_profiles.data,
-          CASE WHEN json_type(member_profiles.data,'$.detail_updated_at') IS NOT NULL
-                     AND json_type(excluded.data,'$.detail_updated_at') IS NULL
-               THEN json_remove(excluded.data,'$.detail_source') ELSE excluded.data END)
+    db.executemany(f"""
+        INSERT INTO member_profiles(account_id,data) VALUES(?,json_patch('{{}}',?))
+        ON CONFLICT(account_id) DO UPDATE SET data={MERGED_PROFILE_SQL}
+        WHERE json_remove({MERGED_PROFILE_SQL},'$.updated_at')
+           != json_remove(member_profiles.data,'$.updated_at')
     """, profiles)
 
 
@@ -184,7 +222,10 @@ def update_profiles(root, platform, profiles):
                if (profile := normalize_profile(value)))
     with closing(open_writer(file)) as db, db:
         begin_archive_write(db)
-        cursor = db.executemany("UPDATE member_profiles SET data=json_patch(data,?) WHERE account_id=?", patches)
+        cursor = db.executemany(
+            "UPDATE member_profiles SET data=json_patch(data,?) WHERE account_id=? AND json_patch(data,?)!=data",
+            ((patch, key, patch) for patch, key in patches),
+        )
         return {"updated": cursor.rowcount}
 
 

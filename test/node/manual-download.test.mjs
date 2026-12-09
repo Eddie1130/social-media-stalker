@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { parseInstagramLink, instagramLinks, shortcodeId } from '../../src/instagram/instagram-links.mjs';
 import { normalizeManual, bestMedia } from '../../src/instagram/manual-media.mjs';
-import { manualSpec, resolveShare } from '../../src/instagram/fetch-manual.mjs';
+import { fetchManualMedia, manualSpec, resolveShare } from '../../src/instagram/fetch-manual.mjs';
 import { ManualJobs, jobFile } from '../../src/instagram/manual-jobs.mjs';
 import { ManualDelivery, albumPlan } from '../../src/instagram/manual-delivery.mjs';
 import { manualPath } from '../../src/instagram/manual-files.mjs';
@@ -408,4 +408,107 @@ test('manual Instagram downloads use standardized format and send remaining capt
   assert.ok(calls[0].body.caption.length <= 1024);
   assert.equal(calls[0].body.caption + calls[1].body.text,
     `@alice\n[Instagram Post]\n66\n2026-10-16 01:00:00 JST\n${longText}\nhttps://www.instagram.com/p/ABC/`);
+});
+
+test('fetchManualMedia detects HTTP 400/403 checkpoint_required before generic HTTP errors', async () => {
+  for (const status of [400, 403]) {
+    let evalCount = 0;
+    const page = {
+      goto: async () => ({ status: () => 200 }),
+      url: () => 'https://www.instagram.com/accounts/edit/',
+      evaluate: async () => {
+        evalCount++;
+        if (evalCount === 1) return { csrf: 'tok', lsd: 'lsd', fbDtsg: 'dtsg' };
+        return { status, text: JSON.stringify({ message: 'checkpoint_required', status: 'fail' }) };
+      },
+    };
+    const browser = {
+      launchPersistentContext: async () => ({ route: async () => {}, pages: () => [page], close: async () => {} }),
+    };
+    await assert.rejects(
+      fetchManualMedia({ url: 'https://www.instagram.com/p/ABC/' }, { browser }),
+      /^Error: MANUAL_SESSION_INVALID_CHECKPOINT_REQUIRED$/,
+    );
+  }
+});
+
+test('manual DASH validates corrupt existing final file, cleans temp files on failure, and falls back to progressive video', async t => {
+  const { migrateInstagramLayout } = await import('../../src/instagram/archive-layout.mjs');
+  const f = fixture(t);
+  migrateInstagramLayout(f.root, f.stateDir);
+  const mp4 = Buffer.from([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0]);
+  const videoItem = {
+    id: '8', mediaType: 2, takenAt: 1700000000, width: 1080, height: 1920,
+    mediaUrl: 'https://s.cdninstagram.com/progressive.mp4',
+    dash: {
+      video: { url: 'https://s.cdninstagram.com/dash-v.mp4' },
+      audio: { url: 'https://s.cdninstagram.com/dash-a.mp4' },
+    },
+  };
+  const dashResult = { ...f.result, media: [videoItem] };
+  const folder = `instagram/manual/alice/post/${f.result.contentId}`;
+  const finalPath = path.join(f.root, folder, '001_8.mp4');
+  fs.mkdirSync(path.dirname(finalPath), { recursive: true });
+  // Seed a corrupt 0-byte final file to ensure validManualFile rejects and deletes it instead of looping.
+  fs.writeFileSync(finalPath, '');
+
+  const downloadedUrls = [];
+  const downloader = async (root, base, item) => {
+    downloadedUrls.push(item.mediaUrl);
+    const dest = path.join(root, base + '.mp4');
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, mp4);
+    return { relativePath: base + '.mp4', bytes: mp4.length };
+  };
+  const jobs = new ManualJobs({
+    ...f, settings: () => f.settings, fetcher: async () => dashResult, downloader,
+    mux: async () => { throw Error('MANUAL_MUX_FAILED'); },
+  });
+  assert.equal(await jobs.runOne(), true);
+  assert.deepEqual(downloadedUrls, [
+    'https://s.cdninstagram.com/dash-v.mp4',
+    'https://s.cdninstagram.com/dash-a.mp4',
+    'https://s.cdninstagram.com/progressive.mp4',
+  ]);
+  const job = JSON.parse(fs.readFileSync(jobFile(f.stateDir, f.request.id), 'utf8'));
+  assert.equal(job.status, 'ready');
+  assert.equal(fs.existsSync(path.join(f.root, folder, '001_8.video.mp4')), false, 'temp video must be cleaned');
+  assert.equal(fs.existsSync(path.join(f.root, folder, '001_8.audio.mp4')), false, 'temp audio must be cleaned');
+  assert.equal(fs.statSync(finalPath).size, mp4.length);
+});
+
+test('ManualJobs.due caches terminal jobs and settings stat while invalidating on atomic settings updates', async t => {
+  const f = fixture(t);
+  const sFile = settingsFile({ IG_CONTROL_DIR: f.controlDir });
+  atomic(sFile, f.settings);
+  let settingsReads = 0;
+  const jobs = new ManualJobs({
+    ...f,
+    settingsPath: sFile,
+    settings: () => { settingsReads++; return JSON.parse(fs.readFileSync(sFile, 'utf8')); },
+    fetcher: async () => f.result,
+  });
+
+  assert.equal(await jobs.runOne(), true);
+  assert.equal(jobs.layoutMigrated, true);
+  const readsAfterRun = settingsReads;
+
+  // Repeated due() calls hit settingsCache and terminalJobs without re-reading settings.json or job file.
+  const origReadFileSync = fs.readFileSync;
+  let jobReads = 0;
+  t.mock.method(fs, 'readFileSync', (p, ...rest) => {
+    if (String(p) === jobFile(f.stateDir, f.request.id)) jobReads++;
+    return origReadFileSync(p, ...rest);
+  });
+  assert.equal(jobs.due(), undefined);
+  assert.equal(jobs.due(), undefined);
+  assert.equal(settingsReads, readsAfterRun);
+  assert.equal(jobReads, 0);
+
+  // Atomic rewrite (even in the same millisecond) changes inode and invalidates cache.
+  const next = { ...f.request, id: '100-2-0', at: 2000 };
+  f.settings.manualRequests[next.id] = next;
+  atomic(sFile, f.settings);
+  assert.equal(jobs.due()?.id, next.id);
+  assert.equal(settingsReads, readsAfterRun + 1);
 });

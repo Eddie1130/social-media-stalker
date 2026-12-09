@@ -39,7 +39,7 @@ class TikTokAPI:
         self._browser_stream_headers = {}
 
     def _is_authenticated(self) -> bool:
-        response = self.http_client.get(f"{self.BASE_URL}/foryou")
+        response = self.http_client.get(f"{self.BASE_URL}/foryou", timeout=20)
         response.raise_for_status()
 
         content = response.text
@@ -49,7 +49,7 @@ class TikTokAPI:
         """
         Checks if the user is in a blacklisted country that requires login
         """
-        response = self.http_client.get(f"{self.BASE_URL}/live", allow_redirects=False)
+        response = self.http_client.get(f"{self.BASE_URL}/live", allow_redirects=False, timeout=20)
 
         return response.status_code == StatusCode.REDIRECT
 
@@ -62,7 +62,8 @@ class TikTokAPI:
 
         alive_data = self.http_client.get(
             f"{self.WEBCAST_URL}/webcast/room/check_alive/"
-            f"?aid=1988&region=CH&room_ids={room_id}&user_is_login=true"
+            f"?aid=1988&region=CH&room_ids={room_id}&user_is_login=true",
+            timeout=20,
         ).json()
 
         data_list = alive_data.get("data")
@@ -74,7 +75,8 @@ class TikTokAPI:
             return False
 
         room_info = self.http_client.get(
-            f"{self.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}"
+            f"{self.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}",
+            timeout=20,
         ).json()
 
         status_code = room_info.get("status_code", 0)
@@ -111,7 +113,7 @@ class TikTokAPI:
         """
         Returns the sec_uid of the authenticated user.
         """
-        response = self.http_client.get(f"{self.BASE_URL}/foryou")
+        response = self.http_client.get(f"{self.BASE_URL}/foryou", timeout=20)
 
         sec_uid = re.search('"secUid":"(.*?)",', response.text)
         if sec_uid:
@@ -124,7 +126,8 @@ class TikTokAPI:
         Given a room_id, I get the username
         """
         data = self.http_client.get(
-            f"{self.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}"
+            f"{self.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}",
+            timeout=20,
         ).json()
 
         if "Follow the creator to watch their LIVE" in json.dumps(data):
@@ -143,7 +146,7 @@ class TikTokAPI:
         """
         Given a url, get user and room_id.
         """
-        response = self.http_client.get(live_url, allow_redirects=False)
+        response = self.http_client.get(live_url, allow_redirects=False, timeout=20)
         content = response.text
 
         if response.status_code == StatusCode.REDIRECT:
@@ -509,7 +512,7 @@ class TikTokAPI:
         """
         try:
             live_page_url = f"{self.BASE_URL}/@{user}/live"
-            response = self.http_client.get(live_page_url)
+            response = self.http_client.get(live_page_url, timeout=20)
             content = response.text
 
             flv_matches = re.findall(r'https?://[^\s"\'<>]+\.flv[^\s"\'<>]*', content)
@@ -542,7 +545,8 @@ class TikTokAPI:
         falls back to scraping the live page directly.
         """
         data = self.http_client.get(
-            f"{self.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}"
+            f"{self.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}",
+            timeout=20,
         ).json()
 
         if "This account is private" in data:

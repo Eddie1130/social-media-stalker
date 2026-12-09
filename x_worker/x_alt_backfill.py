@@ -10,6 +10,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import time
 from typing import Any
 from urllib.parse import urlsplit
 import uuid
@@ -19,6 +20,8 @@ import x_archive
 USERNAME_RE = re.compile(r"^[a-z0-9_]{1,15}$")
 STATUS_ID_RE = re.compile(r"^[1-9]\d{0,24}$")
 MEDIA_FILENAME_RE = re.compile(r"^([1-9]\d{0,24})_(\d{2,4})\.(jpg|jpeg|png|webp)$")
+CHECKPOINT_FLUSH_BATCH = 20
+CHECKPOINT_FLUSH_SECONDS = 5.0
 
 
 def _url_key(value: Any) -> tuple[str, str] | None:
@@ -69,15 +72,28 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
         raise ValueError("X_UNSAFE_PATH")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    fd: int | None = None
     try:
-        with tmp.open("x", encoding="utf-8") as stream:
-            os.chmod(tmp, 0o600)
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        stream = os.fdopen(fd, "w", encoding="utf-8")
+        fd = None
+        with stream:
             json.dump(payload, stream, ensure_ascii=False)
             stream.flush()
             os.fsync(stream.fileno())
-        tmp.replace(path)
+        os.replace(tmp, path)
     finally:
+        if fd is not None:
+            os.close(fd)
         tmp.unlink(missing_ok=True)
+
+
+def _item_alt_text(item: dict) -> str | None:
+    for field in ("altText", "ext_alt_text"):
+        value = item.get(field)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
 
 
 def existing_media_alts(event: dict) -> dict[tuple[str, int], str]:
@@ -86,25 +102,33 @@ def existing_media_alts(event: dict) -> dict[tuple[str, int], str]:
 
     raw_by_url: dict[tuple[str, tuple[str, str]], str] = {}
 
+    def record_raw_items(source: str, items: Any) -> None:
+        if not source or not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            text = _item_alt_text(item)
+            if not text:
+                continue
+            key = _url_key(item.get("url") or item.get("media_url_https") or item.get("media_url"))
+            if key:
+                raw_by_url[(source, key)] = text
+
     def collect_raw(post: Any) -> None:
         if not isinstance(post, dict):
             return
-        source = str(post.get("id_str") or post.get("id") or "")
+        source = str(post.get("id_str") or post.get("rest_id") or post.get("id") or "")
         media = post.get("media")
         if isinstance(media, dict):
             for group in ("all", "photos", "videos", "animated"):
-                items = media.get(group)
-                if not isinstance(items, list):
-                    continue
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    text = item.get("altText")
-                    if not isinstance(text, str) or not text.strip():
-                        continue
-                    key = _url_key(item.get("url"))
-                    if source and key:
-                        raw_by_url[(source, key)] = text
+                record_raw_items(source, media.get(group))
+        for entities in (
+            post.get("extended_entities"),
+            (post.get("legacy") or {}).get("extended_entities") if isinstance(post.get("legacy"), dict) else None,
+        ):
+            if isinstance(entities, dict):
+                record_raw_items(source, entities.get("media"))
         for key in ("quote", "quotedTweet", "retweetedTweet"):
             collect_raw(post.get(key))
 
@@ -119,8 +143,8 @@ def existing_media_alts(event: dict) -> dict[tuple[str, int], str]:
                 continue
             sid = str(entry.get("sourceId") or "")
             idx = entry.get("index")
-            alt = entry.get("altText")
-            if STATUS_ID_RE.fullmatch(sid) and isinstance(idx, int) and isinstance(alt, str) and alt.strip():
+            alt = _item_alt_text(entry)
+            if STATUS_ID_RE.fullmatch(sid) and isinstance(idx, int) and alt:
                 result[(sid, idx)] = alt
 
     for item in event.get("media") or []:
@@ -130,8 +154,8 @@ def existing_media_alts(event: dict) -> dict[tuple[str, int], str]:
         idx = item.get("index")
         if not STATUS_ID_RE.fullmatch(sid) or not isinstance(idx, int):
             continue
-        direct = item.get("altText")
-        if isinstance(direct, str) and direct.strip():
+        direct = _item_alt_text(item)
+        if direct:
             result[(sid, idx)] = direct
             continue
         url_key = _url_key(item.get("url"))
@@ -201,6 +225,20 @@ def verify_local_images(root: Path, username: str, event: dict, result_block: di
     return verified
 
 
+def _is_user_node(value: dict) -> bool:
+    typename = value.get("__typename")
+    if typename in {"User", "UserUnavailable"}:
+        return True
+    if typename in {"Tweet", "TweetWithVisibilityResults"}:
+        return False
+    legacy = value.get("legacy")
+    if isinstance(legacy, dict) and "screen_name" in legacy and not any(
+        key in legacy for key in ("extended_entities", "full_text", "conversation_id_str")
+    ) and not isinstance(value.get("extended_entities"), dict):
+        return True
+    return False
+
+
 def extract_tweet_details_metadata(payload: Any, source_id: str) -> dict | None:
     """Locate the exact tweet node by rest_id and extract its author and photo metadata."""
     found: dict | None = None
@@ -211,7 +249,7 @@ def extract_tweet_details_metadata(payload: Any, source_id: str) -> dict | None:
             return
         if isinstance(value, dict):
             rest_id = value.get("rest_id")
-            if rest_id is not None and str(rest_id) == source_id:
+            if rest_id is not None and str(rest_id) == source_id and not _is_user_node(value):
                 legacy = value.get("legacy")
                 if isinstance(legacy, dict) or isinstance(value.get("extended_entities"), dict):
                     found = value
@@ -425,120 +463,143 @@ async def backfill_account_alt(
         "skippedConcurrent": 0,
     }
     cache: dict[str, dict | None] = {}
+    checkpoint_dirty = 0
+    last_checkpoint_flush = time.monotonic()
 
-    for entry in sorted(posts_dir.iterdir()):
-        if not re.fullmatch(r"[1-9]\d{0,24}\.json", entry.name):
-            continue
-        post_id = entry.stem
-        if selected_filter is not None and post_id not in selected_filter:
-            continue
-        if not force and post_id in checkpoint["checked"]:
-            continue
-
-        rel_manifest = f"x/{name}/posts/{entry.name}"
-        stream, before_stat = _safe_open_ro(base_root, rel_manifest)
-        try:
-            record = json.load(stream)
-        finally:
-            stream.close()
-
-        event = record.get("event") if isinstance(record, dict) else None
-        result_block = record.get("result") if isinstance(record, dict) else None
-        if not isinstance(event, dict) or not isinstance(result_block, dict):
-            continue
-        if str(event.get("statusId") or "") != post_id or str(event.get("targetUsername") or "").lower() != name:
-            summary["skippedMismatch"] += 1
-            continue
-
-        photo_items = [item for item in (event.get("media") or []) if isinstance(item, dict) and item.get("mediaType") == 1]
-        if not photo_items:
-            continue
-
-        summary["scanned"] += 1
-        prior = existing_media_alts(event)
-        missing_alt = any(
-            not prior.get((str(item.get("sourceId") or ""), item.get("index")))
-            for item in photo_items
-        )
-        if not force and not missing_alt:
-            continue
-
-        if limit > 0 and summary["checked"] >= limit:
-            summary["status"] = "partial"
-            break
-
-        try:
-            verified_images = verify_local_images(base_root, name, event, result_block)
-        except (OSError, ValueError):
-            summary["skippedIntegrity"] += 1
-            continue
-
-        source_ids = list(dict.fromkeys(img["sourceId"] for img in verified_images))
-        fetched_by_source: dict[str, dict] = {}
-        unavailable = False
-        try:
-            for sid in source_ids:
-                if sid not in cache:
-                    cache[sid] = await fetch_source_details(api, sid)
-                if cache[sid] is None:
-                    unavailable = True
-                    break
-                fetched_by_source[sid] = cache[sid]
-        except Exception as error:
-            if type(error).__name__ == "NoAccountError":
-                summary["status"] = "partial"
-                summary["reason"] = "X_NO_ACCOUNT_AVAILABLE"
-                break
-            raise
-
-        summary["checked"] += 1
-        checked_at = datetime.now(timezone.utc).isoformat()
-        if unavailable:
-            summary["unavailable"] += 1
-            checkpoint["checked"][post_id] = {"status": "unavailable", "at": checked_at}
-            if checkpoint_path and not dry_run:
-                _atomic_write_json(checkpoint_path, checkpoint)
-            continue
-
-        try:
-            updated_event, added_count, preserved_count = merge_non_regressive_alts(
-                event, verified_images, fetched_by_source, checked_at=checked_at
-            )
-        except ValueError:
-            summary["skippedMismatch"] += 1
-            continue
-
-        summary["preservedExisting"] += preserved_count
-        if not dry_run:
-            # Guard against concurrent writer updates before committing metadata.
-            current_stream, current_stat = _safe_open_ro(base_root, rel_manifest)
-            current_stream.close()
-            if (
-                current_stat.st_dev,
-                current_stat.st_ino,
-                current_stat.st_size,
-                current_stat.st_mtime_ns,
-            ) != (
-                before_stat.st_dev,
-                before_stat.st_ino,
-                before_stat.st_size,
-                before_stat.st_mtime_ns,
-            ):
-                summary["skippedConcurrent"] += 1
-                continue
-            updated_record = {**record, "event": updated_event}
-            _atomic_write_json(entry, updated_record)
-
-        if added_count > 0:
-            summary["updatedPosts"] += 1
-            summary["updatedImages"] += added_count
-
-        checkpoint["checked"][post_id] = {
-            "status": "updated" if added_count > 0 else "checked",
-            "at": checked_at,
-            "altImages": sum(1 for m in updated_event["altBackfill"]["media"] if m.get("altText")),
-        }
-        if checkpoint_path and not dry_run:
+    def flush_checkpoint(*, force_flush: bool = False) -> None:
+        nonlocal checkpoint_dirty, last_checkpoint_flush
+        if not checkpoint_path or dry_run or checkpoint_dirty <= 0:
+            return
+        now_mono = time.monotonic()
+        if force_flush or checkpoint_dirty >= CHECKPOINT_FLUSH_BATCH or now_mono - last_checkpoint_flush >= CHECKPOINT_FLUSH_SECONDS:
             _atomic_write_json(checkpoint_path, checkpoint)
+            checkpoint_dirty = 0
+            last_checkpoint_flush = now_mono
+
+    try:
+        for entry in sorted(posts_dir.iterdir()):
+            if not re.fullmatch(r"[1-9]\d{0,24}\.json", entry.name):
+                continue
+            post_id = entry.stem
+            if selected_filter is not None and post_id not in selected_filter:
+                continue
+            if not force and post_id in checkpoint["checked"]:
+                continue
+
+            rel_manifest = f"x/{name}/posts/{entry.name}"
+            try:
+                stream, before_stat = _safe_open_ro(base_root, rel_manifest)
+                try:
+                    record = json.load(stream)
+                finally:
+                    stream.close()
+            except (OSError, ValueError):
+                summary["skippedIntegrity"] += 1
+                continue
+
+            event = record.get("event") if isinstance(record, dict) else None
+            result_block = record.get("result") if isinstance(record, dict) else None
+            if not isinstance(event, dict) or not isinstance(result_block, dict):
+                continue
+            if str(event.get("statusId") or "") != post_id or str(event.get("targetUsername") or "").lower() != name:
+                summary["skippedMismatch"] += 1
+                continue
+
+            photo_items = [item for item in (event.get("media") or []) if isinstance(item, dict) and item.get("mediaType") == 1]
+            if not photo_items:
+                continue
+
+            summary["scanned"] += 1
+            prior = existing_media_alts(event)
+            missing_alt = any(
+                not prior.get((str(item.get("sourceId") or ""), item.get("index")))
+                for item in photo_items
+            )
+            if not force and not missing_alt:
+                continue
+
+            if limit > 0 and summary["checked"] >= limit:
+                summary["status"] = "partial"
+                break
+
+            try:
+                verified_images = verify_local_images(base_root, name, event, result_block)
+            except (OSError, ValueError):
+                summary["skippedIntegrity"] += 1
+                continue
+
+            source_ids = list(dict.fromkeys(img["sourceId"] for img in verified_images))
+            fetched_by_source: dict[str, dict] = {}
+            unavailable = False
+            try:
+                for sid in source_ids:
+                    if sid not in cache:
+                        cache[sid] = await fetch_source_details(api, sid)
+                    if cache[sid] is None:
+                        unavailable = True
+                        break
+                    fetched_by_source[sid] = cache[sid]
+            except Exception as error:
+                if type(error).__name__ == "NoAccountError":
+                    summary["status"] = "partial"
+                    summary["reason"] = "X_NO_ACCOUNT_AVAILABLE"
+                    break
+                raise
+
+            summary["checked"] += 1
+            checked_at = datetime.now(timezone.utc).isoformat()
+            if unavailable:
+                summary["unavailable"] += 1
+                checkpoint["checked"][post_id] = {"status": "unavailable", "at": checked_at}
+                checkpoint_dirty += 1
+                flush_checkpoint()
+                continue
+
+            try:
+                updated_event, added_count, preserved_count = merge_non_regressive_alts(
+                    event, verified_images, fetched_by_source, checked_at=checked_at
+                )
+            except ValueError:
+                summary["skippedMismatch"] += 1
+                continue
+
+            summary["preservedExisting"] += preserved_count
+            if not dry_run:
+                # Guard against concurrent writer updates before committing metadata.
+                try:
+                    current_stream, current_stat = _safe_open_ro(base_root, rel_manifest)
+                    current_stream.close()
+                except (OSError, ValueError):
+                    summary["skippedIntegrity"] += 1
+                    continue
+                if (
+                    current_stat.st_dev,
+                    current_stat.st_ino,
+                    current_stat.st_size,
+                    current_stat.st_mtime_ns,
+                ) != (
+                    before_stat.st_dev,
+                    before_stat.st_ino,
+                    before_stat.st_size,
+                    before_stat.st_mtime_ns,
+                ):
+                    summary["skippedConcurrent"] += 1
+                    continue
+                updated_record = {**record, "event": updated_event}
+                _atomic_write_json(entry, updated_record)
+
+            if added_count > 0:
+                summary["updatedPosts"] += 1
+                summary["updatedImages"] += added_count
+
+            checkpoint["checked"][post_id] = {
+                "status": "updated" if added_count > 0 else "checked",
+                "at": checked_at,
+                "altImages": sum(1 for m in updated_event["altBackfill"]["media"] if m.get("altText")),
+            }
+            checkpoint_dirty += 1
+            flush_checkpoint()
+    finally:
+        flush_checkpoint(force_flush=True)
 
     return summary

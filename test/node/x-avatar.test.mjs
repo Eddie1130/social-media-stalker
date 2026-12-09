@@ -233,7 +233,7 @@ test('XWatcher tracks avatar versions from timeline quietly, deduplicates, recor
     root,
     settings: () => settings,
     fetchImpl,
-    env: { X_CHECK_INTERVAL_SECONDS: '60', X_AVATAR_ENABLED: '1', X_AVATAR_INTERVAL_SECONDS: '3600' },
+    env: { X_CHECK_INTERVAL_SECONDS: '60', X_AVATAR_ENABLED: '1', X_HEADER_ENABLED: '0', X_AVATAR_INTERVAL_SECONDS: '3600' },
   });
 
   const baseTime = Date.parse('2026-12-05T06:00:00Z');
@@ -385,6 +385,11 @@ test('X header_photo validates banner URLs, prefers 1500x500 with fallback, trac
   assert.equal(vHash.versionSource, 'cdn_path_sha256');
 
   assert.equal(extractFxHeader([{ author: { screen_name: 'alice' } }], 'alice'), null);
+  assert.equal(
+    extractFxHeader([{ author: { screen_name: 'alice', avatar_url: 'https://pbs.twimg.com/profile_images/1/a.jpg' } }], 'alice'),
+    null,
+    'avatar_url alone without banner_url/profile_banner_url must not falsely report isEmpty',
+  );
   assert.equal(extractFxHeader([{ author: { screen_name: 'alice', banner_url: null } }], 'alice').isEmpty, true);
   assert.throws(
     () => extractFxHeader([{ author: { screen_name: 'alice', banner_url: 'https://evil.example/profile_banners/1/2' } }], 'alice'),

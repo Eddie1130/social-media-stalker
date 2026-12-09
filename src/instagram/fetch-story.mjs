@@ -43,6 +43,7 @@ try {
   context = await chromium.launchPersistentContext(PROFILE_DIR, {
     executablePath: CHROMIUM,
     headless: true,
+    serviceWorkers: 'block',
     viewport: { width: 1280, height: 900 },
     args: ['--no-sandbox', '--disable-dev-shm-usage'],
   });
@@ -70,11 +71,12 @@ try {
   const status = response?.status() ?? null;
   const finalUrl = page.url();
 
-  if (
-    /\/accounts\/login/i.test(finalUrl) ||
-    /\/challenge/i.test(finalUrl) ||
-    /\/checkpoint/i.test(finalUrl)
-  ) {
+  if (/\/(?:challenge|checkpoint)(?:\/|$)/i.test(finalUrl)) {
+    fail(2, 'SESSION_INVALID_CHECKPOINT_REQUIRED', { status, finalUrl, guard });
+    throw new Error('Instagram checkpoint required');
+  }
+
+  if (/\/accounts\/login(?:\/|$)/i.test(finalUrl)) {
     fail(2, 'SESSION_INVALID', { status, finalUrl, guard });
     throw new Error('Instagram session invalid/challenge');
   }
@@ -189,6 +191,8 @@ try {
       const resp = await fetch('/graphql/query', {
         method: 'POST',
         credentials: 'include',
+        redirect: 'error',
+        signal: AbortSignal.timeout(45000),
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
           'X-CSRFToken': csrf,
@@ -228,16 +232,17 @@ try {
     guard,
   });
 
+  if (checkpointResponse(result)) {
+    fail(6, 'SESSION_INVALID_CHECKPOINT_REQUIRED', { status: result.status });
+    throw Error('Instagram checkpoint required');
+  }
+
   if (result.status !== 200) {
-    if (checkpointResponse(result)) {
-      fail(6, 'SESSION_INVALID_CHECKPOINT_REQUIRED', { status: result.status });
-      throw Error('Instagram checkpoint required');
-    }
     fail(6, 'STORY_HTTP_ERROR', {
       status: result.status,
       url: result.url,
       contentType: result.contentType,
-      bodyPreview: result.text.slice(0, 300),
+      bodyLength: result.text.length,
       guard,
     });
     throw new Error(`Story GraphQL HTTP ${result.status}`);
@@ -297,8 +302,8 @@ try {
     payload = JSON.parse(jsonText);
   } catch (err) {
     fail(8, 'STORY_JSON_PARSE_ERROR', {
-      message: err?.message,
-      bodyPreview: result.text.slice(0, 300),
+      errorType: err?.name || 'SyntaxError',
+      bodyLength: result.text.length,
       guard,
     });
     throw err;
@@ -315,8 +320,13 @@ try {
   }
 
   if (Array.isArray(payload?.errors) && payload.errors.length) {
+    const errorCodes = payload.errors
+      .map(item => item?.code ?? item?.extensions?.code)
+      .filter(code => Number.isSafeInteger(code) || (typeof code === 'string' && /^[A-Z0-9_]{1,40}$/.test(code)))
+      .slice(0, 10);
     fail(9, 'STORY_GRAPHQL_ERROR', {
-      errors: payload.errors,
+      errorCount: payload.errors.length,
+      errorCodes,
       guard,
     });
     throw new Error('GraphQL returned errors');
@@ -358,6 +368,14 @@ try {
       : 0,
   }));
 
+  if (guard.blockedReadReceipt > 0) {
+    fail(10, 'CRITICAL_GUARD_INVARIANT_FAILURE', {
+      message: 'A read-receipt request was attempted and blocked.',
+      guard,
+    });
+    throw new Error('Read-receipt attempt detected');
+  }
+
   // STORY_MEDIA_EXPORT_V1
   // A private IPC file keeps signed CDN URLs out of console/audit logs.
   // The parent accepts this file only after successful process exit.
@@ -380,14 +398,6 @@ try {
     stories: summary,
     guard,
   });
-
-  if (guard.blockedReadReceipt > 0) {
-    fail(10, 'CRITICAL_GUARD_INVARIANT_FAILURE', {
-      message: 'A read-receipt request was attempted and blocked.',
-      guard,
-    });
-    throw new Error('Read-receipt attempt detected');
-  }
 
 } catch (err) {
   if (!process.exitCode) {

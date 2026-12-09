@@ -99,7 +99,14 @@ def cookies():
 
 def run_tool(args):
     # Stream URLs and credentials must never appear in error output.
-    subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1800)
+    subprocess.run(
+        args,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=1800,
+        start_new_session=True,
+    )
 
 
 def cleanup_recording_start(job):
@@ -113,10 +120,13 @@ def finalize(job, limit=1_900_000_000):
     dest = Path(job['dest'])
     if not dest.exists():
         temporary = dest.with_suffix('.part.mp4')
-        run_tool(['ffmpeg', '-nostdin', '-y', '-i', str(source), '-map', '0:v?', '-map', '0:a?', '-c', 'copy', '-movflags', '+faststart', str(temporary)])
-        if temporary.stat().st_size < 4096:
-            raise ValueError('TIKTOK_MP4_INCOMPLETE')
-        temporary.replace(dest)
+        try:
+            run_tool(['ffmpeg', '-nostdin', '-y', '-i', str(source), '-map', '0:v?', '-map', '0:a?', '-c', 'copy', '-movflags', '+faststart', str(temporary)])
+            if temporary.stat().st_size < 4096:
+                raise ValueError('TIKTOK_MP4_INCOMPLETE')
+            temporary.replace(dest)
+        finally:
+            temporary.unlink(missing_ok=True)
     if dest.stat().st_size <= limit:
         parts = [dest]
     else:
@@ -129,7 +139,15 @@ def finalize(job, limit=1_900_000_000):
                 old.unlink()
             run_tool(['ffmpeg', '-nostdin', '-y', '-i', str(dest), '-map', '0:v?', '-map', '0:a?', '-c', 'copy', '-f', 'segment', '-segment_time', str(seconds), '-reset_timestamps', '1', str(folder / '%04d.mp4')])
             parts = sorted(folder.glob('*.mp4'))
-            if parts and all(4096 <= p.stat().st_size <= limit for p in parts):
+            sizes = [p.stat().st_size for p in parts]
+            if (
+                parts
+                and all(s <= limit for s in sizes)
+                and (
+                    (len(sizes) == 1 and sizes[0] >= 4096)
+                    or (len(sizes) > 1 and all(s >= 4096 for s in sizes[:-1]) and sizes[-1] > 0)
+                )
+            ):
                 break
             if seconds <= 1:
                 raise ValueError('TIKTOK_SPLIT_LIMIT_FAILED')
@@ -169,8 +187,10 @@ def processing():
                     status('processor', '無法寫入錯誤事件，請檢查磁碟')
             else:
                 status('processor', '轉檔工作紀錄讀取失敗，請檢查本機紀錄')
-            STOP.wait(30)
-            if not STOP.is_set():
+            failures = job.get('failures', 1) if job else 1
+            backoff = min(300, 30 * (2 ** max(0, failures - 1)))
+            STOP.wait(backoff)
+            if not STOP.is_set() and not PROCESS_STOP.is_set():
                 PROCESSING.put(file)
         finally:
             PROCESSING.task_done()
@@ -356,7 +376,19 @@ def record_account(name, cookie_map, wake=None):
                 rec._integration_recovered = False
                 rec._recording_bytes = rec._stream_retry_failures = 0
                 rec._recording_phase = 'starting'
-                rec.start_recording(name, room)
+                capture_file = STATE / 'captures' / (name + '.json')
+                try:
+                    rec.start_recording(name, room)
+                finally:
+                    if capture_file.is_file():
+                        try:
+                            capture_data = json.loads(capture_file.read_text())
+                            capture_source = Path(capture_data.get('source', ''))
+                            has_valid_capture = capture_source.is_file() and capture_source.stat().st_size >= 4096
+                        except Exception:
+                            has_valid_capture = False
+                        if not has_valid_capture:
+                            capture_file.unlink(missing_ok=True)
                 for job in jobs:
                     if (STATE / 'live-requests' / (job['id'] + '.json')).exists():
                         finish_request(job, '未能取得可儲存的直播影片，請重新傳送連結。')
@@ -401,13 +433,7 @@ def record_account(name, cookie_map, wake=None):
     status(name, '已停止監控')
 
 
-def main():
-    # Imported implementations may log request details; expose only sanitized health/events.
-    logging.disable(logging.CRITICAL)
-    cookie_map = cookies()
-    STATE.mkdir(parents=True, exist_ok=True)
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: STOP.set())
+def recover_captures():
     for capture in (STATE / 'captures').glob('*.json'):
         job = json.loads(capture.read_text())
         source = Path(job['source'])
@@ -415,16 +441,27 @@ def main():
             pending = [j for j in live_requests(settings()).values() if j.get('name') == job['username']
                        and (not j.get('room') or j['room'] == job.get('room'))]
             job['recipients'] = merge_recipients(job['recipients'], pending)
-            file = STATE / 'processing' / capture.name
+            stem = Path(job['dest']).stem if job.get('dest') else f'recovered_{int(time.time() * 1000)}'
+            file = STATE / 'processing' / f'{stem}_{capture.name}'
             atomic(file, job)
             for request in pending:
                 finish_request(request)
             cleanup_recording_start(job)
             emit(job['username'], 'notice', 'TikTok 錄影曾因服務停止而中斷；正在處理保留的原檔。', job['recipients'], notice_key=f"recording:{job['username']}", notice_kind='error')
         capture.unlink()
+
+
+def main():
+    # Imported implementations may log request details; expose only sanitized health/events.
+    logging.disable(logging.CRITICAL)
+    cookie_map = cookies()
+    STATE.mkdir(parents=True, exist_ok=True)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: STOP.set())
+    recover_captures()
     for file in (STATE / 'processing').glob('*.json'):
         PROCESSING.put(file)
-    processor = threading.Thread(target=processing)
+    processor = threading.Thread(target=processing, daemon=True)
     processor.start()
     active, wakes = {}, {}
     try:
@@ -442,7 +479,13 @@ def main():
                     active[name].start()
                 elif name in requested:
                     wakes[name].set()
+            stale = [name for name, thread in active.items() if name not in targets and not thread.is_alive()]
+            for name in stale:
+                active.pop(name, None)
+                wakes.pop(name, None)
             with STATUS_LOCK:
+                for name in stale:
+                    STATUS.pop(name, None)
                 atomic(STATE / 'health.json', {'at': int(time.time() * 1000), 'targets': dict(STATUS), 'active': sum(t.is_alive() for t in active.values())})
             STOP.wait(5)
     finally:
@@ -454,7 +497,9 @@ def main():
             thread.join(timeout=max(0, deadline - time.monotonic()))
         PROCESS_STOP.set()
         processor.join(timeout=30)
-        atomic(STATE / 'health.json', {'at': int(time.time() * 1000), 'phase': 'stopped', 'targets': STATUS})
+        with STATUS_LOCK:
+            snapshot = dict(STATUS)
+        atomic(STATE / 'health.json', {'at': int(time.time() * 1000), 'phase': 'stopped', 'targets': snapshot})
 
 
 if __name__ == '__main__':

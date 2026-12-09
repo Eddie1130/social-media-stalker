@@ -28,7 +28,7 @@ export function platformStatus(user, platform, stateDir, read, now = Date.now(),
     const before = pending;
     let searching = false, scanKnown = false, scanBlocked = false, processing = false, routineScan = false;
     const sub = user[config.key][name];
-    const target = Array.isArray(health?.targets) ? health.targets.find(t => t?.username === name) : health?.targets?.[name];
+    const target = Array.isArray(health?.targets) ? health.targets.find(t => t?.username === name) : (health?.targets && Object.hasOwn(health.targets, name) ? health.targets[name] : undefined);
     let state = !fresh(health) ? '狀態未更新' : !target ? '等待首次檢查' : target.failures ? '異常／重試中' : '正常';
     let icon = state === '正常' ? '🟢' : state.includes('異常') ? '🔴' : '🟡';
     if (health?.enabled === false) { state = '已停用'; icon = '🟡'; }
@@ -102,13 +102,14 @@ export function platformStatus(user, platform, stateDir, read, now = Date.now(),
       const failed = states.some(s => s && (s.reason || s.failures>=3 || /error|fail|異常/.test(s.phase || '')));
       const transient=states.some(s=>(s?.consecutiveFailures||0)>0);
       const ages={story:180000,post:420000,repost:420000,profile:2100000,like:720000};
-      const stale=Object.entries(target||{}).some(([kind,s])=>sub.notifications?.[kind]?.enabled&&Number.isFinite(s.lastSuccess)&&s.lastSuccess>0&&now-s.lastSuccess>(ages[kind]||420000));
+      const stale=Object.entries(target||{}).some(([kind,s])=>sub.notifications?.[kind]?.enabled&&Number.isFinite(s?.lastSuccess)&&s.lastSuccess>0&&now-s.lastSuccess>(ages[kind]||420000));
       if (fresh(health) && target) { state = failed ? '內容異常／重試中' : '內容正常'; icon = failed ? '🔴' : '🟢'; }
       if(fresh(health)&&target&&!failed&&(transient||stale)){state=transient?'內容暫時失敗／等待重試':'內容更新較慢';icon='🟡';}
-      const livePhase = live?.targets?.[name]?.phase;
-      state += ` · LIVE ${fresh(live) ? phases[livePhase] || (/^(未開播|錄影中|檢查直播中|監看中|已停止監控|等待重試（\d+\/3）|檢查／錄影異常，重試中)$/.test(livePhase || '') ? livePhase : '等待檢查') : '狀態未更新'}`;
-      if (/異常/.test(livePhase || '')) icon = '🔴';
-      else if ((!fresh(live) || /重試|停止/.test(livePhase || '')) && icon === '🟢') icon = '🟡';
+      const liveFresh = fresh(live);
+      const livePhase = live?.targets && Object.hasOwn(live.targets, name) ? live.targets[name]?.phase : undefined;
+      state += ` · LIVE ${liveFresh ? phases[livePhase] || (/^(未開播|錄影中|檢查直播中|監看中|已停止監控|等待重試（\d+\/3）|檢查／錄影異常，重試中)$/.test(livePhase || '') ? livePhase : '等待檢查') : '狀態未更新'}`;
+      if (liveFresh && /異常/.test(livePhase || '')) icon = '🔴';
+      else if ((!liveFresh || /重試|停止/.test(livePhase || '')) && icon === '🟢') icon = '🟡';
     }
     accountPending[name] = pending - before;
     progress[name] = !fresh(health) || health?.enabled === false || !target || !scanKnown ? '進度待確認' :

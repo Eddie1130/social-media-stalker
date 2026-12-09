@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { writeSnapshot } from '../shared/atomic-state-store.mjs';
 import { fileURLToPath } from 'node:url';
+import { PROFILE_NAME, resolveProfileDoc } from './catalog-api.mjs';
 import { fetchCatalog } from './catalog-watch.mjs';
 import { validMediaUrl } from './story-media.mjs';
 
@@ -30,9 +31,9 @@ export function relationshipRequest(plan, target) {
   };
 }
 
-export function relationshipProfileRequest(target) {
+export function relationshipProfileRequest(target, profileDoc) {
   return { method: 'POST', path: '/api/graphql', app: '936619743392459',
-    doc: '27937681195819736', friendly: 'PolarisProfilePageContentQuery', variables: {
+    doc: resolveProfileDoc(profileDoc), friendly: PROFILE_NAME, variables: {
       id: accountId(target),
       render_surface: 'PROFILE',
       __relay_internal__pv__PolarisCannesGuardianExperienceEnabledrelayprovider: true,
@@ -130,21 +131,75 @@ export async function fetchRelationshipBatch({ plan, target, first, requestList,
 }
 
 const archiveScript = fileURLToPath(new URL('../../shared/relationship_archive.py', import.meta.url));
+const ARCHIVE_TIMEOUT_MS = 60000;
+const ARCHIVE_KILL_GRACE_MS = 5000;
+const ARCHIVE_MAX_STDERR = 2048;
+
+function safeArchiveErrorCode(stderr) {
+  if (!stderr) return null;
+  const sqliteCode = /\b(SQLITE_[A-Z0-9_]{1,32})\b/.exec(stderr)?.[1];
+  if (sqliteCode && /^[A-Z][A-Z0-9_]{1,39}$/.test(sqliteCode)) return sqliteCode;
+  const pyErr = /(?:^|\n)(?:[a-zA-Z0-9_]+\.)*([A-Z][A-Za-z0-9]{1,32}Error)(?::|\s|$)/.exec(stderr)?.[1];
+  if (pyErr) {
+    const code = ('PYTHON_' + pyErr.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase()).slice(0, 40);
+    if (/^[A-Z][A-Z0-9_]{1,39}$/.test(code)) return code;
+  }
+  return null;
+}
+
 export const validRelationshipUsername = name => typeof name === 'string' && /^[A-Za-z0-9_.]{1,30}$/.test(name);
-export function relationshipArchive(data, signal) {
+export function relationshipArchive(data, signal, { timeoutMs = ARCHIVE_TIMEOUT_MS, killGraceMs = ARCHIVE_KILL_GRACE_MS, script = archiveScript } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn('python3', [archiveScript], { stdio: ['pipe', 'pipe', 'ignore'], signal });
-    let stdout = '';
+    if (signal?.aborted) return reject(Error('IG_RELATIONSHIP_ARCHIVE_ABORTED'));
+    const child = spawn('python3', [script], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    let settled = false, timedOut = false, aborted = false, outputOverflow = false;
+    let killTimer = null;
+    const finish = fn => value => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      signal?.removeEventListener('abort', onAbort);
+      fn(value);
+    };
+    const done = finish(resolve);
+    const fail = finish(reject);
+    const terminate = () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      try { child.kill('SIGTERM'); } catch {}
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch {}
+        }, killGraceMs);
+        killTimer.unref?.();
+      }
+    };
+    const onAbort = () => { aborted = true; terminate(); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => { timedOut = true; terminate(); }, timeoutMs);
+    timer.unref?.();
     child.stdout.setEncoding('utf8').on('data', chunk => {
       stdout += chunk;
-      if (stdout.length > 65536) child.kill();
+      if (stdout.length > 65536) { outputOverflow = true; terminate(); }
     });
-    child.stdin.on('error', reject);
-    child.on('error', reject);
+    child.stderr.setEncoding('utf8').on('data', chunk => {
+      if (stderr.length < ARCHIVE_MAX_STDERR) stderr += chunk.slice(0, ARCHIVE_MAX_STDERR - stderr.length);
+    });
+    child.stdin.on('error', () => {});
+    child.on('error', () => fail(Error('IG_RELATIONSHIP_ARCHIVE_START_FAILED')));
     child.on('close', code => {
-      if (code !== 0) return reject(Error('IG_RELATIONSHIP_ARCHIVE_FAILED'));
-      try { resolve(stdout.trim() ? JSON.parse(stdout) : undefined); }
-      catch { reject(Error('IG_RELATIONSHIP_ARCHIVE_RESPONSE_INVALID')); }
+      if (timedOut) return fail(Error('IG_RELATIONSHIP_ARCHIVE_TIMEOUT'));
+      if (aborted) return fail(Error('IG_RELATIONSHIP_ARCHIVE_ABORTED'));
+      if (outputOverflow) return fail(Error('IG_RELATIONSHIP_ARCHIVE_OUTPUT_TOO_LARGE'));
+      if (code !== 0) {
+        const error = Error('IG_RELATIONSHIP_ARCHIVE_FAILED');
+        const errCode = safeArchiveErrorCode(stderr);
+        if (errCode) error.code = errCode;
+        return fail(error);
+      }
+      try { done(stdout.trim() ? JSON.parse(stdout) : undefined); }
+      catch { fail(Error('IG_RELATIONSHIP_ARCHIVE_RESPONSE_INVALID')); }
     });
     child.stdin.end(JSON.stringify(data));
   });

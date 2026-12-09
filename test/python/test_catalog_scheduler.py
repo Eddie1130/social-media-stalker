@@ -38,6 +38,7 @@ class QueryTests(unittest.TestCase):
    self.assertIsNone(w.proc)
   finally:w.close()
 
+from catalog_layout import LayoutError
 from catalog_scheduler import ArchiveCoordinator
 import test_tiktok_catalog as fixture_module
 from catalog_worker import STOP
@@ -51,6 +52,24 @@ class CoordinatorTests(unittest.TestCase):
    deadline=time.monotonic()+3
    while time.monotonic()<deadline and any(r['status']=='pending' for r in f.records()):c.pump(f.settings);time.sleep(.01)
    self.assertTrue(all(r['status']=='ready' for r in f.records()))
+  finally:c.close(f.settings)
+ def test_pump_handles_layout_error_without_crashing(self):
+  f=self.fixture;f.fetch.return_value=f.page(rows=[f.row('1'),f.row('2')]);f.catalog.poll('alice','post',f.settings)
+  c=ArchiveCoordinator(f.catalog,STOP)
+  original=c._resolve_reusable
+  def fail_first(folder,key,count):
+   if key=='1':raise LayoutError('TIKTOK_LAYOUT_UNSAFE')
+   return original(folder,key,count)
+  try:
+   with patch.object(c,'_resolve_reusable',side_effect=fail_first):
+    c.pump(f.settings)
+   deadline=time.monotonic()+3
+   while time.monotonic()<deadline and c.active:c.pump(f.settings);time.sleep(.01)
+   by_id={r['item']['id']:r for r in f.records()}
+   self.assertEqual(by_id['1']['status'],'pending')
+   self.assertEqual(by_id['1']['failures'],1)
+   self.assertGreater(by_id['1']['retryAt'],f.time)
+   self.assertEqual(by_id['2']['status'],'ready')
   finally:c.close(f.settings)
 
 import threading
@@ -92,6 +111,37 @@ class InterleavingTests(unittest.TestCase):
    with self.assertRaisesRegex(RuntimeError,'STOPPING'):w('alice','post')
    self.assertLess(time.monotonic()-started,1)
   finally:timer.cancel();w.close()
+ def test_refresh_one_preserves_latest_db_fields_on_success_and_failure(self):
+  f=self.f;f.fetch.return_value=f.page(rows=[f.row('1',caption='old caption')]);f.catalog.poll('alice','post',f.settings)
+  f.catalog.db.execute("UPDATE items SET data=json_set(data,'$.failures',1,'$.downloadRefreshed',json('false')) WHERE id='1'");f.catalog.db.commit()
+  c=ArchiveCoordinator(f.catalog,STOP)
+  try:
+   c.pump(f.settings)
+   self.assertEqual(len(c.refresh),1)
+   f.catalog.db.execute("UPDATE items SET data=json_set(data,'$.item.caption','fresh caption','$.observedGenerations.100','gen-new') WHERE id='1'");f.catalog.db.commit()
+   fresh_row=f.row('1',caption='ignored caption')
+   fresh_row['assets']=[{'kind':'video','url':'https://cdn.example/refreshed.mp4'}]
+   f.fetch.return_value={'items':[fresh_row]}
+   c.refresh_one(f.settings)
+   self.assertEqual(len(c.refresh),0)
+   after_ok=f.records()[0]
+   self.assertTrue(after_ok['downloadRefreshed'])
+   self.assertEqual(after_ok['item']['assets'][0]['url'],'https://cdn.example/refreshed.mp4')
+   self.assertEqual(after_ok['item']['caption'],'fresh caption')
+   self.assertEqual(after_ok['observedGenerations']['100'],'gen-new')
+   # Failure path also reloads latest DB fields before persisting retryAt.
+   f.catalog.db.execute("UPDATE items SET data=json_set(data,'$.downloadRefreshed',json('false')) WHERE id='1'");f.catalog.db.commit()
+   c.last_scan=0
+   c.pump(f.settings)
+   self.assertEqual(len(c.refresh),1)
+   f.catalog.db.execute("UPDATE items SET data=json_set(data,'$.item.caption','newer caption') WHERE id='1'");f.catalog.db.commit()
+   f.fetch.side_effect=RuntimeError('TIKTOK_NETWORK_FAILED')
+   c.refresh_one(f.settings)
+   self.assertEqual(len(c.refresh),0)
+   after_err=f.records()[0]
+   self.assertEqual(after_err['item']['caption'],'newer caption')
+   self.assertEqual(after_err['retryAt'],f.time+60000)
+  finally:c.close(f.settings)
 
 class WarmBrowserTests(unittest.TestCase):
  def test_same_account_requests_keep_warm_browser_until_idle(self):

@@ -60,6 +60,30 @@ export function refreshQueuedDescriptions(delivery, settings, describe) {
   }
 }
 
+export function createCachedJsonReader({ maxEntries = 128 } = {}) {
+  const cache = new Map();
+  return (file, fallback) => {
+    try {
+      const stat = fs.statSync(file);
+      const sig = `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+      const hit = cache.get(file);
+      if (hit && hit.sig === sig) {
+        cache.delete(file);
+        cache.set(file, hit);
+        return hit.data;
+      }
+      const data = load(file, fallback);
+      cache.delete(file);
+      cache.set(file, { sig, data });
+      if (cache.size > maxEntries) cache.delete(cache.keys().next().value);
+      return data;
+    } catch (error) {
+      if (error?.code === 'ENOENT') cache.delete(file);
+      return fallback;
+    }
+  };
+}
+
 export function completedHistoryPanels(settings, describe) {
   const edits = [];
   for (const id of settings.allowedIds) {
@@ -94,7 +118,18 @@ export async function run({ env = process.env, args = process.argv } = {}) {
   let stopping = false, telegramOk = true, xTelegramOk = true, pollOk = true, lastPollAt = Date.now();
   const stop = () => { stopping = true; signal.abort(); };
   for (const name of ['SIGTERM', 'SIGINT']) process.on(name, stop);
-  const wait = ms => new Promise(resolve => { const t = setTimeout(done, ms); function done() { clearTimeout(t); signal.signal.removeEventListener('abort', done); resolve(); } signal.signal.addEventListener('abort', done, { once: true }); if (stopping) done(); });
+  const wait = (ms, abortSignal) => new Promise(resolve => {
+    const t = setTimeout(done, ms);
+    function done() {
+      clearTimeout(t);
+      signal.signal.removeEventListener('abort', done);
+      abortSignal?.removeEventListener('abort', done);
+      resolve();
+    }
+    signal.signal.addEventListener('abort', done, { once: true });
+    abortSignal?.addEventListener('abort', done, { once: true });
+    if (stopping || abortSignal?.aborted) done();
+  });
   const client = new TelegramClient({ token: env.TELEGRAM_BOT_TOKEN, baseUrl: telegramApiBase(env), dir, signal: signal.signal, sleep: wait });
   const isolated=!args.includes('--once');
   const delivery = isolated ? {state:{pending:{}},persist(){}} : new PersonalDelivery({ dir, stateDir, settings: () => settings, log });
@@ -107,11 +142,10 @@ export async function run({ env = process.env, args = process.argv } = {}) {
   let broker;
   const transact=async mutate=>{const started=performance.now(),previous=JSON.stringify(settings);settings=await store.transact(mutate);if(JSON.stringify(settings)!==previous)broker?.update(settings);record('settings_commit',performance.now()-started);};
   const persistSettings = async () => {const snapshot=structuredClone(settings);await transact(()=>snapshot);};
+  const cachedPlatformRead = createCachedJsonReader();
   const describe = id => describeUser(settings, id, stateDir, env.IG_WATCHDOG_DIR || '/app/watchdog-state');
   describe.admin = page => adminStatus(settings, stateDir, page);
-  describe.platform = (id, platform) => platformStatus(settings.users[id], platform, stateDir, (file, fallback) => {
-    try { return load(file, fallback); } catch { return fallback; }
-  }, Date.now(), { settings, id });
+  describe.platform = (id, platform) => platformStatus(settings.users[id], platform, stateDir, cachedPlatformRead, Date.now(), { settings, id });
   if(!isolated)refreshQueuedDescriptions(delivery, settings, describe);
   delivery.persist(); await persistSettings();
   const loopDelay=monitorEventLoopDelay({resolution:20});loopDelay.enable();
@@ -133,11 +167,18 @@ export async function run({ env = process.env, args = process.argv } = {}) {
           const updates = await client.call('getUpdates', { offset: settings.offset, timeout: args.includes('--once') ? 0 : 10, allowed_updates: ['message', 'callback_query'], limit: 50 }, { polling: true });
           if (!Array.isArray(updates)) throw Error('TELEGRAM_UPDATES_INVALID');
           for (const update of updates) {
+            const ackKey = `ack:${update.update_id}`;
             if(update.callback_query&&authorizeUpdate(settings,update)&&earlyAcknowledged.size<1000){
-              earlyAcknowledged.set(`ack:${update.update_id}`,client.call('answerCallbackQuery',{callback_query_id:update.callback_query.id},{priority:true}).then(()=>true,()=>false));
+              earlyAcknowledged.set(ackKey,client.call('answerCallbackQuery',{callback_query_id:update.callback_query.id},{priority:true}).then(()=>true,()=>false));
             }
-            await transact(candidate=>{applyUpdate(candidate, update, Date.now(), describe, env.ARCHIVE_EXPORT_ENABLED === '1' && exportServiceReady(env.EXPORT_DIR || '/exports'),
-              platform => exportAccountNames(candidate, platform, { root: env.IG_ARCHIVE_DIR || '/downloads', stateDir }));});
+            try {
+              await transact(candidate=>{applyUpdate(candidate, update, Date.now(), describe, env.ARCHIVE_EXPORT_ENABLED === '1' && exportServiceReady(env.EXPORT_DIR || '/exports'),
+                platform => exportAccountNames(candidate, platform, { root: env.IG_ARCHIVE_DIR || '/downloads', stateDir }));});
+              if (!Object.hasOwn(settings.replies, ackKey)) earlyAcknowledged.delete(ackKey);
+            } catch (error) {
+              earlyAcknowledged.delete(ackKey);
+              throw error;
+            }
           }
           const edits = completedHistoryPanels(settings, describe);
           if (edits.length) await transact(candidate => {
@@ -163,10 +204,45 @@ export async function run({ env = process.env, args = process.argv } = {}) {
       } while (!stopping && !args.includes('--once'));
     }
     async function replyDispatch() {
+      let lastExportSig = '';
+      let exportRetryAt = 0;
       do {
         if (env.ARCHIVE_EXPORT_ENABLED === '1') {
-          try {await transact(candidate=>{ingestExportReports(candidate,env.EXPORT_DIR||'/exports');});}
-          catch {log('ARCHIVE_EXPORT_REPORT_FAILED',{reason:'EXPORT_STATE_OR_IO_ERROR'});}
+          const exportDir = env.EXPORT_DIR || '/exports';
+          const reportsFile = path.join(exportDir, 'reports.json');
+          const now = Date.now();
+          let sig = null;
+          let shouldCheck = false;
+          try {
+            const stat = fs.statSync(reportsFile);
+            sig = `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+            shouldCheck = sig !== lastExportSig;
+          } catch (error) {
+            if (error?.code === 'ENOENT') {
+              sig = 'ENOENT';
+              if (lastExportSig !== 'ENOENT') {
+                if (Object.keys(settings.exportReceipts || {}).length > 0) shouldCheck = true;
+                else lastExportSig = 'ENOENT';
+              }
+            } else {
+              shouldCheck = true;
+            }
+          }
+          if (shouldCheck && now >= exportRetryAt) {
+            if (exportServiceReady(exportDir, now)) {
+              try {
+                await transact(candidate => { ingestExportReports(candidate, exportDir); });
+                if (sig !== null) lastExportSig = sig;
+                exportRetryAt = 0;
+              } catch {
+                lastExportSig = '';
+                exportRetryAt = now + 1000;
+                log('ARCHIVE_EXPORT_REPORT_FAILED', { reason: 'EXPORT_STATE_OR_IO_ERROR' });
+              }
+            } else {
+              exportRetryAt = now + 1000;
+            }
+          }
         }
         await flushReplies(() => settings, client, persistSettings, { stopping: () => stopping, log,transaction:transact,earlyAcknowledged });
         if (!args.includes('--once')) await wait(250);

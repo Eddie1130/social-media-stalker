@@ -157,7 +157,6 @@ export async function installNetworkGuard(
   context,
   log,
   {
-    mode = 'runtime',
     allowedGraphqlQueries = [],
     allowedGraphqlRules = [],
     blockSubresources = false,
@@ -214,12 +213,6 @@ export async function installNetworkGuard(
         operation: friendlyName || '(unknown)',
       });
       await route.abort('blockedbyclient');
-      return;
-    }
-
-    if (mode === 'login') {
-      stats.allowed++;
-      await route.continue();
       return;
     }
 

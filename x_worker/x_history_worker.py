@@ -14,23 +14,45 @@ import getpass
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import sys
+import threading
 
 import x_account_pool
 
 
-def pool_status(db_path: Path | str, *, now: datetime | None = None) -> dict:
+@contextlib.contextmanager
+def _graceful_sigterm():
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _on_sigterm(_signum, _frame):
+        raise KeyboardInterrupt
+
+    previous = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def pool_status(db_path: Path | str, *, now: datetime | None = None, endpoint: str | None = None) -> dict:
     """Read counts without opening sessions, returning identities, or creating DBs."""
     path = Path(db_path).expanduser().absolute()
     counts = {"total": 0, "active": 0, "inactive": 0, "locked": 0, "available": 0}
+    if path.is_symlink():
+        raise ValueError("X_ACCOUNTS_DB_INVALID")
     if not path.exists():
         return {"status": "missing", **counts}
-    if path.is_symlink() or not path.is_file():
+    if not path.is_file():
         raise ValueError("X_ACCOUNTS_DB_INVALID")
     try:
         connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
         try:
+            connection.execute("PRAGMA busy_timeout=5000")
             rows = connection.execute("SELECT active, locks FROM accounts").fetchall()
         finally:
             connection.close()
@@ -47,10 +69,11 @@ def pool_status(db_path: Path | str, *, now: datetime | None = None) -> dict:
                 raise ValueError("X_ACCOUNTS_DB_INVALID")
             locked = False
             ready_at = now
-            for value in locks.values():
-                until = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-                if until.tzinfo is None:
-                    until = until.replace(tzinfo=timezone.utc)
+            values = [locks.get(endpoint)] if endpoint is not None else locks.values()
+            for value in values:
+                until = x_account_pool._parse_lock_time(value)
+                if until is None:
+                    continue
                 locked = locked or until > now
                 ready_at = max(ready_at, until)
             counts["locked"] += int(locked)
@@ -67,6 +90,7 @@ def parser() -> argparse.ArgumentParser:
     commands = cli.add_subparsers(dest="command", required=True)
     status = commands.add_parser("status", help="Print credential-free account pool counts")
     status.add_argument("--accounts-db", required=True)
+    status.add_argument("--endpoint", help="Optional twscrape endpoint name to evaluate per-endpoint lock status")
     import_cookie = commands.add_parser(
         "import-cookie",
         help="Safely import or refresh account cookies while preserving endpoint cooldown locks",
@@ -103,25 +127,15 @@ def run_import_cookie(args) -> int:
         proxy = getattr(args, "proxy", None)
         user_agent = getattr(args, "user_agent", None)
         if args.cookie_file:
-            if proxy is None and user_agent is None:
-                result = x_account_pool.sync_cookie_file(
-                    args.accounts_db,
-                    args.cookie_file,
-                    username=args.account,
-                )
-            else:
-                result = {"updated": False}
-            if not result.get("updated"):
-                # Explicit CLI import always refreshes cookies while preserving locks.
-                raw = Path(args.cookie_file).expanduser().read_text(encoding="utf-8")
-                result = x_account_pool.upsert_account_cookies(
-                    args.accounts_db,
-                    args.account,
-                    raw,
-                    reactivate=True,
-                    proxy=proxy,
-                    user_agent=user_agent,
-                )
+            # Explicit CLI import always validates paths, refreshes cookies while preserving locks, and updates the marker.
+            result = x_account_pool.sync_cookie_file(
+                args.accounts_db,
+                args.cookie_file,
+                username=args.account,
+                force=True,
+                proxy=proxy,
+                user_agent=user_agent,
+            )
         else:
             raw = (
                 getpass.getpass("cookies (auth_token=...; ct0=...): ")
@@ -175,7 +189,7 @@ def run_history(args) -> int:
         pool = pool_status(args.accounts_db)
         if not pool["active"]:
             raise ValueError("X_NO_ACCOUNT_AVAILABLE")
-        with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+        with _graceful_sigterm(), open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
             summary = asyncio.run(x_archive.async_main(archive_args))
         allowed = ("status", "posts", "window_status_counts", "official_counts", "coverage_breakdown")
         result = {key: summary[key] for key in allowed if key in summary}
@@ -216,7 +230,7 @@ def run_alt_backfill(args) -> int:
         pool = pool_status(args.accounts_db)
         if not pool["active"]:
             raise ValueError("X_NO_ACCOUNT_AVAILABLE")
-        with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+        with _graceful_sigterm(), open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
             result = asyncio.run(
                 x_alt_backfill.backfill_account_alt(
                     root=args.root,
@@ -231,6 +245,9 @@ def run_alt_backfill(args) -> int:
             )
         print(json.dumps(result))
         return 2 if result.get("status") == "partial" else 0
+    except KeyboardInterrupt:
+        print(json.dumps({"status": "interrupted", "reason": "X_ALT_BACKFILL_INTERRUPTED"}))
+        return 130
     except Exception as error:
         reason = x_archive.failure_reason(error)
         print(json.dumps({"status": "failed", "reason": reason}))
@@ -246,7 +263,9 @@ def main() -> int:
     if args.command == "alt-backfill":
         return run_alt_backfill(args)
     try:
-        print(json.dumps(pool_status(args.accounts_db)))
+        endpoint = getattr(args, "endpoint", None)
+        status = pool_status(args.accounts_db, endpoint=endpoint) if endpoint is not None else pool_status(args.accounts_db)
+        print(json.dumps(status))
         return 0
     except ValueError:
         print(json.dumps({"status": "failed", "reason": "X_ACCOUNTS_DB_INVALID"}))

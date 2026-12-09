@@ -815,3 +815,105 @@ test('archive keeps retrying when CDN 404 is mixed with transient media errors',
   assert.equal(a.pending['post:3'].failed, true);
   assert.equal(events(f).filter(e => /封存失敗/.test(e.text)).length, 1);
 });
+
+test('json() wraps body stream disconnect as X_FETCH_FAILED and handles null body without X_WATCH_FATAL', async t => {
+  const f = fixture(t);
+  await f.watcher.pollAccount('alice', 1000);
+  // Simulate mid-stream socket reset carrying a Node error.code
+  f.watcher.fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    body: {
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from('{"code":200');
+        const err = Error('socket hang up');
+        err.code = 'ECONNRESET';
+        throw err;
+      },
+    },
+  });
+  await assert.rejects(f.watcher.json('https://api.fxtwitter.com/alice'), /X_FETCH_FAILED/);
+  // pollAccount must handle it as a recoverable error instead of crashing with error.code
+  await f.watcher.pollAccount('alice', 61000);
+  assert.equal(f.watcher.account('alice').consecutiveTransient, 1);
+  assert.equal(f.watcher.account('alice').failures, 0);
+
+  // HTTP 204 with null body throws X_INVALID_RESPONSE cleanly without TypeError
+  f.watcher.fetchImpl = async () => ({ ok: true, status: 204, headers: new Headers(), body: null });
+  await assert.rejects(f.watcher.json('https://api.fxtwitter.com/alice'), /X_INVALID_RESPONSE/);
+});
+
+test('real fs ENOSPC error code triggers immediate archive alert', async t => {
+  const f = fixture(t), a = f.watcher.account('alice');
+  a.pending['post:2'] = { event: { statusId: '2' }, at: 1, recipients: [] };
+  f.archive.save = async () => {
+    const err = Error('ENOSPC: no space left on device, write');
+    err.code = 'ENOSPC';
+    throw err;
+  };
+  await f.watcher.archivePending(1000);
+  assert.equal(a.pending['post:2'].reason, 'ENOSPC');
+  assert.equal(a.pending['post:2'].failed, true);
+  assert.equal(events(f).filter(e => /ENOSPC/.test(e.text)).length, 1);
+});
+
+test('running history gap metadata is not overwritten, explicit gap anchor is not dismissed by shortTimeline, and finished jobs release archiveKeys', async t => {
+  const f = fixture(t), now = 1700000000000;
+  // Running job must keep its original gapSince/gapAnchor when another gap overlaps
+  const running = f.watcher.enqueueHistory({ username: 'alice', start: '2023-11-10', end: '2023-11-20', gap: true, gapSince: 1000, gapAnchor: 'post:1' }, now);
+  running.status = 'working';
+  const reused = f.watcher.enqueueHistory({ username: 'alice', start: '2023-11-12', end: '2023-11-15', gap: true, gapSince: 9999, gapAnchor: 'post:99' }, now + 1000);
+  assert.equal(reused, running);
+  assert.equal(running.gapSince, 1000);
+  assert.equal(running.gapAnchor, 'post:1');
+
+  // Queued gap with explicit gapAnchor must NOT be cancelled when a short timeline omits that anchor
+  const queued = f.watcher.enqueueHistory({ username: 'alice', start: '2023-11-21', end: '2023-11-25', gap: true, gapSince: 2000, gapAnchor: 'post:50' }, now + 2000);
+  f.set([post('60'), post('59')]);
+  await f.watcher.pollAccount('alice', now + 3000);
+  assert.equal(queued.status, 'queued');
+
+  // When the anchor actually appears, the queued gap is cancelled
+  f.set([post('60'), post('50')]);
+  await f.watcher.pollAccount('alice', now + 64000);
+  assert.equal(queued.status, 'cancelled');
+  assert.equal(queued.reason, 'X_GAP_COVERED_BY_TIMELINE');
+
+  // relationshipProcess error clears handle so scans never deadlock
+  f.env.X_RELATIONSHIPS_ENABLED = '1';
+  const relChild = new EventEmitter();
+  f.watcher.spawnRelationship = () => relChild;
+  running.status = 'complete';
+  running.fetchDone = true;
+  running.archiveKeys = ['post:60'];
+  running.archiveKeysReady = true;
+  f.watcher.pollRelationships(now + 65000);
+  assert.equal(f.watcher.relationshipProcess, relChild);
+  relChild.emit('error', Error('ENOENT'));
+  assert.equal(f.watcher.relationshipProcess, null);
+
+  // finishHistories releases archiveKeys while preserving archiveSummary in historyReport
+  delete f.watcher.account('alice').pending['post:60'];
+  f.watcher.account('alice').seen['post:60'] = now;
+  await f.watcher.finishHistories();
+  assert.equal(running.reported, true);
+  assert.equal(running.archiveKeys, undefined);
+  assert.deepEqual(f.watcher.historyReport(running, now + 66000).archive, { total: 1, done: 1, remaining: 0, failed: 0, unit: 'post' });
+});
+
+test('health() avoids rewriting unchanged job files on idle ticks', t => {
+  const f = fixture(t);
+  const job = f.watcher.enqueueHistory({ username: 'alice', userId: '100', requestId: '100-7-0' }, 1000);
+  job.status = 'queued';
+  f.watcher.health(1000);
+  const jobPath = path.join(f.stateDir, 'x/jobs/100-7-0.json');
+  assert.ok(fs.existsSync(jobPath));
+  const originalSync = fs.fsyncSync;
+  let syncs = 0;
+  t.after(() => { fs.fsyncSync = originalSync; });
+  fs.fsyncSync = (...args) => { syncs++; return originalSync(...args); };
+  f.watcher.health(2000);
+  f.watcher.health(3000);
+  assert.equal(syncs, 0, 'unchanged job and throttled health must not trigger disk fsync');
+});

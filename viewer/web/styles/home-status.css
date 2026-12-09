@@ -170,7 +170,3 @@
   .home-account-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .home-account { padding: 20px; }
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .home-entry, .home-entry-arrow, .home-account { transition: none; transform: none; }
-}

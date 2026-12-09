@@ -56,6 +56,8 @@ MUST_ESCAPE = {
     ">": "%3E",
     "`": "%60",
     "#": "%23",
+    "&": "%26",
+    "=": "%3D",
 }
 
 
@@ -91,6 +93,8 @@ def hash_state(text):
 def encode_field(text, config):
     xor_base, add_base, pre_xor, rotate, post_add = config
     chars = list(text)
+    if len(chars) >= 256:
+        raise ValueError("TIKTOK_SIGNER_FIELD_TOO_LONG")
     size = max(len(chars) + 2, 6)
     out = bytearray(size)
 
@@ -120,14 +124,25 @@ def _le(value, size):
 def pack_payload(fields, order=None, lead_count=False):
     keys = list(order) if order is not None else sorted(fields.keys())
     parts = []
+    count = 0
     for key in keys:
         value = fields.get(key)
         if value is None:
             continue
-        parts.append(bytes((key, 0, len(value))))
+        if not 0 <= key <= 255:
+            raise ValueError("TIKTOK_SIGNER_FIELD_KEY_RANGE")
+        length = len(value)
+        if length > 0xFFFF:
+            raise ValueError("TIKTOK_SIGNER_PAYLOAD_TOO_LARGE")
+        parts.append(bytes((key, (length >> 8) & 0xFF, length & 0xFF)))
         parts.append(value)
+        count += 1
     body = b"".join(parts)
-    return (bytes((len(keys),)) + body) if lead_count else body
+    if lead_count:
+        if count > 255:
+            raise ValueError("TIKTOK_SIGNER_FIELD_COUNT_OVERFLOW")
+        return bytes((count,)) + body
+    return body
 
 
 def mix_state(timestamp, nonce, env_code=ENV_CODE):
@@ -381,7 +396,10 @@ def sign_request(
         _random_key() if dynosaur_key is None else dynosaur_key,
     )
 
-    sealed_query = f"{query}&{DYNOSAUR_PARAM}={dynosaur}&{MS_TOKEN_PARAM}={ms_token}"
+    safe_dynosaur = escape_query_component(dynosaur)
+    safe_ms_token = escape_query_component(str(ms_token))
+    prefix = f"{query}&" if query else ""
+    sealed_query = f"{prefix}{DYNOSAUR_PARAM}={safe_dynosaur}&{MS_TOKEN_PARAM}={safe_ms_token}"
     gnarly = seal(
         gnarly_payload(
             sealed_query,
@@ -397,7 +415,8 @@ def sign_request(
         _random_key() if gnarly_key is None else gnarly_key,
     )
 
-    signed = f"{sealed_query}&{BOGUS_PARAM}={BOGUS_VALUE}&{GNARLY_PARAM}={gnarly}"
+    safe_gnarly = escape_query_component(gnarly)
+    signed = f"{sealed_query}&{BOGUS_PARAM}={BOGUS_VALUE}&{GNARLY_PARAM}={safe_gnarly}"
     return {
         "query": signed,
         "parameters": {

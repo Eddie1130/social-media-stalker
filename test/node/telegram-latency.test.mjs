@@ -152,3 +152,52 @@ test('slow pre-send checkpoint cannot bunch actual HTTP starts in one chat',asyn
  await Promise.all([client.call('sendVideo',{chat_id:'100'},{beforeRequest:()=>{now+=2000;}}),client.call('sendMessage',{chat_id:'100'})]);
  assert.ok(starts[1]-starts[0]>=1100,JSON.stringify(starts));
 });
+
+test('non-object JSON response throws TELEGRAM_NETWORK_OR_RESPONSE_ERROR and wake aborts slot timer', async t => {
+  const dir = fixture(t);
+  for (const payload of [null, 123, 'text']) {
+    const client = new TelegramClient({
+      token: '1:abc', dir, sleep: async () => {},
+      fetchImpl: async () => ({ ok: true, json: async () => payload }),
+    });
+    await assert.rejects(client.call('getUpdates', {}, { polling: true }), /TELEGRAM_NETWORK_OR_RESPONSE_ERROR/);
+  }
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const abortedSignals = [];
+  const sleepers = [];
+  const client = new TelegramClient({
+    token: '1:abc', dir,
+    sleep: (ms, signal) => new Promise(resolve => {
+      signal?.addEventListener('abort', () => { abortedSignals.push(ms); resolve(); }, { once: true });
+      sleepers.push({ ms, resolve });
+    }),
+    fetchImpl: async () => ({ ok: true, json: async () => ({ ok: true, result: true }) }),
+  });
+  await client.call('sendVideo', { chat_id: '100' });
+  const waitingMedia = client.call('sendVideo', { chat_id: '100' });
+  await new Promise(resolve => setImmediate(resolve));
+  const ack = client.call('answerCallbackQuery', { callback_query_id: 'wake-test' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(abortedSignals.length >= 1, 'waking scheduleSlots must abort the superseded sleep timer');
+  for (let i = 0; i < 4 && sleepers.length; i++) {
+    now += 1200;
+    for (const sleeper of sleepers.splice(0)) sleeper.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  await Promise.all([waitingMedia, ack]);
+});
+
+test('flushReplies removes earlyAcknowledged entries when reply is dropped for revoked user', async () => {
+  const settings = {
+    allowedIds: ['100'],
+    users: {},
+    replies: {
+      'ack:1': { method: 'answerCallbackQuery', body: { callback_query_id: 'a' }, userId: '200', at: 1 },
+    },
+  };
+  const earlyAcknowledged = new Map([['ack:1', Promise.resolve(true)]]);
+  await flushReplies(settings, { call: async () => assert.fail('revoked user must not call Telegram') }, () => {}, { earlyAcknowledged });
+  assert.equal(earlyAcknowledged.has('ack:1'), false);
+  assert.deepEqual(settings.replies, {});
+});

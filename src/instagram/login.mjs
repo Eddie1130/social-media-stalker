@@ -49,6 +49,7 @@ try {
   context = await chromium.launchPersistentContext(PROFILE_DIR, {
     executablePath: CHROMIUM,
     headless: false,
+    serviceWorkers: 'block',
     viewport: { width: 1280, height: 900 },
     args: ['--no-sandbox', '--disable-dev-shm-usage'],
   });

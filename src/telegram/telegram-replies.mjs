@@ -20,7 +20,7 @@ export async function flushReplies(settingsSource,client,persist,{stopping=()=>f
     for(const key of keys) {
       if(stopping())break;
       const reply=current().replies[key];if(!reply)continue;
-      if(!current().allowedIds.includes(reply.userId)||!validExportReply(current(),reply)||superseded(current(),key,reply)){await commit(s=>{delete s.replies[key];});continue;}
+      if(!current().allowedIds.includes(reply.userId)||!validExportReply(current(),reply)||superseded(current(),key,reply)){earlyAcknowledged.delete(key);await commit(s=>{delete s.replies[key];});continue;}
       if(!['sendMessage','editMessageText','answerCallbackQuery'].includes(reply.method)||(reply.method!=='answerCallbackQuery'&&String(reply.body?.chat_id)!==reply.userId))throw Error('TELEGRAM_REPLY_INVALID');
       if(reply.method==='editMessageText'&&(!Number.isSafeInteger(reply.body.message_id)||reply.body.message_id<1))throw Error('TELEGRAM_REPLY_INVALID');
       if(Date.now()<(reply.retryAt||0)){ok=false;continue;}

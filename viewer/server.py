@@ -1,5 +1,6 @@
 """Authenticated, read-only HTTP origin for the Archive Viewer."""
 
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
@@ -32,6 +33,17 @@ ASSET_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; chars
                ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2"}
 ASSET_PATH = re.compile(r"(?:/[A-Za-z0-9_-]+)*/[A-Za-z0-9_-]+\.[A-Za-z0-9]+")
 ERROR_CODE = re.compile(r"INVALID_[A-Z0-9_]+")
+
+
+def _etag_matches(header_value, etag):
+    if not header_value:
+        return False
+    target = etag.removeprefix("W/")
+    for candidate in header_value.split(","):
+        token = candidate.strip()
+        if token == "*" or token.removeprefix("W/") == target:
+            return True
+    return False
 
 
 class ViewerHandler(BaseHTTPRequestHandler):
@@ -178,6 +190,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 while size and (chunk := stream.read(min(size, 256 * 1024))):
                     self.wfile.write(chunk)
                     size -= len(chunk)
+                if size:
+                    self.close_connection = True
 
     def _serve_page(self, path, head):
         static_directory = path.split("/")[1] in {"lib", "styles", "components", "pages", "assets"}
@@ -193,11 +207,16 @@ class ViewerHandler(BaseHTTPRequestHandler):
             content_type = "text/html; charset=utf-8"
         try:
             with safe_open(self.server.web_root, relative) as stream:
+                info = os.fstat(stream.fileno())
+                etag = f'W/"{info.st_mtime_ns:x}-{info.st_size:x}"'
+                if _etag_matches(self.headers.get("If-None-Match"), etag):
+                    self._headers(304, {"Cache-Control": "private, no-cache", "ETag": etag})
+                    return
                 body = stream.read()
         except (OSError, ValueError):
             self._error(404, "NOT_FOUND", head)
             return
-        self._respond(200, {"Content-Type": content_type}, body, head)
+        self._respond(200, {"Content-Type": content_type, "Cache-Control": "private, no-cache", "ETag": etag}, body, head)
 
     def _headers(self, status, headers):
         self.send_response(status)
@@ -220,6 +239,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
 
 class ViewerServer(ThreadingHTTPServer):
     request_queue_size = 32
+    max_workers = 16
 
     def __init__(self, address, access, index, web_root, interval, status=None, relationships=None):
         self.access, self.index, self.web_root = access, index, web_root
@@ -227,7 +247,14 @@ class ViewerServer(ThreadingHTTPServer):
         self.interval = interval
         self._stop_index = Event()
         self._index_worker = None
+        self._executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="viewer-http")
         super().__init__(address, ViewerHandler)
+
+    def process_request(self, request, client_address):
+        try:
+            self._executor.submit(self.process_request_thread, request, client_address)
+        except RuntimeError:
+            self.shutdown_request(request)
 
     def get_request(self):
         connection, address = super().get_request()
@@ -260,7 +287,10 @@ class ViewerServer(ThreadingHTTPServer):
 
     def server_close(self):
         self._stop_index.set()
+        if self._index_worker is not None and self._index_worker.is_alive():
+            self._index_worker.join(timeout=5)
         super().server_close()
+        self._executor.shutdown(wait=True)
         if self.relationships is not None:
             self.relationships.close()
 

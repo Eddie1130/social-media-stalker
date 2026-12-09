@@ -304,3 +304,76 @@ test('TikTok content splits captions over 1024 chars and sends remaining text af
   assert.equal(actions[0].body.caption + actions[1].body.text, full);
   assert.ok(actions[1].body.text.endsWith('https://www.tiktok.com/@alice/video/123'));
 });
+
+test('TikTok delivery handles corrupt backoff, cooldown ok=false, requestIds manualDone, and uncertain wording', async t => {
+  const f = fixture(t), s = f.settings;
+  applyUpdate(s, msg(1, 100, '/ttadd alice'), 1000);
+  const logs = [];
+  const delivery = new TikTokDelivery({ ...f, settings: () => s, log: (ev, data) => logs.push({ ev, data }) });
+  const eventsDir = path.join(f.stateDir, 'tiktok/events');
+  fs.mkdirSync(eventsDir, { recursive: true });
+
+  // Corrupt event file backs off instead of spamming logs on every drain
+  const badPath = path.join(eventsDir, '9'.repeat(64) + '.json');
+  fs.writeFileSync(badPath, '{not-json');
+  assert.equal(await delivery.drain({ call: async () => ({ message_id: 1 }) }), false);
+  assert.equal(logs.filter(l => l.ev === 'TIKTOK_DELIVERY_FAILED').length, 1);
+  assert.equal(await delivery.drain({ call: async () => ({ message_id: 1 }) }), false);
+  assert.equal(logs.filter(l => l.ev === 'TIKTOK_DELIVERY_FAILED').length, 1);
+  fs.unlinkSync(badPath);
+
+  // Cooldown recipient returns ok=false
+  const sub = s.users['100'].tiktokTargets.alice;
+  const cooldownName = '8'.repeat(64) + '.json';
+  atomic(path.join(eventsDir, cooldownName), {
+    username: 'alice', kind: 'post', at: 2000, text: 'hello', files: [],
+    recipients: [{ userId: '100', generation: sub.generation }],
+  });
+  const crypto = await import('node:crypto');
+  const receiptKey = crypto.createHash('sha256').update(`${cooldownName}:100:${sub.generation}`).digest('hex');
+  delivery.state.receipts[receiptKey] = { nextText: 0, nextGroup: 0, failures: 1, retryAt: Date.now() + 60000 };
+  assert.equal(await delivery.drain({ call: async () => assert.fail('must not send during cooldown') }, { lane: 'content' }), false);
+  fs.unlinkSync(path.join(eventsDir, cooldownName));
+
+  // Uncertain notice wording distinguishes video (本機錄影保留) vs content (本機檔案保留)
+  const sentTexts = [];
+  const recordClient = { call: async (_m, b, o) => { o?.beforeRequest?.(); sentTexts.push(b.text); return { message_id: 1 }; } };
+  for (const [hex, kind] of [['7', 'video'], ['6', 'post']]) {
+    const name = hex.repeat(64) + '.json';
+    const key = crypto.createHash('sha256').update(`${name}:100:${sub.generation}`).digest('hex');
+    delivery.state.receipts[key] = { nextText: 0, nextGroup: 0, failures: 1, uncertain: true };
+    atomic(path.join(eventsDir, name), {
+      username: 'alice', kind, at: 2000, text: 'x', files: [],
+      recipients: [{ userId: '100', generation: sub.generation }],
+    });
+  }
+  assert.equal(await delivery.drain(recordClient), true);
+  assert.ok(sentTexts.some(text => text.includes('本機錄影保留')));
+  assert.ok(sentTexts.some(text => text.includes('本機檔案保留')));
+
+  // recipient.requestIds triggers manualDone persistence
+  s.tiktokRequests = { '100-5-0': { id: '100-5-0', userId: '100', url: 'https://www.tiktok.com/@alice/video/1', at: 2000 } };
+  atomic(path.join(eventsDir, '5'.repeat(64) + '.json'), {
+    username: 'alice', kind: 'post', at: 2000, text: 'manual', files: [],
+    recipients: [{ userId: '100', generation: '100-5-0', requestId: '100-5-0', requestUrl: 'https://www.tiktok.com/@alice/video/1', requestIds: ['100-5-0'] }],
+  });
+  const d2 = new TikTokDelivery({ ...f, settings: () => s });
+  assert.equal(await d2.drain({ call: async (_m, _b, o) => { o?.beforeRequest?.(); return { message_id: 1 }; } }, { lane: 'content' }), true);
+  const reloaded = new TikTokDelivery({ ...f, settings: () => s });
+  assert.equal(reloaded.state.manualDone?.['100-5-0'], true);
+});
+
+test('non-owner TikTok like stays disabled after validateSettings and tiktokRequests are validated', async t => {
+  const { validateSettings } = await import('../../src/telegram/telegram-settings.mjs');
+  const f = fixture(t), s = f.settings;
+  applyUpdate(s, msg(1, 200, '/ttadd alice'), 2000);
+  assert.equal(s.users['200'].tiktokTargets.alice.notifications.like.enabled, false);
+  validateSettings(s);
+  assert.equal(s.users['200'].tiktokTargets.alice.notifications.like.enabled, false);
+  assert.equal(s.users['200'].tiktokTargets.alice.notifications.post.enabled, true);
+
+  s.tiktokRequests = { '100-1-0': { id: '100-1-0', userId: '100', url: 'https://m.tiktok.com/@alice/video/123', at: 2000 } };
+  assert.doesNotThrow(() => validateSettings(s));
+  s.tiktokRequests = { '100-1-0': { id: '100-1-0', userId: '100', url: 'https://evil.example.com/@alice/video/123', at: 2000 } };
+  assert.throws(() => validateSettings(s), /TIKTOK_SETTINGS_INVALID/);
+});

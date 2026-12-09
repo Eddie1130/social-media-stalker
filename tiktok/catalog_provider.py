@@ -174,7 +174,10 @@ def checked_page(data, kind, cursor):
         "statusCode" not in data and "status_code" not in data
     ):
         raise ProviderError("TIKTOK_RESPONSE_INVALID")
-    if str(data.get("statusCode", data.get("status_code"))) != "0":
+    status_value = data.get("statusCode")
+    if status_value is None:
+        status_value = data.get("status_code")
+    if str(status_value) != "0":
         raise ProviderError("TIKTOK_RESPONSE_REJECTED")
     key = "HasMoreAfter" if kind == "story" else "hasMore"
     if (

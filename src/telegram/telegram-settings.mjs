@@ -57,9 +57,14 @@ export function validateSettings(s) {
     if (id === s.ownerId) continue;
     user.daily = false;
     user.mediaNotifications = true;
-    for (const targets of [user.targets, user.xTargets, user.tiktokTargets]) {
+    for (const targets of [user.targets, user.xTargets]) {
       for (const sub of Object.values(targets || {})) {
         for (const pref of Object.values(sub.notifications)) pref.enabled = true;
+      }
+    }
+    for (const sub of Object.values(user.tiktokTargets || {})) {
+      for (const [kind, pref] of Object.entries(sub.notifications)) {
+        if (kind !== 'like') pref.enabled = true;
       }
     }
   }

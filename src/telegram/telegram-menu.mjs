@@ -12,7 +12,7 @@ const labels = { story: 'Story', post: '貼文', highlight: '精選' };
 const button = (text, callback_data) => ({ text, callback_data });
 const panel = (text, rows) => ({ text, reply_markup: { inline_keyboard: rows } });
 const back = [button('⬅️ 主選單', 'menu')];
-export function mainMenu(user) {
+export function mainMenu() {
   return panel('Instagram／X／TikTok 監看設定\n直接傳送支援的內容連結即可下載。', [
     [button('📷 Instagram', 'ig:menu'), button('𝕏 X / Twitter', 'x:menu')],
     [button('🎬 TikTok', 'tt:menu')],
@@ -95,7 +95,7 @@ export function applyUpdate(settings, update, now = Date.now(), statusText = () 
     settings.replies[`ack:${update.update_id}`] = { method: 'answerCallbackQuery', body: { callback_query_id: callback.id }, userId: id, at: now };
     const parts = String(callback.data || '').split(':');
     const [action, name, kind, value, generation] = parts;
-    if (id !== settings.ownerId && /^(notifications|media|daily|set|tt:set|x:set)(:|$)/.test(callback.data)) result = mainMenu(user);
+    if (id !== settings.ownerId && /^(notifications|media|daily|set|tt:set|x:set)(:|$)/.test(callback.data)) result = mainMenu();
     else if (validHistory && isArchived(historyPlatform, historyName)) result = panel(archivedText(historyName), [back]);
     else if (action === 'history' && validUsername(name) && userTarget(user, name)?.generation.slice(0, 8) === kind) {
       userTarget(user, name).historyAt = now;
@@ -104,7 +104,7 @@ export function applyUpdate(settings, update, now = Date.now(), statusText = () 
     else if (action === 'ex') result = exportCallback(settings, id, callback.data, update.update_id, now, exportEnabled, exportAccounts, messageId);
     else if (action === 'tt') result = tikTokCallback(user, callback.data, now, overview('tt'));
     else if (action === 'x') result = xCallback(settings, user, id, callback.data, update.update_id, now, overview('x'));
-    else if (action === 'menu') { delete user.waiting; result = mainMenu(user); }
+    else if (action === 'menu') { delete user.waiting; result = mainMenu(); }
     else if (action === 'ig' && name === 'menu') { delete user.waiting; result = listMenu(user, 0, overview('ig')); }
     else if (action === 'notifications') result = notificationMenu(user);
     else if (action === 'media' && ['0', '1'].includes(name)) {
@@ -153,13 +153,14 @@ export function applyUpdate(settings, update, now = Date.now(), statusText = () 
           count++;
         } catch {}
       }
+      delete user.waiting;
       ttResult = panel(count < ttLinks.length ? '部分 TikTok 連結格式不支援。' : '', []);
     }
-    const xResult = totalLinks > 10 || /^\/(start|menu)(?:@[A-Za-z0-9_]+)?$/.test(text) ? undefined : xMessage(settings, user, id, text, linkedText, update.update_id, now, manualJobs);
+    const xResult = totalLinks > 10 || /^\/(start|menu)(?:@[A-Za-z0-9_]+)?$/i.test(text) ? undefined : xMessage(settings, user, id, text, linkedText, update.update_id, now, manualJobs);
     if (totalLinks > 10) result = panel('每則訊息最多 10 個連結，請分批傳送。', [back]);
-    else if (/^\/(start|menu)(?:@[A-Za-z0-9_]+)?$/.test(text)) { delete user.waiting; result = mainMenu(user); }
-    else if (/^\/status$/.test(text)) result = panel(statusText(id), [[button('🔄 重新整理', 'status')], back]);
-    else if (user.waiting === 'tt:add' || /^\/ttadd\s+/.test(text)) result = tikTokMessage(user, text, now);
+    else if (/^\/(start|menu)(?:@[A-Za-z0-9_]+)?$/i.test(text)) { delete user.waiting; result = mainMenu(); }
+    else if (/^\/status(?:@[A-Za-z0-9_]+)?$/i.test(text)) result = panel(statusText(id), [[button('🔄 重新整理', 'status')], back]);
+    else if (/^\/ttadd(?:@[A-Za-z0-9_]+)?\s+/i.test(text)) result = tikTokMessage(user, text, now);
     else if (ttResult && !xResult && !hasInstagramLinks(linkedText)) result = ttResult;
     else if (xResult && !hasInstagramLinks(linkedText)) result = xResult;
     else if (/https?:\/\/|(?:^|\s)(?:www\.|m\.)?instagram\.com\//i.test(linkedText)) {
@@ -183,8 +184,8 @@ export function applyUpdate(settings, update, now = Date.now(), statusText = () 
         result = panel(error.message === 'MANUAL_TOO_MANY_LINKS' ? '每則訊息最多 10 個連結，請分批傳送。' : '目前只接受 Instagram 貼文、Reel、Story、精選或帳號首頁連結，請確認網址。', [back]);
       }
     }
-    else if (user.waiting === 'add' || /^\/igadd\s+/.test(text)) {
-      const name = text.replace(/^\/igadd\s+/, '').replace(/^@/, '').trim().toLowerCase();
+    else if (/^\/igadd(?:@[A-Za-z0-9_]+)?\s+/i.test(text) || user.waiting === 'add') {
+      const name = text.replace(/^\/igadd(?:@[A-Za-z0-9_]+)?\s+/i, '').replace(/^@/, '').trim().toLowerCase();
       if (!validUsername(name)) result = panel('使用者名稱格式不正確，請只輸入帳號名稱。', [back]);
       else {
         const existing = !!userTarget(user, name);
@@ -192,11 +193,13 @@ export function applyUpdate(settings, update, now = Date.now(), statusText = () 
         delete user.waiting;
         result = panel(`${existing ? '已在你的清單中' : '已加入監看'}：@${name}\n目前可取得的 Story 會依設定通知；舊貼文與精選須另行申請歷史回補。\n若帳號不存在或無法存取，會顯示異常通知。`, [[button('帳號設定', 'account:' + name)], back]);
       }
-    } else result = mainMenu(user);
+    }
+    else if (user.waiting === 'tt:add') result = tikTokMessage(user, text, now);
+    else result = mainMenu();
     if (ttResult && result !== ttResult) result = combinePanels(result, ttResult);
     if (xResult && hasInstagramLinks(linkedText)) result = combinePanels(result, xResult);
   }
-  if (id === settings.ownerId && (callback?.data === 'status' || (!callback && /^\/status$/.test(String(message.text || '').trim())))) result.reply_markup.inline_keyboard.splice(1, 0, [button('👑 所有監控帳號', 'admin-status:0')]);
+  if (id === settings.ownerId && (callback?.data === 'status' || (!callback && /^\/status(?:@[A-Za-z0-9_]+)?$/i.test(String(message.text || '').trim())))) result.reply_markup.inline_keyboard.splice(1, 0, [button('👑 所有監控帳號', 'admin-status:0')]);
   if (exportEnabled && id === settings.ownerId && result?.text?.startsWith('🔔 我的全域通知設定')) result.reply_markup.inline_keyboard.push([button('📦 管理員封存匯出', 'ex:platforms')]);
   if (id !== settings.ownerId && result.reply_markup) {
     result.reply_markup.inline_keyboard = result.reply_markup.inline_keyboard

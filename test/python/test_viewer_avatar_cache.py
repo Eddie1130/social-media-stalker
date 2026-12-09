@@ -92,3 +92,42 @@ class ViewerAvatarCacheTest(TestCase):
             self.assertEqual(self.cache.health()["bytes"], 0)
             self.assertEqual(self.cache.get("x", "1", lambda: SOURCE, lambda: None), (JPEG, "jpg"))
             self.assertEqual(fetch.call_count, 4)
+
+    def test_health_is_lock_free_and_store_replaces_other_suffixes(self):
+        import threading
+
+        png = b"\x89PNG\r\n\x1a\nlonger-png-body"
+        directory = self.cache._directory("x", "99")
+        self.cache._store(directory, "99", JPEG, "jpg")
+        self.assertEqual(self.cache.health()["files"], 1)
+        self.assertEqual(self.cache.health()["bytes"], len(JPEG))
+
+        # Overwriting the same suffix updates byte delta without incrementing file count.
+        bigger_jpg = JPEG + b"extra"
+        self.cache._store(directory, "99", bigger_jpg, "jpg")
+        self.assertEqual(self.cache.health()["files"], 1)
+        self.assertEqual(self.cache.health()["bytes"], len(bigger_jpg))
+
+        # Replacing with another suffix removes the stale file and reconciles counts.
+        self.cache._store(directory, "99", png, "png")
+        self.assertFalse((directory / "99.jpg").exists())
+        self.assertTrue((directory / "99.png").exists())
+        self.assertEqual(self.cache.health()["files"], 1)
+        self.assertEqual(self.cache.health()["bytes"], len(png))
+
+        locked = threading.Event()
+        release = threading.Event()
+
+        def hold_locks():
+            with self.cache.lock, self.cache._prune_lock:
+                locked.set()
+                release.wait(timeout=5)
+
+        holder = threading.Thread(target=hold_locks, daemon=True)
+        holder.start()
+        self.assertTrue(locked.wait(timeout=2))
+        try:
+            self.assertEqual(self.cache.health()["files"], 1)
+        finally:
+            release.set()
+            holder.join(timeout=2)

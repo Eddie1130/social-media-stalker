@@ -54,14 +54,52 @@ export async function muxMedia(video, audio, destination, { signal, onChild = ()
   } finally { fs.rmSync(temp, { force: true }); }
 }
 export class ManualJobs {
-  constructor({ root, stateDir, settings, control, env = process.env, log = () => {}, fetcher = fetchManual, downloader = downloadStory, mux = muxMedia }) {
-    Object.assign(this, { root, stateDir, settings, control, env, log, fetcher, downloader, mux });
+  constructor({ root, stateDir, settings, settingsPath = null, control, env = process.env, log = () => {}, fetcher = fetchManual, downloader = downloadStory, mux = muxMedia }) {
+    Object.assign(this, { root, stateDir, settings, settingsPath, control, env, log, fetcher, downloader, mux });
     this.indexFile = path.join(stateDir, 'manual', 'cache.json');
+    this.terminalJobs = new Map();
+    this.settingsCache = null;
+    this.layoutMigrated = false;
   }
-  persist(job) { atomic(jobFile(this.stateDir, job.id), job); }
+  readCurrentSettings() {
+    if (this.settingsPath) {
+      let stat;
+      try { stat = fs.statSync(this.settingsPath); }
+      catch {
+        this.settingsCache = null;
+        return this.settings();
+      }
+      if (this.settingsCache &&
+          this.settingsCache.mtimeMs === stat.mtimeMs &&
+          this.settingsCache.size === stat.size &&
+          this.settingsCache.ino === stat.ino) {
+        return this.settingsCache.value;
+      }
+      const value = this.settings();
+      this.settingsCache = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, value };
+      return value;
+    }
+    return this.settings();
+  }
+  persist(job) {
+    atomic(jobFile(this.stateDir, job.id), job);
+    if (job.status === 'ready' || job.status === 'failed') {
+      this.terminalJobs.set(job.id, { userId: job.userId, url: job.url, at: job.at });
+    } else {
+      this.terminalJobs.delete(job.id);
+    }
+  }
   due() {
-    const s = this.settings();
-    return Object.values(s.manualRequests || {}).filter(r => s.allowedIds.includes(r.userId)).sort((a,b) => a.at - b.at).find(request => {
+    const s = this.readCurrentSettings();
+    const requests = s.manualRequests || {};
+    if (this.terminalJobs.size > Object.keys(requests).length + 50) {
+      for (const id of this.terminalJobs.keys()) {
+        if (!Object.hasOwn(requests, id)) this.terminalJobs.delete(id);
+      }
+    }
+    return Object.values(requests).filter(r => s.allowedIds.includes(r.userId)).sort((a,b) => a.at - b.at).find(request => {
+      const done = this.terminalJobs.get(request.id);
+      if (done && done.userId === request.userId && done.url === request.url && done.at === request.at) return false;
       let job;
       try {
         const file = jobFile(this.stateDir, request.id);
@@ -72,6 +110,10 @@ export class ManualJobs {
         this.invalidJobs ||= new Set();
         if (!this.invalidJobs.has(request.id)) this.log('MANUAL_JOB_STATUS', { jobId: request.id, status: 'history-invalid', reason: 'MANUAL_JOB_HISTORY_INVALID' });
         this.invalidJobs.add(request.id); return false;
+      }
+      if (job && (job.status === 'ready' || job.status === 'failed')) {
+        this.terminalJobs.set(request.id, { userId: request.userId, url: request.url, at: request.at });
+        return false;
       }
       return !job || (['queued', 'working', 'retry'].includes(job.status) && Date.now() >= (job.retryAt || 0));
     });
@@ -94,7 +136,10 @@ export class ManualJobs {
     job.status = 'working'; job.attempts++; job.retryAt = 0; this.persist(job);
     const progress = (phase, seconds = 330) => this.log('MANUAL_WORK', { phase, seconds, jobId: job.id });
     try {
-      migrateInstagramLayout(this.root, this.stateDir);
+      if (!this.layoutMigrated) {
+        migrateInstagramLayout(this.root, this.stateDir);
+        this.layoutMigrated = true;
+      }
       manualPath(this.root, 'instagram/manual/.probe', { mkdir: true });
       const spec = parseInstagramLink(request.url);
       if (spec.kind === 'profile') throw Error('MANUAL_UNSUPPORTED_LINK');
@@ -128,7 +173,7 @@ export class ManualJobs {
       };
       snapshot();
       for (let i = 0; i < result.media.length; i++) {
-        if (this.control.stopping || !this.settings().allowedIds.includes(request.userId)) throw Error('MANUAL_STOPPING');
+        if (this.control.stopping || !this.readCurrentSettings().allowedIds.includes(request.userId)) throw Error('MANUAL_STOPPING');
         const item = result.media[i];
         if (!/^\d+(?:_\d+)?$/.test(item.id) || ![1,2].includes(item.mediaType) || !validMediaUrl(item.mediaUrl)) throw Error('MANUAL_UNTRUSTED_RESULT');
         const base = `${folder}/${String(i+1).padStart(3,'0')}_${item.id}`;
@@ -141,15 +186,41 @@ export class ManualJobs {
           if (item.dash) {
             if (!validMediaUrl(item.dash.video?.url) || !validMediaUrl(item.dash.audio?.url)) throw Error('MANUAL_UNTRUSTED_RESULT');
             const final = manualPath(this.root, base + '.mp4');
-            if (!fs.existsSync(final)) {
-              const video = await this.downloader(this.root, base + '.video', { ...item, mediaUrl: item.dash.video.url }, options);
-              progress('download');
-              const audio = await this.downloader(this.root, base + '.audio', { ...item, mediaUrl: item.dash.audio.url }, options);
-              progress('mux', 150);
-              await this.mux(manualPath(this.root, video.relativePath), manualPath(this.root, audio.relativePath), final, { signal: this.control.signal, onChild: this.control.onChild });
-              fs.unlinkSync(manualPath(this.root, video.relativePath)); fs.unlinkSync(manualPath(this.root, audio.relativePath));
+            let existingValid = false;
+            if (fs.existsSync(final)) {
+              try {
+                const candidate = { relativePath: base + '.mp4', bytes: fs.statSync(final).size, mediaType: item.mediaType };
+                validManualFile(this.root, candidate);
+                saved = { relativePath: candidate.relativePath, bytes: candidate.bytes };
+                existingValid = true;
+              } catch (error) {
+                if (error.message === 'MANUAL_UNSAFE_PATH') throw error;
+                fs.rmSync(final, { force: true });
+              }
             }
-            saved = { relativePath: base + '.mp4', bytes: fs.statSync(final).size };
+            if (!existingValid) {
+              try {
+                let videoFile = null, audioFile = null;
+                try {
+                  const video = await this.downloader(this.root, base + '.video', { ...item, mediaUrl: item.dash.video.url }, options);
+                  videoFile = manualPath(this.root, video.relativePath);
+                  progress('download');
+                  const audio = await this.downloader(this.root, base + '.audio', { ...item, mediaUrl: item.dash.audio.url }, options);
+                  audioFile = manualPath(this.root, audio.relativePath);
+                  progress('mux', 150);
+                  await this.mux(videoFile, audioFile, final, { signal: this.control.signal, onChild: this.control.onChild });
+                  saved = { relativePath: base + '.mp4', bytes: fs.statSync(final).size };
+                } finally {
+                  if (videoFile) fs.rmSync(videoFile, { force: true });
+                  if (audioFile) fs.rmSync(audioFile, { force: true });
+                }
+              } catch (dashError) {
+                if (this.control.signal.aborted || !validMediaUrl(item.mediaUrl)) throw dashError;
+                fs.rmSync(final, { force: true });
+                progress('download');
+                saved = await this.downloader(this.root, base, item, options);
+              }
+            }
           } else saved = await this.downloader(this.root, base, item, options);
           const record = { ...saved, id: item.id, mediaType: item.mediaType, width: item.width, height: item.height };
           validManualFile(this.root, record); savedById.set(item.id, record);

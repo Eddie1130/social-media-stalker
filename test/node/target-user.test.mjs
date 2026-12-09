@@ -162,9 +162,26 @@ test('shared authentication probes work without a target and fail closed on inva
   const good = browserFixture();
   await ensureAuthenticated(() => {}, good.chromium);
   assert.equal(good.calls.requests.length, 1); assert.equal(good.calls.closed, 1);
-  for (const [options, reason] of [[{ pathname: '/accounts/login/' }, /TARGET_SESSION_INVALID/], [{ status: 503 }, /TARGET_SESSION_PROBE_FAILED/]]) {
+  for (const [options, reason] of [
+    [{ pathname: '/accounts/login/' }, /^Error: TARGET_SESSION_INVALID$/],
+    [{ pathname: '/challenge/' }, /^Error: TARGET_SESSION_INVALID_CHECKPOINT_REQUIRED$/],
+    [{ pathname: '/checkpoint/' }, /^Error: TARGET_SESSION_INVALID_CHECKPOINT_REQUIRED$/],
+    [{ status: 503 }, /^Error: TARGET_SESSION_PROBE_FAILED$/],
+  ]) {
     const f = browserFixture(options);
     await assert.rejects(ensureAuthenticated(() => {}, f.chromium), reason);
+    assert.equal(f.calls.closed, 1);
+  }
+});
+
+test('target resolution distinguishes checkpoint/challenge redirects from login redirects', async () => {
+  for (const [pathname, expected] of [
+    ['/accounts/login/', /^Error: TARGET_SESSION_INVALID$/],
+    ['/challenge/', /^Error: TARGET_SESSION_INVALID_CHECKPOINT_REQUIRED$/],
+    ['/checkpoint/', /^Error: TARGET_SESSION_INVALID_CHECKPOINT_REQUIRED$/],
+  ]) {
+    const f = browserFixture({ pathname });
+    await assert.rejects(resolve({ IG_TARGET_USERNAME: 'example.user' }, () => {}, f.chromium), expected);
     assert.equal(f.calls.closed, 1);
   }
 });

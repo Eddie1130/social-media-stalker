@@ -164,7 +164,6 @@
 .relationship-identity-labels { min-width: 0; }
 .relationship-identity h3 { font-size: 1rem; font-weight: 700; }
 .relationship-tags { gap: .3rem; margin-block-start: .35rem; }
-.relationship-tags[hidden] { display: none; }
 .relationship-avatar {
   position: relative;
   display: grid;

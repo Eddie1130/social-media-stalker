@@ -46,14 +46,14 @@ export function exportCallback(settings, id, data, updateId, now, enabled, accou
   }
   const confirm = action === 'confirm' && /^[a-f0-9]{16}$/.test(platform || '');
   const account = ['preview', 'status', 'cancel'].includes(action) && exportGeneration(settings, id, platform, name);
-  if (!owner && !confirm && !account) return panel('匯出選單已過期，或你目前沒有此帳號的權限。');
+  if (!confirm && !account) return panel('匯出選單已過期，或你目前沒有此帳號的權限。');
   const requestId = `${id}-${updateId}`;
   settings.exportRequests ||= {};
   // Bound controller storage if the export worker is unavailable.
   if (Object.values(settings.exportRequests).filter(r => r.userId === id).length >= 8) return panel('匯出服務正在處理先前操作，請稍後再試。');
   settings.exportRequests[requestId] = { id: requestId, userId: id, action, at: now,
     ...(validMessageId(messageId) ? { messageId } : {}),
-    ...(confirm ? { preview: platform } : { platform }), ...(owner ? { page: Number(name) } : !confirm ? { name } : {}) };
+    ...(confirm ? { preview: platform } : { platform, name }) };
   const text = { preview: '正在估算檔案數與大小', confirm: '正在安排打包\n預計剩餘時間：估算中' };
   return Object.hasOwn(text, action) ? { text: text[action], reply_markup: { inline_keyboard: [] } } : panel('正在處理匯出操作');
 }

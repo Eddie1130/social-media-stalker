@@ -7,6 +7,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { atomic, load } from '../shared/error-monitor.mjs';
 import { albumPlan, ManualDelivery } from '../instagram/manual-delivery.mjs';
 import { videoAttributes, videoPreview } from '../shared/video-attributes.mjs';
+import { xFile } from './x-archive.mjs';
 import { parseXLink } from './x-model.mjs';
 import { formatJST } from '../shared/time-jst.mjs';
 import { splitCaption, textChunks } from '../telegram/telegram-text.mjs';
@@ -104,6 +105,7 @@ function validateState(state) {
 export class XDelivery {
   constructor({ root, dir, stateDir, settings, log = () => {} }) {
     Object.assign(this, { root, dir, stateDir, settings, log });
+    this.badEvents = new Map();
     this.file = path.join(dir, 'x-delivery.json');
     if (fs.existsSync(this.file + '.required') && !fs.existsSync(this.file)) throw Error('X_DELIVERY_HISTORY_MISSING');
     this.state = validateState(load(this.file, { version: 1, receipts: {} }));
@@ -141,9 +143,15 @@ export class XDelivery {
       return this.state.receipts[key]?.done;
     });
   }
-  async upload(group, result, userId, documents) {
-    const { xFile } = await import('./x-archive.mjs');
-    return ManualDelivery.prototype.upload.call({ root: this.root, fileResolver: xFile, probe: videoAttributes, preview: videoPreview }, group, result, userId, documents);
+  async upload(group, result, userId, documents, includeCaption = false, captionOverride = '') {
+    const payload = await ManualDelivery.prototype.upload.call(
+      { root: this.root, fileResolver: xFile, probe: videoAttributes, preview: videoPreview },
+      group, result, userId, documents, includeCaption, captionOverride,
+    );
+    if (!includeCaption && payload?.body && Object.hasOwn(payload.body, 'caption') && payload.body.caption === undefined) {
+      delete payload.body.caption;
+    }
+    return payload;
   }
   async send(client, entry, method, body, files, expectedCount, eligible, onSent) {
     try {
@@ -201,7 +209,7 @@ export class XDelivery {
       event.kind === 'repost' ? `偵測時間：${formatJST(event.at)}（非精確轉發時間）` : '',
       result.url, result.caption,
     ].filter(Boolean).join('\n');
-    const plan = result ? albumPlan(result.files, undefined, { root: this.root }) : { groups: [], oversized: [] };
+    const plan = result ? albumPlan(result.files, undefined, { root: this.root, fileResolver: xFile }) : { groups: [], oversized: [] };
     // Existing receipts may already have sent text using the old delivery order.
     if (plan.groups.length && entry.captionMode === undefined && entry.nextText === 0 && entry.nextGroup === 0) {
       entry.captionMode = true; this.persist();
@@ -284,24 +292,50 @@ export class XDelivery {
     try { names = fs.readdirSync(directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name)); }
     catch (error) { if (error.code === 'ENOENT') return true; throw error; }
     let count = 0, ok = true;
-    const events = names.map(name => {
+    const now = Date.now();
+    const present = new Set(names);
+    for (const cached of this.badEvents.keys()) {
+      if (!present.has(cached)) this.badEvents.delete(cached);
+    }
+    const events = [];
+    for (const name of names) {
+      const retryBadAt = this.badEvents.get(name) || 0;
+      if (now < retryBadAt) { ok = false; continue; }
       const file = path.join(directory, name);
-      if (fs.lstatSync(file).isSymbolicLink() || fs.statSync(file).size > 4000000) throw Error('X_EVENT_INVALID');
-      return { file, event: validateEvent(load(file, null)) };
-    }).sort((a, b) => a.event.at - b.event.at || a.event.id.localeCompare(b.event.id));
-    for (const { file, event } of events) {
-      if (stopping() || count >= limit) break;
-      const recipients = noticeRecipients(this.state, event);
-      for (const recipient of recipients) {
-        if (stopping() || count >= limit) break;
-        const key = createHash('sha256').update(`${event.id}:${recipient.userId}`).digest('hex');
-        const entry = this.state.receipts[key] ||= { nextText: 0, nextGroup: 0, failures: 0 };
-        if (entry.done) continue;
-        count++;
-        ok = await this.deliver(client, event, recipient, entry, stopping) && ok;
+      try {
+        if (fs.lstatSync(file).isSymbolicLink() || fs.statSync(file).size > 4000000) throw Error('X_EVENT_INVALID');
+        const event = validateEvent(load(file, null));
+        this.badEvents.delete(name);
+        events.push({ name, file, event });
+      } catch (error) {
+        if (error?.code === 'ENOENT') continue;
+        ok = false;
+        this.badEvents.set(name, now + 60000);
+        this.log('X_EVENT_INVALID', { file: name, reason: safeReason(error) });
       }
-      if (event.type === 'notice' && event.noticeKey && recipients.every(recipient =>
-        this.state.receipts[createHash('sha256').update(`${event.id}:${recipient.userId}`).digest('hex')]?.done)) fs.unlinkSync(file);
+    }
+    events.sort((a, b) => a.event.at - b.event.at || a.event.id.localeCompare(b.event.id));
+    for (const { name, file, event } of events) {
+      if (stopping() || count >= limit) break;
+      try {
+        const recipients = noticeRecipients(this.state, event);
+        for (const recipient of recipients) {
+          if (stopping() || count >= limit) break;
+          const key = createHash('sha256').update(`${event.id}:${recipient.userId}`).digest('hex');
+          const entry = this.state.receipts[key] ||= { nextText: 0, nextGroup: 0, failures: 0 };
+          if (entry.done) continue;
+          if (Date.now() < (entry.retryAt || 0)) { ok = false; continue; }
+          count++;
+          ok = await this.deliver(client, event, recipient, entry, stopping) && ok;
+        }
+        if (event.type === 'notice' && event.noticeKey && recipients.every(recipient =>
+          this.state.receipts[createHash('sha256').update(`${event.id}:${recipient.userId}`).digest('hex')]?.done)) {
+          try { fs.unlinkSync(file); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+        }
+      } catch (error) {
+        ok = false;
+        this.log('X_DELIVERY_FAILED', { file: name, reason: safeReason(error) });
+      }
     }
     return ok;
   }

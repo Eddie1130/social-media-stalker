@@ -583,68 +583,77 @@ class AnonymousRelationshipClient:
     def _fetch_user_detail(self, session, username):
         """Fetch target userInfo with at most one fresh-session retry on empty/soft-block."""
         rotations = 0
-        for attempt in range(2):
-            self._check_stop()
-            response = session.signed_get(
-                "/api/user/detail/",
-                {"secUid": "", "uniqueId": username, "from_page": "user"},
-                referer=f"{ORIGIN}/@{username}",
-                keep_empty=("secUid", "uniqueId"),
-                timeout=self.request_timeout,
-            )
-            if response.status == 429:
-                error = RuntimeError("TIKTOK_RATE_LIMITED")
-                retry_raw = response.headers.get("retry-after")
-                try:
-                    error.retry_after = max(1, min(604800, int(float(retry_raw or 60))))
-                except (TypeError, ValueError):
-                    error.retry_after = 60
-                raise error
-            if response.status != 200:
-                raise RuntimeError(f"TIKTOK_USER_DETAIL_HTTP_{response.status}")
-            raw = response.body()
-            if is_waf_challenge(raw, response.headers):
-                raise RuntimeError("TIKTOK_WAF_CHALLENGE")
-            soft_blocked = not raw.strip()
-            data = None
-            if not soft_blocked:
-                try:
-                    data = json.loads(raw)
-                except ValueError as error:
-                    raise RuntimeError("TIKTOK_USER_DETAIL_INVALID") from error
-                if not isinstance(data, dict):
-                    raise RuntimeError("TIKTOK_USER_DETAIL_INVALID")
+        current = session
+        try:
+            for attempt in range(2):
+                self._check_stop()
+                response = current.signed_get(
+                    "/api/user/detail/",
+                    {"secUid": "", "uniqueId": username, "from_page": "user"},
+                    referer=f"{ORIGIN}/@{username}",
+                    keep_empty=("secUid", "uniqueId"),
+                    timeout=self.request_timeout,
+                )
+                if response.status == 429:
+                    error = RuntimeError("TIKTOK_RATE_LIMITED")
+                    retry_raw = response.headers.get("retry-after")
+                    try:
+                        error.retry_after = max(1, min(604800, int(float(retry_raw or 60))))
+                    except (TypeError, ValueError):
+                        error.retry_after = 60
+                    raise error
+                raw = response.body()
+                if response.status in (200, 403, 503) and is_waf_challenge(raw, response.headers):
+                    raise RuntimeError("TIKTOK_WAF_CHALLENGE")
+                if response.status != 200:
+                    raise RuntimeError(f"TIKTOK_USER_DETAIL_HTTP_{response.status}")
+                soft_blocked = not raw.strip()
+                data = None
+                if not soft_blocked:
+                    try:
+                        data = json.loads(raw)
+                    except ValueError as error:
+                        raise RuntimeError("TIKTOK_USER_DETAIL_INVALID") from error
+                    if not isinstance(data, dict):
+                        raise RuntimeError("TIKTOK_USER_DETAIL_INVALID")
+                    user_info = data.get("userInfo")
+                    if isinstance(user_info, dict) and isinstance(user_info.get("user"), dict) and not user_info["user"]:
+                        soft_blocked = True
+                    elif is_envelope_only(data):
+                        soft_blocked = True
+                if soft_blocked:
+                    if attempt == 0 and self.max_rotations > 0:
+                        current.close()
+                        current = None
+                        self._sleep(self.rotate_delay)
+                        current = self._new_session()
+                        rotations += 1
+                        continue
+                    raise RuntimeError("TIKTOK_EMPTY_RESPONSE")
+                status_val = data.get("statusCode")
+                if status_val is None:
+                    status_val = data.get("status_code")
+                if str(status_val) != "0":
+                    raise RuntimeError("TIKTOK_USER_DETAIL_REJECTED")
                 user_info = data.get("userInfo")
-                if isinstance(user_info, dict) and isinstance(user_info.get("user"), dict) and not user_info["user"]:
-                    soft_blocked = True
-                elif is_envelope_only(data):
-                    soft_blocked = True
-            if soft_blocked:
-                if attempt == 0 and self.max_rotations > 0:
-                    session.close()
-                    self._sleep(self.rotate_delay)
-                    session = self._new_session()
-                    rotations += 1
-                    continue
-                raise RuntimeError("TIKTOK_EMPTY_RESPONSE")
-            status = str(data.get("statusCode", data.get("status_code")))
-            if status != "0":
-                raise RuntimeError("TIKTOK_USER_DETAIL_REJECTED")
-            user_info = data.get("userInfo")
-            if not isinstance(user_info, dict) or not isinstance(user_info.get("user"), dict):
-                raise RuntimeError("TIKTOK_USER_DETAIL_INVALID")
-            profile = user_info["user"]
-            if str(profile.get("uniqueId", "")).lower() != username:
-                raise RuntimeError("TIKTOK_RELATIONSHIP_TARGET_CHANGED")
-            sec_uid = profile.get("secUid")
-            if not isinstance(sec_uid, str) or not sec_uid:
-                raise RuntimeError("TIKTOK_SECUID_MISSING")
-            try:
-                identifier(profile.get("id"))
-            except ProviderError as error:
-                raise RuntimeError(str(error)) from error
-            return session, profile, user_info, rotations
-        raise RuntimeError("TIKTOK_EMPTY_RESPONSE")
+                if not isinstance(user_info, dict) or not isinstance(user_info.get("user"), dict):
+                    raise RuntimeError("TIKTOK_USER_DETAIL_INVALID")
+                profile = user_info["user"]
+                if str(profile.get("uniqueId", "")).lower() != username:
+                    raise RuntimeError("TIKTOK_RELATIONSHIP_TARGET_CHANGED")
+                sec_uid = profile.get("secUid")
+                if not isinstance(sec_uid, str) or not sec_uid:
+                    raise RuntimeError("TIKTOK_SECUID_MISSING")
+                try:
+                    identifier(profile.get("id"))
+                except ProviderError as error:
+                    raise RuntimeError(str(error)) from error
+                return current, profile, user_info, rotations
+            raise RuntimeError("TIKTOK_EMPTY_RESPONSE")
+        except Exception:
+            if current is not None and current is not session:
+                current.close()
+            raise
 
     def __call__(self, username, kind):
         return self.fetch(username, kind)
@@ -675,7 +684,8 @@ class AnonymousRelationshipClient:
             sec_uid = profile["secUid"]
 
             scan = RelationshipScan(kind)
-            cursor = "0"
+            min_cursor = "0"
+            max_cursor = "0"
             consecutive_empty = 0
             pending_recovery = False
             pages_collected = 0
@@ -694,15 +704,15 @@ class AnonymousRelationshipClient:
                         break
                     self._sleep(min(delay, remaining))
 
-                req_query = {"minCursor": [cursor], "maxCursor": ["0"]}
+                req_query = {"minCursor": [min_cursor], "maxCursor": [max_cursor]}
                 try:
                     response = session.signed_get(
                         "/api/user/list/",
                         {
                             "secUid": sec_uid,
                             "count": str(self.page_size),
-                            "minCursor": cursor,
-                            "maxCursor": "0",
+                            "minCursor": min_cursor,
+                            "maxCursor": max_cursor,
                             "scene": RELATIONSHIP_SCENES[kind],
                         },
                         referer=f"{ORIGIN}/@{username}",
@@ -727,7 +737,7 @@ class AnonymousRelationshipClient:
                     break
 
                 raw = response.body()
-                if response.status == 200 and is_waf_challenge(raw, response.headers):
+                if response.status in (200, 403, 503) and is_waf_challenge(raw, response.headers):
                     scan.http_status = response.status
                     scan.response_bytes = len(raw)
                     reason = "waf_challenge"
@@ -740,7 +750,9 @@ class AnonymousRelationshipClient:
                     with suppress(ValueError):
                         parsed_body = json.loads(raw)
                         if is_envelope_only(parsed_body):
-                            status_val = parsed_body.get("statusCode", parsed_body.get("status_code"))
+                            status_val = parsed_body.get("statusCode")
+                            if status_val is None:
+                                status_val = parsed_body.get("status_code")
                             if status_val in (0, "0", None):
                                 is_empty_or_soft_block = True
 
@@ -778,7 +790,8 @@ class AnonymousRelationshipClient:
 
                 page_reason = scan.add_response(req_query, response)
                 if page_reason == "duplicate_request":
-                    continue
+                    reason = "duplicate_request"
+                    break
                 if page_reason is not None:
                     if page_reason == "end_of_list" and pending_recovery:
                         empty_recoveries += 1
@@ -789,7 +802,11 @@ class AnonymousRelationshipClient:
                 if pending_recovery:
                     empty_recoveries += 1
                     pending_recovery = False
-                cursor = scan.previous_cursors[0]
+                next_min, next_max = scan.previous_cursors
+                if next_min != "0":
+                    min_cursor, max_cursor = next_min, "0"
+                else:
+                    min_cursor, max_cursor = "0", next_max
             else:
                 reason = "page_budget"
 

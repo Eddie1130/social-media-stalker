@@ -16,6 +16,13 @@ export const REELS_PROVIDER = '__relay_internal__pv__PolarisShortDramaEnabledrel
 export const REELS_MAX_PAGES = 120;
 export const PROFILE_NAME = 'PolarisProfilePageContentQuery';
 export const PROFILE_DOC = '27937681195819736';
+export const PROFILE_ENRICH_MAX_BATCH = 50;
+export function resolveProfileDoc(profileDoc) {
+  if (profileDoc === undefined || profileDoc === null || profileDoc === '') return PROFILE_DOC;
+  const doc = String(profileDoc);
+  if (!/^\d{1,30}$/.test(doc)) throw Error('CATALOG_INVALID_DOC_ID');
+  return doc;
+}
 export const idOK = value => typeof value === 'string' && /^\d+(?:_\d+)?$/.test(value);
 export const avatarIdOK = value => typeof value === 'string' && /^(?:\d{1,30}|sha256_[a-f0-9]{32})$/.test(value);
 const numericId = value => typeof value === 'string' && /^\d{1,30}$/.test(value);
@@ -104,7 +111,7 @@ export function makeRequest(plan, config) {
       method: 'POST',
       path: '/api/graphql',
       friendly: PROFILE_NAME,
-      doc: config.profileDoc || PROFILE_DOC,
+      doc: resolveProfileDoc(config.profileDoc),
       app: '936619743392459',
       variables: {
         id: config.target,
@@ -324,16 +331,19 @@ function completeConnection(conn) {
 }
 // Permit each constructed read request once. Relationship continuations stay on the same list path.
 export async function installCatalogGuard(context,spec,{bootstrapPath='/accounts/edit/',additionalQuery=null,relationshipBatch=false,
-  profileQueries=[]}={}) {
+  profileQueries=[],profileDoc}={}) {
   const stats={allowedQuery:0,blockedReadReceipt:0,blockedWrite:0};
   Object.defineProperty(stats, 'sessionRedirect', { writable: true, value: null });
   const permitted = [spec, ...(additionalQuery ? [additionalQuery] : []), ...profileQueries];
   for (const query of permitted) validateReadOnlyCatalogSpec(query);
-  if (profileQueries.length && (permitted.length > 20 || additionalQuery || relationshipBatch ||
-      permitted.some(query => query.method !== 'POST' || query.path !== '/api/graphql' ||
-        query.friendly !== PROFILE_NAME || query.doc !== PROFILE_DOC || !numericId(query.variables.id)) ||
-      new Set(permitted.map(query => query.variables.id)).size !== permitted.length)) {
-    throw Error('CATALOG_PROFILE_ENRICH_GUARD_REJECTED');
+  if (profileQueries.length) {
+    const expectedProfileDoc = resolveProfileDoc(profileDoc);
+    if (permitted.length > PROFILE_ENRICH_MAX_BATCH || additionalQuery || relationshipBatch ||
+        permitted.some(query => query.method !== 'POST' || query.path !== '/api/graphql' ||
+          query.friendly !== PROFILE_NAME || query.doc !== expectedProfileDoc || !numericId(query.variables.id)) ||
+        new Set(permitted.map(query => query.variables.id)).size !== permitted.length) {
+      throw Error('CATALOG_PROFILE_ENRICH_GUARD_REJECTED');
+    }
   }
   const used = new Set();
   let listQuery = spec;
@@ -370,8 +380,6 @@ export async function installCatalogGuard(context,spec,{bootstrapPath='/accounts
         match=form.get('doc_id')===String(query.doc) && form.get('fb_api_req_friendly_name')===query.friendly && JSON.stringify(v)===JSON.stringify(query.variables);
         const allowed=new Set(['__a','__d','__user','__comet_req','fb_api_caller_class','server_timestamps','lsd','fb_dtsg','jazoest','fb_api_req_friendly_name','doc_id','variables']);
         match=match && [...form.keys()].every(k=>allowed.has(k)) && [...form.keys()].length===new Set(form.keys()).size;
-      } else if(match && query.form) {
-        match=body===new URLSearchParams(query.form).toString();
       }
       if(match){used.add(query);if(query!==additionalQuery) stats.allowedQuery++;return route.continue();}
     }

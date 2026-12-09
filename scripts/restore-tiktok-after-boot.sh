@@ -61,19 +61,8 @@ restore_primary() {
     wait_for 'shared Telegram healthy' healthy social-media-stalker-stalker-telegram-1 || return 1
     wait_for 'TikTok Catalog running' start_existing social-media-stalker-tiktok-catalog-1 || return 1
     wait_for 'TikTok LIVE running' start_existing social-media-stalker-tiktok-watch-1 || return 1
-}
-
-restore_independent() {
-    restore_network surfshark-vpn tiktok-browser-resolver || return 1
-    wait_for 'independent TikTok recorder running' start_existing tiktok-recorder-record-only || return 1
+    wait_for 'X watch running' start_existing social-media-stalker-x-watch-1 || return 1
 }
 
 wait_for 'Docker daemon' docker_ready
-restore_primary &
-primary=$!
-restore_independent &
-independent=$!
-result=0
-wait "$primary" || result=1
-wait "$independent" || result=1
-exit "$result"
+restore_primary

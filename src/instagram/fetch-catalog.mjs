@@ -19,27 +19,27 @@ try {
   const config={target:process.env.IG_TARGET_USER_ID,username:process.env.IG_TARGET_USERNAME,postDoc:process.env.IG_POSTS_DOC_ID,pageDoc:process.env.IG_POSTS_PAGE_DOC_ID,reelsDoc:process.env.IG_REELS_DOC_ID,reelsPageDoc:process.env.IG_REELS_PAGE_DOC_ID,profileDoc:process.env.IG_PROFILE_DOC_ID};
   const relationship=plan.kind==='relationships';
   const enrichment=plan.kind==='profile-enrich';
-  const queries=enrichment ? validateEnrichmentPlan(plan) : [];
+  const queries=enrichment ? validateEnrichmentPlan(plan,Date.now(),config.profileDoc) : [];
   const spec=enrichment ? queries[0] : relationship ? relationshipRequest(plan,config.target) : makeRequest(plan,config);
   if(relationship && !/^[A-Za-z0-9_.]{1,30}$/.test(config.username)) throw Error('CATALOG_RELATIONSHIP_INVALID_USERNAME');
-  const profileQuery=relationship ? relationshipProfileRequest(config.target) : null;
+  const profileQuery=relationship ? relationshipProfileRequest(config.target,config.profileDoc) : null;
   const bootstrapPath=relationship ? '/'+config.username+'/' : '/accounts/edit/';
   if(!/^\d+$/.test(spec.doc || '0')) throw Error('CATALOG_INVALID_DOC_ID');
   stage='BROWSER_START';
   context=await chromium.launchPersistentContext('/data/profile',{executablePath:'/usr/bin/chromium',headless:true,serviceWorkers:'block',args:['--no-sandbox','--disable-dev-shm-usage']});
   const guard=await installCatalogGuard(context,spec,{bootstrapPath,additionalQuery:profileQuery,
-    relationshipBatch:relationship && plan.batchPages===true,profileQueries:queries.slice(1)});
+    relationshipBatch:relationship && plan.batchPages===true,profileQueries:queries.slice(1),profileDoc:config.profileDoc});
   const page=context.pages()[0] ?? await context.newPage();
   stage='BOOTSTRAP';
   const response=await page.goto('https://www.instagram.com'+bootstrapPath,{waitUntil:'domcontentloaded',
     timeout:enrichment ? Math.max(1, Math.min(15000, plan.deadline-Date.now())) : 45000}).catch(error=>{
-    if (enrichment && guard.sessionRedirect) throw Error(guard.sessionRedirect);
+    if (guard.sessionRedirect) throw Error(guard.sessionRedirect);
     throw error;
   });
   const status=response?.status();
   const pathname=new URL(page.url()).pathname;
-  if(enrichment && /^\/(?:challenge|checkpoint)(?:\/|$)/i.test(pathname)) throw Error('CATALOG_SESSION_INVALID_CHECKPOINT_REQUIRED');
-  if(/^\/(?:accounts\/login|challenge|checkpoint)(?:\/|$)/i.test(pathname)) throw Error('CATALOG_SESSION_INVALID');
+  if(/^\/(?:challenge|checkpoint)(?:\/|$)/i.test(pathname)) throw Error('CATALOG_SESSION_INVALID_CHECKPOINT_REQUIRED');
+  if(/^\/accounts\/login(?:\/|$)/i.test(pathname)) throw Error('CATALOG_SESSION_INVALID');
   if(status!==200) throw Error(Number.isInteger(status)?`CATALOG_BOOTSTRAP_HTTP_${status}`:'CATALOG_BOOTSTRAP_HTTP_ERROR');
   if(pathname.toLowerCase()!==bootstrapPath.toLowerCase()) throw Error('CATALOG_BOOTSTRAP_UNEXPECTED_REDIRECT');
   if((relationship || enrichment) && !(await context.cookies('https://www.instagram.com')).some(cookie=>cookie.name==='sessionid' && cookie.value)) {
@@ -105,7 +105,7 @@ try {
       Object.assign(headers,{'Content-Type':'application/x-www-form-urlencoded','X-ASBD-ID':'359341','X-FB-Friendly-Name':spec.friendly,'X-FB-LSD':tokens.lsd});
       const form={__a:'1',__d:'www',__user:'0',__comet_req:'7',fb_api_caller_class:'RelayModern',server_timestamps:'true',lsd:tokens.lsd,fb_dtsg:tokens.fbDtsg,jazoest:'2'+[...tokens.fbDtsg].reduce((n,c)=>n+c.charCodeAt(0),0),fb_api_req_friendly_name:spec.friendly,doc_id:spec.doc,variables:JSON.stringify(spec.variables)};
       body=new URLSearchParams(form).toString();
-    }else if(spec.form){headers['Content-Type']='application/x-www-form-urlencoded';body=new URLSearchParams(spec.form).toString();}
+    }
     const response=await fetch(spec.path+(spec.search || ''),{method:spec.method,headers,body,credentials:'include',redirect:manualRedirect?'manual':'error',...(spec.referer?{referrer:spec.referer}:{}),signal:AbortSignal.timeout(timeout)});
     return {status:response.status,text:await response.text(),redirect:response.type==='opaqueredirect'};
   },{spec:query,tokens,timeout,manualRedirect});

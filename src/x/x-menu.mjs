@@ -6,10 +6,9 @@ const labels = { post: '原創', repost: '轉發', reply: '回覆', quote: '引�
 const button = (text, callback_data) => ({ text, callback_data });
 const panel = (text, rows = []) => ({ text, reply_markup: { inline_keyboard: rows } });
 const back = [button('⬅️ X 選單', 'x:menu')];
-export const xLinkPattern = /(?:https?:\/\/)?(?:(?:www|mobile|m)\.)?(?:x|twitter|fxtwitter)\.com\/[^\s<>"']+/gi;
+export const xLinkPattern = /(?:https?:\/\/)?(?:(?:www|mobile|m)\.)?(?:x|twitter|fxtwitter)\.com\/[^\s<>"'，。！？」】]+/gi;
 export const hasInstagramLinks = text => /(?:https?:\/\/)?(?:www\.|m\.)?instagram\.com\//i.test(text);
 
-export function xMainMenu(user, overview) { return platformMenu(user, 'x', 0, overview); }
 function xAccountMenu(user, name) {
   const sub = xTarget(user, name);
   if (!sub) return panel('此 X 帳號已不在你的清單中。', [back]);
@@ -41,7 +40,7 @@ function history(settings, user, id, updateId, name, now) {
 export function xCallback(settings, user, id, data, updateId, now, overview) {
   const [prefix, action, name, kind, value, generation] = String(data).split(':');
   if (prefix !== 'x') return;
-  if (action === 'menu') { delete user.waiting; return xMainMenu(user, overview); }
+  if (action === 'menu') { delete user.waiting; return xListMenu(user, 0, overview); }
   if (action === 'list' && /^\d{1,5}$/.test(name)) return xListMenu(user, Number(name), overview);
   if (action === 'add') { user.waiting = 'x:add'; return panel('請傳送 X 使用者名稱，例如 alice 或 @alice。\n按「X 選單」可取消。', [back]); }
   if (action === 'download') { delete user.waiting; return panel('貼上 x.com、twitter.com 或 fxtwitter.com 的單篇貼文連結，即可下載文字與媒體。\n貼上帳號首頁會先詢問是否訂閱。', [back]); }
@@ -71,7 +70,8 @@ export function xMessage(settings, user, id, text, linkedText, updateId, now, ma
     try {
       if (candidates.length > 10) throw Error('X_TOO_MANY_LINKS');
       const links = candidates.map(raw => {
-        try { return xLinks(/^https?:\/\//i.test(raw) ? raw : 'https://' + raw)[0] || { kind: 'invalid' }; }
+        const cleaned = raw.replace(/[),.!?;，。！？」】]+$/, '');
+        try { return xLinks(/^https?:\/\//i.test(cleaned) ? cleaned : 'https://' + cleaned)[0] || { kind: 'invalid' }; }
         catch { return { kind: 'invalid' }; }
       });
       const profiles = links.filter(link => link.kind === 'profile'), posts = links.filter(link => link.kind === 'post');

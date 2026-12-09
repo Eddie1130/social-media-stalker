@@ -29,9 +29,9 @@ export function link(label, href, className) {
   return node;
 }
 
-function localMediaUrl(value) {
+export function localMediaUrl(value) {
   if (typeof value !== 'string') return '';
-  return /^\/media\/[a-f0-9]{64}$/i.test(value) || /^\/api\/avatar\/(?:ig|x|tt)\/(?!\.{1,2}$)[a-z\d._~-]+$/i.test(value)
+  return /^\/media\/[a-f0-9]{64}$/i.test(value) || /^\/api\/avatar\/(?:ig|x|tt|instagram|tiktok)\/(?!\.{1,2}$)[a-z\d._~-]+$/i.test(value)
     ? value : '';
 }
 
@@ -55,11 +55,6 @@ export function stat(label, value, destination, note) {
   const contents = element('span', 'archive-stat', element('strong', '', value),
     element('span', '', label), note && element('small', '', note));
   return destination ? link(contents, destination, 'archive-stat-link') : contents;
-}
-
-export function archiveCount(value, official) {
-  const archived = formatNumber(value ?? 0);
-  return Number.isFinite(official) ? `${archived} / ${formatNumber(official)}` : archived;
 }
 
 export function relationshipUrl(route, tab = '') {
@@ -360,19 +355,22 @@ export async function mountPlatform(context, config) {
   let contentController;
   let items = [];
   let account = { username: route.account, countsByKind: {} };
+  const renderDetails = (extra = {}) => ({
+    tab: tab.value,
+    view: view?.value,
+    account,
+    signal: contentController.signal,
+    routeSignal: signal,
+    selectView,
+    allItems: items,
+    ...extra,
+  });
   const rerenderItems = () => {
     contentController?.abort();
     contentController = new AbortController();
     body.replaceChildren();
     if (items.length) {
-      config.renderItems(body, items, {
-        tab: tab.value,
-        view: view?.value,
-        account,
-        signal: contentController.signal,
-        routeSignal: signal,
-        selectView,
-      });
+      config.renderItems(body, items, renderDetails());
     }
   };
   signal.addEventListener('abort', () => {
@@ -462,9 +460,23 @@ export async function mountPlatform(context, config) {
         : { items: [], total: 0, facets: {}, hasMore: false };
       await profileReady;
       if (requestSignal.aborted) return;
-      items = items.concat(result.items || []);
-      filter.setResults(result);
-      rerenderItems();
+      const added = result.items || [];
+      if (!offset) {
+        items = [...added];
+        filter.setResults(result);
+        rerenderItems();
+      } else {
+        const startIndex = items.length;
+        items.push(...added);
+        filter.setResults(result);
+        if (added.length) {
+          if (config.appendItems && contentController && !contentController.signal.aborted && body.childElementCount > 0) {
+            config.appendItems(body, added, renderDetails({ startIndex }));
+          } else {
+            rerenderItems();
+          }
+        }
+      }
       announce.textContent = items.length ? '' : '此分頁沒有符合條件的封存內容。';
       more.textContent = '載入更多';
       more.hidden = !result.hasMore;

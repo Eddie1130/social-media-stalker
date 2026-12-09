@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { relationshipPage, relationshipRequest, relationshipProfileRequest, exactRelationshipCount, InstagramRelationships, fetchRelationshipBatch, relationshipObservation } from '../../src/instagram/ig-relationships.mjs';
-import { installCatalogGuard } from '../../src/instagram/catalog-api.mjs';
-import { classifyEnrichmentFailure, estimateInterruptedAttempts, fetchProfileEnrichmentBatch, InstagramProfileEnrichment, profileEnrichmentDetails, validateEnrichmentPlan } from '../../src/instagram/ig-profile-enrichment.mjs';
+import { relationshipArchive, relationshipPage, relationshipRequest, relationshipProfileRequest, exactRelationshipCount, InstagramRelationships, fetchRelationshipBatch, relationshipObservation } from '../../src/instagram/ig-relationships.mjs';
+import { installCatalogGuard, PROFILE_ENRICH_MAX_BATCH } from '../../src/instagram/catalog-api.mjs';
+import { classifyEnrichmentFailure, estimateInterruptedAttempts, fetchProfileEnrichmentBatch, InstagramProfileEnrichment, PROFILE_ENRICH_MAX_BATCH as ENRICH_MAX_BATCH, profileEnrichmentDetails, validateEnrichmentPlan } from '../../src/instagram/ig-profile-enrichment.mjs';
 
 test('Instagram uses the server cursor and preserves string account IDs', () => {
   const page = relationshipPage({ status: 'ok', users: [{ pk_id: '90071992547409999', username: 'name' }], next_max_id: 'a+/=' });
@@ -454,4 +454,53 @@ test('Instagram enrichment supports high daily limits and refunds unused budget 
   await midYield.tick({ names: ['account'], until: clock + 100000, yieldToManual: () => manualDue });
   saved = JSON.parse(await fs.readFile(midYield.file, 'utf8'));
   assert.equal(saved.attemptedToday, 3);
+});
+
+test('profile enrichment shares PROFILE_ENRICH_MAX_BATCH and propagates IG_PROFILE_DOC_ID through guard', async () => {
+  assert.equal(ENRICH_MAX_BATCH, PROFILE_ENRICH_MAX_BATCH);
+  assert.equal(PROFILE_ENRICH_MAX_BATCH, 50);
+  const now = 1200000000000;
+  const customDoc = '99887766554433221';
+  const candidates = Array.from({ length: PROFILE_ENRICH_MAX_BATCH }, (_, i) => candidate(String(i + 1)));
+  const queries = validateEnrichmentPlan({ candidates, deadline: now + 50000, delayMs: 8000, structureErrors: 0 }, now, customDoc);
+  assert.equal(queries.length, PROFILE_ENRICH_MAX_BATCH);
+  assert.equal(queries[0].doc, customDoc);
+  assert.equal(relationshipProfileRequest('123', customDoc).doc, customDoc);
+  assert.throws(() => relationshipProfileRequest('123', 'not-a-doc'), /^Error: CATALOG_INVALID_DOC_ID$/);
+
+  const context = { route: async () => {} };
+  await installCatalogGuard(context, queries[0], { profileQueries: queries.slice(1), profileDoc: customDoc });
+  await assert.rejects(
+    () => installCatalogGuard(context, queries[0], { profileQueries: queries.slice(1) }),
+    /^Error: CATALOG_PROFILE_ENRICH_GUARD_REJECTED$/,
+  );
+  await assert.rejects(
+    () => installCatalogGuard(context, queries[0], { profileQueries: [...queries.slice(1), relationshipProfileRequest('999', customDoc)], profileDoc: customDoc }),
+    /^Error: CATALOG_PROFILE_ENRICH_GUARD_REJECTED$/,
+  );
+});
+
+test('relationshipArchive enforces timeout with SIGTERM->SIGKILL and captures safe error codes without leaking stderr', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ig-rel-archive-proc-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  const hangScript = path.join(dir, 'hang.py');
+  await fs.writeFile(hangScript, 'import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(30)\n');
+  await assert.rejects(
+    relationshipArchive({ op: 'hang' }, undefined, { script: hangScript, timeoutMs: 120, killGraceMs: 80 }),
+    /^Error: IG_RELATIONSHIP_ARCHIVE_TIMEOUT$/,
+  );
+
+  const failScript = path.join(dir, 'fail.py');
+  await fs.writeFile(failScript, 'import sys\nsys.stderr.write("Traceback:\\n  File /secret/user/path.py\\nsqlite3.OperationalError: database is locked for @alice\\n")\nsys.exit(1)\n');
+  await assert.rejects(
+    relationshipArchive({ op: 'fail' }, undefined, { script: failScript, timeoutMs: 5000 }),
+    err => {
+      assert.equal(err.message, 'IG_RELATIONSHIP_ARCHIVE_FAILED');
+      assert.equal(err.code, 'PYTHON_OPERATIONAL_ERROR');
+      assert.equal(err.message.includes('alice'), false);
+      assert.equal(err.message.includes('/secret/'), false);
+      return true;
+    },
+  );
 });

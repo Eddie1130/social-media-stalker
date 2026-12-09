@@ -8,8 +8,13 @@ const mediaTypes = [
   ['all', '全部媒體'], ['image', '圖片'], ['video', '影片'],
   ['carousel', '輪播'], ['text', '純文字'],
 ];
+const extraMediaLabels = { audio: '音訊', visual: '圖片與影片' };
 const sorts = postSorts;
 const labels = Object.fromEntries([...mediaTypes, ...sorts]);
+
+export function mediaTypeLabel(value) {
+  return labels[value] || extraMediaLabels[value] || String(value);
+}
 
 function options(values, selected) {
   const select = node('select');
@@ -159,9 +164,9 @@ export function createFilterBar({ platform, kinds = [], extraControls = [], init
     for (const kind of state.kind) {
       list.push([kindOptions.find(({ value }) => value === kind)?.label || kind, { kind: state.kind.filter((value) => value !== kind) }]);
     }
-    if (state.mediaType !== 'all') list.push([labels[state.mediaType], { mediaType: 'all' }]);
+    if (state.mediaType !== 'all') list.push([mediaTypeLabel(state.mediaType), { mediaType: 'all' }]);
     if (state.from || state.to) list.push([`${state.from || '不限'} 至 ${state.to || '不限'}（JST）`, { from: '', to: '' }]);
-    if (state.sort !== 'published_desc') list.push([labels[state.sort], { sort: 'published_desc' }]);
+    if (state.sort !== 'published_desc') list.push([labels[state.sort] || state.sort, { sort: 'published_desc' }]);
     for (const { value, label } of extras) if (state[value]) list.push([label, { [value]: false }]);
     return list;
   }

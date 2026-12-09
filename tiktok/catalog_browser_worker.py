@@ -26,9 +26,11 @@ def serve(reader,writer,session,idle_seconds=1):
 
 def main():
     os.environ['TIKTOK_BROWSER_CHILD_PROCESS']='1'
+    ipc_writer=sys.stdout
+    sys.stdout=sys.stderr
     from catalog_worker import SessionProvider
     def stop(*_):raise SystemExit(0)
     signal.signal(signal.SIGTERM,stop)
-    serve(sys.stdin,sys.stdout,SessionProvider())
+    serve(sys.stdin,ipc_writer,SessionProvider())
 
 if __name__=='__main__':main()

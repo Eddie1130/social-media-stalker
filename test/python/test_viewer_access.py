@@ -50,6 +50,9 @@ class AccessTokenTests(unittest.TestCase):
 
         valid = token(claims)
         self.assertIsNone(access.authorize(host, valid))
+        self.assertIsNone(access.authorize(f"{host}:443", valid))
+        self.assertIsNone(access.authorize(f"{host}:80", valid))
+        self.assertEqual(access.authorize(f"{host}:8443", valid), 403)
         self.assertEqual(access.authorize("untrusted.example.com", valid), 403)
 
         for value in (None, "not-a-token", "x" * 16385,
@@ -64,6 +67,40 @@ class AccessTokenTests(unittest.TestCase):
                                  headers={"kid": "test-key"})):
             with self.subTest(status="invalid-token"):
                 self.assertEqual(access.authorize(host, value), 401)
+
+    def test_unknown_kid_triggers_rate_limited_jwks_refresh(self):
+        from datetime import datetime, timedelta, timezone
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        import jwt
+
+        old_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        rotated_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        host = "viewer.example.com"
+        issuer = "https://test.cloudflareaccess.com"
+        audience = "test-audience"
+        claims = {"aud": [audience], "iss": issuer, "exp": datetime.now(timezone.utc) + timedelta(minutes=5), "type": "app"}
+        refresh_calls = 0
+        cached = [SimpleNamespace(key_id="old-kid", key=old_key.public_key())]
+
+        def get_signing_keys(refresh=False):
+            nonlocal refresh_calls, cached
+            if refresh:
+                refresh_calls += 1
+                cached = [SimpleNamespace(key_id="rotated-kid", key=rotated_key.public_key())]
+            return cached
+
+        access = AccessPolicy(host, issuer, audience, keys=SimpleNamespace(get_signing_keys=get_signing_keys), refresh_cooldown=30.0)
+        rotated_token = jwt.encode(claims, rotated_key, algorithm="RS256", headers={"kid": "rotated-kid"})
+        unknown_token = jwt.encode(claims, rotated_key, algorithm="RS256", headers={"kid": "bogus-kid"})
+
+        # Key rotation triggers a single forced refresh and immediately authorizes the new key.
+        self.assertIsNone(access.authorize(host, rotated_token))
+        self.assertEqual(refresh_calls, 1)
+
+        # Subsequent unknown kids within the cooldown window do not trigger another network refresh.
+        self.assertEqual(access.authorize(host, unknown_token), 401)
+        self.assertEqual(access.authorize(host, unknown_token), 401)
+        self.assertEqual(refresh_calls, 1)
 
 
 if __name__ == "__main__":

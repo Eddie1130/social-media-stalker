@@ -26,8 +26,9 @@ export class PressureSampler {
     const key=JSON.stringify([source,row.name,row.dimensions]);
     if(this.counts.get(key)===row.count)continue;
     this.counts.set(key,row.count);
-    if(row.name==='settings_commit')checkpointP95Ms=Math.max(checkpointP95Ms,row.last||0);
-    if(source===0&&row.name==='event_loop'){this.loopMs=row.last||0;this.loopAt=now;}
+    const sample=Number.isFinite(row.recentP95)?row.recentP95:(row.last||0);
+    if(row.name==='settings_commit')checkpointP95Ms=Math.max(checkpointP95Ms,sample);
+    if(source===0&&row.name==='event_loop'){this.loopMs=sample;this.loopAt=now;}
    }
   }
   // Event-loop observations arrive every 15 seconds, publisher ticks every 5.
@@ -42,17 +43,26 @@ export function archiveLimits({env=process.env,now=Date.now()}={}){
  if(!s||!Number.isFinite(s.at)||now-s.at>30000||now<s.at-5000||![1,2,3].includes(s.downloadConcurrency))return {downloadConcurrency:1,allowHistoricalDiscovery:false};
  return {downloadConcurrency:s.downloadConcurrency,allowHistoricalDiscovery:s.allowHistoricalDiscovery===true};
 }
-export function createPressurePublisher({stateDir,controlMetrics,readServiceMetrics,interactiveAge=()=>0,enabled=true}){
+export function createPressurePublisher({stateDir,controlMetrics,readServiceMetrics,interactiveAge=()=>0,enabled=true,now=()=>Date.now(),intervalMs=5000,heartbeatMs=15000}){
  if(!enabled)return {close(){}};
  const controller=new PressureController(),sampler=new PressureSampler();let writing=false;
+ let lastKey='',lastWrittenAt=0;
  const tick=async()=>{
   if(writing)return;writing=true;
+  const file=path.join(stateDir,'io-pressure.json'),tmp=file+'.'+process.pid+'.tmp';
   try{
+   const ts=now();
    const local=controlMetrics(),remote=readServiceMetrics()||[];
-   const limits=controller.observe({...sampler.observe(local,remote),oldestInteractiveMs:interactiveAge()});
-   const file=path.join(stateDir,'io-pressure.json'),tmp=file+'.'+process.pid+'.tmp';
-   await fsp.writeFile(tmp,JSON.stringify({at:Date.now(),...limits}),{mode:0o600});await fsp.rename(tmp,file);
-  }catch{/* Stale readers conservatively reduce background work. */}finally{writing=false;}
+   const limits=controller.observe({...sampler.observe(local,remote,ts),oldestInteractiveMs:interactiveAge()});
+   const key=`${limits.downloadConcurrency}:${limits.allowHistoricalDiscovery}`;
+   if(lastKey===key&&ts>=lastWrittenAt&&ts-lastWrittenAt<heartbeatMs)return;
+   await fsp.writeFile(tmp,JSON.stringify({at:ts,...limits}),{mode:0o600});
+   await fsp.rename(tmp,file);
+   lastKey=key;lastWrittenAt=ts;
+  }catch{
+   await fsp.rm(tmp,{force:true}).catch(()=>{});
+   /* Stale readers conservatively reduce background work. */
+  }finally{writing=false;}
  };
- const timer=setInterval(()=>void tick(),5000);void tick();return {close(){clearInterval(timer);}};
+ const timer=setInterval(()=>void tick(),intervalMs);void tick();return {tick,close(){clearInterval(timer);}};
 }

@@ -19,13 +19,18 @@ export function buildMediaResult(items, targetUserId, username, reelId) {
   for (const item of [...items].sort((a, b) => Number(a.taken_at || 0) - Number(b.taken_at || 0))) {
     const id = String(item.pk ?? item.id ?? '');
     if (!/^\d+(?:_\d+)?$/.test(id)) throw new Error('MEDIA_INVALID_STORY_ID');
-    const isVideo = Number(item.media_type) === 2;
+    const mediaType = Number(item.media_type);
+    if (![1, 2].includes(mediaType)) throw new Error('MEDIA_UNSUPPORTED_TYPE');
+    const isVideo = mediaType === 2;
     const variants = isVideo ? item.video_versions : item.image_versions2?.candidates;
-    const best = Array.isArray(variants) ? [...variants].sort((a, b) =>
-      (Number(b.width) || 0) * (Number(b.height) || 0) - (Number(a.width) || 0) * (Number(a.height) || 0))[0] : null;
-    if (!best?.url) { skippedIds.push(id); continue; }
-    if (!validMediaUrl(best.url)) throw new Error('MEDIA_UNEXPECTED_CDN_URL');
-    stories.push({ id, username, mediaType: isVideo ? 2 : 1, mediaUrl: best.url,
+    const urlVariants = Array.isArray(variants) ? variants.filter(v => v && typeof v.url === 'string' && v.url) : [];
+    if (!urlVariants.length) { skippedIds.push(id); continue; }
+    const validVariants = urlVariants.filter(v => validMediaUrl(v.url));
+    if (!validVariants.length) throw new Error('MEDIA_UNEXPECTED_CDN_URL');
+    const best = [...validVariants].sort((a, b) =>
+      (Number(b.width) || 0) * (Number(b.height) || 0) - (Number(a.width) || 0) * (Number(a.height) || 0) ||
+      (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0))[0];
+    stories.push({ id, username, mediaType, mediaUrl: best.url,
       width: best.width ?? null, height: best.height ?? null,
       takenAt: Number(item.taken_at) || null, expiringAt: Number(item.expiring_at) || null,
       hasAudio: item.has_audio ?? null });

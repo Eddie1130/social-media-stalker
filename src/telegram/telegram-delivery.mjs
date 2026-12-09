@@ -89,6 +89,7 @@ export class PersonalDelivery {
           if (event.at < pref.since) continue;
           const request = mediaRequest({ ...story, username: event.username }, id);
           this.enqueue(key, { userId: id, type: 'media', username: name, generation: sub.generation, kind: 'story',
+            ...(Number.isFinite(story.expiringAt) ? { expiringAt: story.expiringAt } : {}),
             eligibilityAt: Math.max(this.state.firstSeen[`${event.target}:${story.id}`], initial ? sub.joinedAt : 0), ...request });
         }
         this.state.initialized[initKey] = true;
@@ -140,12 +141,14 @@ export class PersonalDelivery {
         (!isRelationshipAlertKey(task.scope.issueKey) && alertRecipients(s, task.scope).includes(task.userId));
     }
     if (task.type === 'summary') return s.users[task.userId]?.daily === true && task.day === localDay(Date.now());
+    if (task.kind === 'story' && Number.isFinite(task.expiringAt) && task.expiringAt * 1000 <= Date.now()) return false;
     const sub = subscribed(s, task.userId, task.username);
     return mediaEnabled(s.users[task.userId], task.eligibilityAt) && sub?.generation === task.generation && sub.notifications[task.kind]?.enabled && task.eligibilityAt >= sub.notifications[task.kind].since;
   }
   async drain(client, { limit = 20, stopping = () => false } = {}) {
     let count = 0, ok = true;
     const blockedPosts=new Set();
+    const catalogCache = new Map();
     const postKey=task=>task.postId?JSON.stringify([task.userId,task.generation,task.username,task.target,task.postId]):null;
     const tasks=Object.entries(this.state.pending).sort(([,a],[,b])=>a.at-b.at);
     // Sort within each post without disturbing other recipients' queue positions.
@@ -166,7 +169,13 @@ export class PersonalDelivery {
         const media=catalogMedia(task.method,task.body),keys=task.catalogKeys??[task.catalogKey];
         if(!/^\d+$/.test(task.target)||!Array.isArray(keys)||keys.length!==media.length||keys.some(key=>typeof key!=='string')||
           (task.receiptKeys!==undefined&&(!Array.isArray(task.receiptKeys)||task.receiptKeys.length!==media.length||task.receiptKeys.some(key=>typeof key!=='string'))))throw Error('TELEGRAM_PENDING_INVALID');
-        const catalog = load(path.join(this.stateDir, `catalog-${task.target}.json`), null);
+        let catalog;
+        if (catalogCache.has(task.target)) {
+          catalog = catalogCache.get(task.target);
+        } else {
+          catalog = load(path.join(this.stateDir, `catalog-${task.target}.json`), null);
+          catalogCache.set(task.target, catalog);
+        }
         for(let i=0;i<media.length;i++) {
           const url=catalog?.assets?.[keys[i]]?.mediaUrl;
           if(url&&validMediaUrl(url))media[i].media=url;

@@ -66,6 +66,7 @@ def rotate_file(path, degrees, keep_original=True, force=False, dry_run=False):
         if not temporary.exists() or temporary.stat().st_size == 0:
             raise ValueError('rotated output is missing or empty')
         previous_backup = Path(directory) / 'previous-backup'
+        created_backup = False
         if keep_original and force and backup.exists():
             previous_backup.hardlink_to(backup)
             staged_backup = Path(directory) / 'original'
@@ -73,11 +74,14 @@ def rotate_file(path, degrees, keep_original=True, force=False, dry_run=False):
             staged_backup.replace(backup)
         elif keep_original:
             backup.hardlink_to(path)
+            created_backup = True
         try:
             temporary.replace(path)
         except OSError:
             if previous_backup.exists():
                 previous_backup.replace(backup)
+            elif created_backup:
+                backup.unlink(missing_ok=True)
             raise
     return backup if keep_original else None
 

@@ -178,24 +178,45 @@ def migrate_media_layout(root, db, state_folder):
     return bool(moves)
 
 
+MEDIA_SUFFIXES = (".mp4", ".jpg", ".png", ".webp")
+
+
+def find_media_file(root, base):
+    """O(1) lookup for a unique media file with fixed extensions."""
+    resolved_root = Path(root).resolve()
+    candidates = []
+    for suffix in MEDIA_SUFFIXES:
+        candidate = base.parent / (base.name + suffix)
+        if candidate.is_symlink():
+            raise LayoutError("TIKTOK_MEDIA_LAYOUT_SYMLINK")
+        if candidate.is_file():
+            candidates.append(candidate)
+    if len(candidates) == 1:
+        return local_path(resolved_root, candidates[0].relative_to(resolved_root))
+    return None
+
+
+def local_media_file(root, folder, iid, index):
+    """O(1) lookup for an account's own media cache entry."""
+    stem = f"{index:02d}"
+    destination = local_path(root, Path("tiktok") / folder / "media" / f"{iid}_{stem}")
+    return find_media_file(root, destination)
+
+
 def account_media(root, db, folder, iid, index):
     """Find an account-local cache entry or hard-link another account's copy."""
     stem = f"{index:02d}"
     destination = local_path(root, Path("tiktok") / folder / "media" / f"{iid}_{stem}")
+    existing = find_media_file(root, destination)
+    if existing is not None:
+        return existing
     for (other,) in db.execute("SELECT folder FROM targets"):
         if other == folder:
             continue
         base = local_path(root, Path("tiktok") / other / "media" / f"{iid}_{stem}")
-        candidates = [
-            p
-            for p in base.parent.glob(base.name + ".*")
-            if p.suffix in (".mp4", ".jpg", ".png", ".webp")
-        ]
-        if len(candidates) == 1:
-            source = local_path(root, candidates[0].relative_to(Path(root).resolve()))
-            if not source.is_file():
-                continue
-            target = destination.with_suffix(source.suffix)
+        source = find_media_file(root, base)
+        if source is not None:
+            target = destination.parent / (destination.name + source.suffix)
             target.parent.mkdir(parents=True, exist_ok=True)
             try:
                 os.link(source, target)

@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -127,16 +128,17 @@ class ViewerStatusTests(unittest.TestCase):
     def test_database_read_only_and_latest_observation_retained(self):
         file = self.downloads / "relationships" / "instagram.sqlite3"
         file.parent.mkdir(parents=True)
-        with sqlite3.connect(file) as db:
-            begin_archive_write(db)
-            db.executemany("""
-                INSERT INTO snapshots(target_id,username,kind,observed_at,expected,complete,members,completeness,coverage_ratio)
-                VALUES ('1000',?,?,?,?,?,?,?,?)
-            """, [
-                ("old_alice", "followers", 1_795_999_990, 2, 1, '{"10":"bob","20":"carol"}', "exact", 1.0),
-                ("old_alice", "following", 1_795_999_999, 1, 1, '{"10":"bob"}', "exact", 1.0),
-                ("alice", "followers", 1_796_000_000, 2, 0, '{"10":"bob"}', "partial", 0.5),
-            ])
+        with closing(sqlite3.connect(file)) as db:
+            with db:
+                begin_archive_write(db)
+                db.executemany("""
+                    INSERT INTO snapshots(target_id,username,kind,observed_at,expected,complete,members,completeness,coverage_ratio)
+                    VALUES ('1000',?,?,?,?,?,?,?,?)
+                """, [
+                    ("old_alice", "followers", 1_795_999_990, 2, 1, '{"10":"bob","20":"carol"}', "exact", 1.0),
+                    ("old_alice", "following", 1_795_999_999, 1, 1, '{"10":"bob"}', "exact", 1.0),
+                    ("alice", "followers", 1_796_000_000, 2, 0, '{"10":"bob"}', "partial", 0.5),
+                ])
         size, stamp = file.stat().st_size, file.stat().st_mtime_ns
         with patch("shared.relationship_export.sqlite3.connect", wraps=sqlite3.connect) as connect:
             result = self.collect("ig")
@@ -156,3 +158,43 @@ class ViewerStatusTests(unittest.TestCase):
         private = self.watchdog / "health.json"
         (self.watch / "health.json").symlink_to(private)
         self.assertIn("IG_HEALTH_UNREADABLE", self.collect()["summary"]["readErrors"])
+
+    def test_missing_worker_deadline_is_not_error_and_past_deadline_is_error(self):
+        self.write(self.watch, "monitor/health.json", {"at": self.now, "phase": "watching"})
+        self.assertEqual(self.statuses(self.collect())["ig-watch"]["status"], "healthy")
+        self.write(self.watch, "monitor/health.json", {"at": self.now, "workerDeadline": self.now - 1, "phase": "watching"})
+        self.assertEqual(self.statuses(self.collect())["ig-watch"]["status"], "error")
+
+    def test_relationship_sidecar_symlinks_are_rejected_and_signature_cache_reuses_unchanged_db(self):
+        file = self.downloads / "relationships" / "instagram.sqlite3"
+        file.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(file)) as db:
+            with db:
+                begin_archive_write(db)
+                db.execute("""
+                    INSERT INTO snapshots(target_id,username,kind,observed_at,expected,complete,members,completeness,coverage_ratio)
+                    VALUES ('1000','alice','followers',1796000000,1,1,'{"10":"bob"}','exact',1.0)
+                """)
+        with patch("shared.relationship_export.sqlite3.connect", wraps=sqlite3.connect) as connect:
+            first = self.collect("ig")
+            second = self.collect("ig")
+        connect.assert_called_once()
+        self.assertEqual(first["platforms"]["ig"]["accounts"][0]["relationships"]["followers"]["archived"], 1)
+        self.assertEqual(second["platforms"]["ig"]["accounts"][0]["relationships"]["followers"]["archived"], 1)
+
+        # Reject symlinked WAL/SHM sidecars even when the main database file is regular.
+        outside = self.watchdog / "health.json"
+        for suffix in ("-wal", "-shm"):
+            sidecar = file.with_name(file.name + suffix)
+            sidecar.symlink_to(outside)
+            try:
+                report = self.collect("ig")
+                self.assertIn("IG_RELATIONSHIPS_UNREADABLE", report["summary"]["readErrors"])
+                self.assertEqual(report["platforms"]["ig"]["accounts"][0]["relationships"], {})
+            finally:
+                sidecar.unlink()
+
+    def test_ig_catalog_signature_cache_invalidates_on_change(self):
+        self.assertEqual(self.collect("ig")["platforms"]["ig"]["accounts"][0]["pending"], 0)
+        self.write_catalog(assets={"post:1:1": {"archiveDone": False}})
+        self.assertEqual(self.collect("ig")["platforms"]["ig"]["accounts"][0]["pending"], 1)

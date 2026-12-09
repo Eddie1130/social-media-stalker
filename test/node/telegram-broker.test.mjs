@@ -45,3 +45,69 @@ test('real child inherits Local API 2GB limit without receiving the bot token',(
  for(const name of ['media0','media9','thumb0','cover9','thumbnail'])assert.equal(validAttachmentName(name),true);
  for(const name of ['media10','../secret','token'])assert.equal(validAttachmentName(name),false);
 });
+
+import { ingestPersonalEvents, createHealthReporter } from '../../src/telegram/telegram-delivery-worker.mjs';
+
+test('broker allows TELEGRAM_DELIVERY_CANCELLED, checks case-insensitive file: and cover, and cleans stale uploads', async t => {
+ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'broker-cleanup-'));
+ t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+ const control = path.join(root, 'control');
+ const staleDir = path.join(control, '.broker-upload', '11111111-1111-1111-1111-111111111111');
+ fs.mkdirSync(staleDir, { recursive: true });
+ fs.writeFileSync(path.join(staleDir, '0'), 'stale');
+ fs.writeFileSync(path.join(root, 'cover.jpg'), 'img');
+
+ await validateBrokerFiles({ cover: 'FILE://' + fs.realpathSync(path.join(root, 'cover.jpg')) }, [root]);
+ await assert.rejects(validateBrokerFiles({ cover: 'FILE:///etc/passwd' }, [root]));
+
+ const child = new FakeChild();
+ const settings = { ownerId: '100', allowedIds: ['100'], users: { 100: {} } };
+ const client = {
+  rate: { retryAt: 0 },
+  call: async () => { throw Error('TELEGRAM_DELIVERY_CANCELLED'); },
+ };
+ const broker = new DeliveryBroker({ client, settings: () => settings, env: { IG_CONTROL_DIR: control, IG_ARCHIVE_DIR: root }, child });
+ assert.equal(fs.existsSync(staleDir), false, 'stale upload directory should be removed on startup');
+ await broker.message({ type: 'request', requestId: '33333333-3333-3333-3333-333333333333', method: 'sendMessage', body: { chat_id: '100', text: 'hi' } });
+ const result = child.sent.find(m => m.type === 'result' && m.requestId === '33333333-3333-3333-3333-333333333333');
+ assert.equal(result?.error, 'TELEGRAM_DELIVERY_CANCELLED');
+ await broker.stop();
+});
+
+test('worker personal event ingest isolates corrupt files and throttles unchanged health IPC', t => {
+ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-ingest-'));
+ t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+ const badFile = path.join(dir, 'a'.repeat(64) + '.json');
+ const goodFile = path.join(dir, 'b'.repeat(64) + '.json');
+ fs.writeFileSync(badFile, '{broken-json');
+ fs.writeFileSync(goodFile, JSON.stringify({ version: 1, at: 1000, type: 'alert', id: 'ok' }));
+ const ingested = [], logs = [], badEvents = new Map();
+ const personal = { ingest: event => ingested.push(event.id) };
+
+ ingestPersonalEvents(dir, personal, { badEvents, logFn: (ev, data) => logs.push({ ev, data }), now: 1000 });
+ assert.deepEqual(ingested, ['ok']);
+ assert.equal(fs.existsSync(badFile), true, 'corrupt file must be kept on disk');
+ assert.equal(fs.existsSync(goodFile), false, 'valid event should be unlinked after ingest');
+ assert.equal(logs.length, 1);
+ assert.equal(logs[0].ev, 'TELEGRAM_EVENT_INGEST_FAILED');
+ assert.match(logs[0].data.reason, /^[A-Z0-9_]+$/);
+
+ // Backoff suppresses repeated log spam for the same corrupt file
+ ingestPersonalEvents(dir, personal, { badEvents, logFn: (ev, data) => logs.push({ ev, data }), now: 2000 });
+ assert.equal(logs.length, 1);
+
+ // Health reporter throttles unchanged state and emits immediately on change or interval
+ const sent = [];
+ let now = 10000;
+ const report = createHealthReporter(msg => sent.push(msg), { intervalMs: 4000, snapshotFn: () => ({ series: [] }), now: () => now });
+ assert.equal(report(true, 0), true);
+ now += 1000;
+ assert.equal(report(true, 0), false);
+ now += 1000;
+ assert.equal(report(false, 0), true);
+ now += 1000;
+ assert.equal(report(false, 2), true);
+ now += 4000;
+ assert.equal(report(false, 2), true);
+ assert.equal(sent.length, 4);
+});

@@ -20,14 +20,15 @@ function id(value) {
 function username(value) { const name = handle(value); if (!validXUsername(name)) throw Error('X_INVALID_USERNAME'); return name; }
 
 export function parseXLink(value) {
-  if (typeof value !== 'string' || /[\\\s]/.test(value) || /^https:\/\/[^/]+:\d+(?:\/|$)/i.test(value) || /\/(?:\.|%2e){1,2}(?:\/|%2f|$)/i.test(value)) throw Error('X_INVALID_LINK');
+  if (typeof value !== 'string' || /[\\\s]/.test(value) || hasExplicitPort(value) || /\/(?:\.|%2e){1,2}(?:\/|%2f|$)/i.test(value)) throw Error('X_INVALID_LINK');
   let url;
   try { url = new URL(value); } catch { throw Error('X_INVALID_LINK'); }
   const hostname = url.hostname.replace(/^(?:www|mobile|m)\./, '');
   if (url.protocol !== 'https:' || url.username || url.password || url.port || !['x.com', 'twitter.com', 'fxtwitter.com'].includes(hostname)) throw Error('X_INVALID_LINK');
   const match = /^\/([A-Za-z0-9_]{1,15})(?:\/status\/([1-9]\d{0,24}))?\/?$/.exec(url.pathname);
-  if (!match || reserved.has(match[1].toLowerCase())) throw Error('X_INVALID_LINK');
+  if (!match) throw Error('X_INVALID_LINK');
   const name = match[1].toLowerCase();
+  if (reserved.has(name) && !(name === 'i' && match[2])) throw Error('X_INVALID_LINK');
   return match[2] ? { kind: 'post', username: name, statusId: match[2], url: `https://x.com/${name}/status/${match[2]}` }
     : { kind: 'profile', username: name, url: `https://x.com/${name}` };
 }
@@ -38,7 +39,7 @@ export function xLinks(text) {
     try { return /^(?:(?:www|mobile|m)\.)?(?:x\.com|twitter\.com|fxtwitter\.com)$/i.test(new URL(value).hostname); } catch { return false; }
   });
   if (relevant.length > 10) throw Error('X_TOO_MANY_LINKS');
-  return relevant.map(value => parseXLink(value.replace(/[),.!?;]+$/, '')));
+  return relevant.map(value => parseXLink(value.replace(/[),.!?;，。！？」】]+$/, '')));
 }
 
 function timestamp(value) {
@@ -63,11 +64,16 @@ function originalPhoto(value) {
   try { const url = new URL(value); if (url.hostname === 'pbs.twimg.com') url.searchParams.set('name', 'orig'); return url.href; }
   catch { return String(value || ''); }
 }
+const isPlaylistUrl = value => typeof value === 'string' && /\.m3u8(?:\?|$)/i.test(value);
 function bestVideo(video) {
   const variants = (Array.isArray(video?.variants) ? video.variants : [])
-    .filter(v => object(v) && typeof v.url === 'string' && (/mp4/i.test(v.content_type || v.contentType || '') || /\.mp4(?:\?|$)/i.test(v.url)))
+    .filter(v => object(v) && typeof v.url === 'string' && !isPlaylistUrl(v.url) && (/mp4/i.test(v.content_type || v.contentType || '') || /\.mp4(?:\?|$)/i.test(v.url)))
     .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
-  return variants[0]?.url || video?.best_url || video?.video_url || video?.url || null;
+  if (variants[0]?.url) return variants[0].url;
+  for (const candidate of [video?.best_url, video?.video_url, video?.url]) {
+    if (typeof candidate === 'string' && candidate && !isPlaylistUrl(candidate)) return candidate;
+  }
+  return null;
 }
 function mediaBlock(media, sourceId) {
   if (!object(media)) return [];
@@ -337,11 +343,9 @@ export function xHeaderVersionId(targetUsername, headerUrl) {
 }
 
 function buildHeaderCandidate(user, target, source, { allowMissingKey = false } = {}) {
-  const hasProfileFields = object(user) && (
+  const hasBannerKey = object(user) && (
     Object.hasOwn(user, 'banner_url') ||
-    Object.hasOwn(user, 'profile_banner_url') ||
-    Object.hasOwn(user, 'avatar_url') ||
-    Object.hasOwn(user, 'profile_image_url_https')
+    Object.hasOwn(user, 'profile_banner_url')
   );
   const raw = typeof user?.banner_url === 'string'
     ? user.banner_url.trim()
@@ -350,7 +354,7 @@ function buildHeaderCandidate(user, target, source, { allowMissingKey = false } 
       : '';
   const userId = typeof user?.id === 'string' && /^[1-9]\d{0,24}$/.test(user.id) ? user.id : null;
   if (!raw) {
-    if (hasProfileFields || allowMissingKey) return { isEmpty: true, userId, source };
+    if (hasBannerKey || allowMissingKey) return { isEmpty: true, userId, source };
     return null;
   }
   const { versionId, versionSource, pathHash } = xHeaderVersionId(target, raw);

@@ -44,6 +44,8 @@ def load_daily_budget(directory, limit):
     if not directory or limit <= 0:
         return {"day": today, "pages": 0, "limit": max(0, int(limit))}
     budget_file = Path(directory) / "daily-budget.json"
+    if budget_file.is_symlink():
+        raise ValueError("X_UNSAFE_PATH")
     if budget_file.exists():
         try:
             data = json.loads(budget_file.read_text(encoding="utf-8"))
@@ -177,6 +179,7 @@ def observed_api(api_class):
         relationship_wire = None
         relationship_cursor = None
         relationship_seen = None
+        relationship_cursors = None
 
         def _gql_entries(self, response):
             # twscrape filters metadata-only pages before yielding them.
@@ -191,6 +194,7 @@ def observed_api(api_class):
                 added = members - self.relationship_seen
                 self.relationship_seen.update(members)
                 wire["responses"] += 1
+                previous_cursor = self.relationship_cursor
                 cursor = self._get_cursor(response)
                 self.relationship_cursor = cursor if cursor and len(cursor) <= 8192 else None
                 wire["lastHasCursor"] = bool(cursor)
@@ -199,12 +203,17 @@ def observed_api(api_class):
                 wire["earlierExplicitEnd"] |= wire["explicitEnd"]
                 wire["explicitEnd"] = has_bottom_end(data)
                 wire["lastHasTimeline"] = bool(members or cursor or wire["explicitEnd"] or has_timeline(data))
+                if self.relationship_cursor and self.relationship_cursors is not None and not explicit_end(wire):
+                    if self.relationship_cursor != previous_cursor and self.relationship_cursor in self.relationship_cursors:
+                        wire["repeatedCursor"] = True
+                    else:
+                        self.relationship_cursors.add(self.relationship_cursor)
             return entries
 
         def _is_end(self, response, queue, entries, cursor, count, limit):
             result, total, active = super()._is_end(response, queue, entries, cursor, count, limit)
             wire = self.relationship_wire
-            if wire is not None and explicit_end(wire):
+            if wire is not None and (explicit_end(wire) or wire["repeatedCursor"]):
                 active = False
             return result, total, active
 
@@ -225,6 +234,8 @@ def explicit_end(wire):
 
 
 def write_checkpoint(file, checkpoint):
+    if file.is_symlink():
+        raise ValueError("X_UNSAFE_PATH")
     file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = None
     try:
@@ -245,11 +256,22 @@ def write_checkpoint(file, checkpoint):
 
 
 def resume_checkpoint(file):
-    if file is None or not file.exists():
+    if file is None:
         return {}
-    data = json.loads(file.read_text())
+    if file.is_symlink():
+        raise ValueError("X_UNSAFE_PATH")
+    if not file.exists():
+        return {}
+    try:
+        data = json.loads(file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        file.unlink(missing_ok=True)
+        return {}
+    if not isinstance(data, dict):
+        file.unlink(missing_ok=True)
+        return {}
     if "observation" not in data and time.time() - data.get("lastProgressAt", file.stat().st_mtime) > CHECKPOINT_TTL:
-        file.unlink()
+        file.unlink(missing_ok=True)
         return {}
     return data
 
@@ -262,6 +284,7 @@ def recent_finished_directions(root, uid, intervals=None):
     limits = intervals or {"following": DEFAULT_FOLLOWING_INTERVAL, "followers": DEFAULT_FOLLOWERS_INTERVAL}
     now = int(time.time())
     with closing(sqlite3.connect(file.absolute().as_uri() + "?mode=ro", uri=True, timeout=8)) as db:
+        db.execute("PRAGMA busy_timeout=15000")
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='snapshot_diagnostics'").fetchone():
             return {}
         rows = db.execute("""
@@ -273,9 +296,17 @@ def recent_finished_directions(root, uid, intervals=None):
     result = {}
     for kind, complete, observed_at, details in rows:
         window = limits.get(kind, DAY)
-        if window <= 0:
+        if window <= 0 or not isinstance(observed_at, (int, float)):
             continue
-        if observed_at > now - window and json.loads(details).get("reason") in ("explicit_end", "end_of_list"):
+        reason = None
+        if isinstance(details, str) and details:
+            try:
+                parsed_details = json.loads(details)
+                if isinstance(parsed_details, dict):
+                    reason = parsed_details.get("reason")
+            except ValueError:
+                reason = None
+        if observed_at > now - window and reason in ("explicit_end", "end_of_list"):
             result[kind] = bool(complete)
     return result
 
@@ -336,9 +367,11 @@ async def scan_direction(
     if budget_exhausted():
         return None, DAILY_BUDGET_REACHED
     try:
+        seen_cursors = {cursor} if cursor else set()
         if observed:
             api.relationship_wire = wire
             api.relationship_seen = set(rows)
+            api.relationship_cursors = set(seen_cursors)
         fetch = getattr(api, kind + "_raw")
         starts = {cursor}
         for attempt in range(MAX_EMPTY_TAIL_RESUMES + 1):
@@ -363,16 +396,22 @@ async def scan_direction(
                         if username is not None or key not in rows:
                             rows[key] = username
                     next_cursor = api.relationship_cursor if wire["responses"] else bottom_cursor(data)
-                    if len(rows) > old_count or next_cursor and next_cursor != cursor:
-                        last_progress = time.time()
-                    cursor = next_cursor
                     end_seen = end_seen or has_bottom_end(data)
+                    empty_after_end = end_seen and len(rows) == old_count and bool(members or next_cursor or has_timeline(data))
+                    cursor_cycled = bool(next_cursor and next_cursor in seen_cursors and not empty_after_end)
+                    if cursor_cycled:
+                        wire["repeatedCursor"] = True
+                    else:
+                        if next_cursor:
+                            seen_cursors.add(next_cursor)
+                        if len(rows) > old_count or next_cursor and next_cursor != cursor:
+                            last_progress = time.time()
+                        cursor = next_cursor
                     if file and cursor and time.monotonic() - last_write >= CHECKPOINT_INTERVAL:
                         write_checkpoint(file, progress())
                         last_write = time.monotonic()
-                    empty_after_end = end_seen and len(rows) == old_count and bool(members or cursor or has_timeline(data))
-                    if empty_after_end or end_seen and not cursor:
-                        # Handle duplicate pages even if the client yields their raw response.
+                    if cursor_cycled or empty_after_end or end_seen and not cursor:
+                        # Handle duplicate pages or cursor loops (e.g. A->B->A) even if the client yields them.
                         break
                     if cursor and budget_exhausted():
                         retry = DAILY_BUDGET_REACHED
@@ -385,10 +424,11 @@ async def scan_direction(
             if terminal or not observed or wire["filteredTail"] < 3 or wire["repeatedCursor"] or wire["lastHasErrors"]:
                 break
             next_cursor = api.relationship_cursor
-            if attempt == MAX_EMPTY_TAIL_RESUMES or not next_cursor or next_cursor == cursor or next_cursor in starts:
+            if attempt == MAX_EMPTY_TAIL_RESUMES or not next_cursor or next_cursor == cursor or next_cursor in starts or next_cursor in seen_cursors:
                 break
             # The library stops after three filtered pages even when X advances the cursor.
             starts.add(next_cursor)
+            seen_cursors.add(next_cursor)
             cursor = next_cursor
             last_progress = time.time()
             wire["emptyTailResumes"] = attempt + 1
@@ -402,16 +442,16 @@ async def scan_direction(
                 expected = refreshed.followersCount if kind == "followers" else refreshed.friendsCount
                 has_more = wire["lastHasCursor"] if wire["responses"] else bool(cursor)
                 valid_tail = not observed or wire["lastHasTimeline"]
-                finished = terminal or (diagnostics["pages"] > 0 and not has_more and valid_tail)
+                finished = (terminal or (diagnostics["pages"] > 0 and not has_more and valid_tail)) and not wire["repeatedCursor"]
                 # An empty response paired with a known zero is meaningful only when its shape is valid.
-                finished = finished or (expected == 0 and not rows and not has_more and valid_tail)
-                reason = "explicit_end" if terminal else "end_of_list" if finished else "cursor_unconfirmed"
-                if not finished and wire["responses"]:
+                finished = finished or (expected == 0 and not rows and not has_more and valid_tail and not wire["repeatedCursor"])
+                reason = "explicit_end" if terminal and not wire["repeatedCursor"] else "end_of_list" if finished else "cursor_unconfirmed"
+                if not finished:
                     if wire["repeatedCursor"]:
                         reason = "cursor_repeated"
-                    elif wire["filteredTail"] >= 3 and has_more:
+                    elif wire["responses"] and wire["filteredTail"] >= 3 and has_more:
                         reason = "empty_pages_with_cursor"
-                    elif wire["filteredTail"] and not has_more:
+                    elif wire["responses"] and wire["filteredTail"] and not has_more:
                         reason = "cursorless_filtered_response"
             else:
                 reason = "profile_unconfirmed"
@@ -434,6 +474,7 @@ async def scan_direction(
             api.relationship_wire = None
             api.relationship_cursor = None
             api.relationship_seen = None
+            api.relationship_cursors = None
 
     checkpoint = progress()
     if retry and file and cursor:

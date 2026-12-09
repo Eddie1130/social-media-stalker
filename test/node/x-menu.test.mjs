@@ -209,3 +209,14 @@ test('X menu waiting, list paging and expired buttons remain isolated from IG ac
   applyUpdate(s, callback(17, 100, 'x:menu'), 2800);
   assert.equal(s.users['100'].waiting, undefined);
 });
+
+test('X link extraction strips trailing Chinese punctuation without corrupting status URLs', t => {
+  const { settings: s } = fixture(t);
+  applyUpdate(s, message(1, 100, '看看這個 https://x.com/alice/status/123，超讚！還有「https://x.com/bob/status/456」'), 2000);
+  const requests = Object.values(s.xRequests || {});
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests.map(r => r.url).sort(), [
+    'https://x.com/alice/status/123',
+    'https://x.com/bob/status/456',
+  ]);
+});

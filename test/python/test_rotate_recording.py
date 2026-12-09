@@ -90,9 +90,9 @@ class RotateRecordingTests(unittest.TestCase):
 
             backup = source.with_name('.clip.orig.mp4')
             self.assertEqual(source.read_bytes(), b'original')
-            self.assertEqual(backup.read_bytes(), b'original')
+            self.assertFalse(backup.exists())
             self.assertEqual(existing.read_bytes(), b'existing')
-            self.assertCountEqual(Path(temp).iterdir(), [source, backup, existing])
+            self.assertCountEqual(Path(temp).iterdir(), [source, existing])
 
     def test_failed_force_replacement_preserves_previous_backup(self):
         with tempfile.TemporaryDirectory() as temp:

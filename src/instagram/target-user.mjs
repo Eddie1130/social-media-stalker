@@ -29,14 +29,16 @@ export async function ensureTargetUserId(env = process.env, log = () => {}, brow
       waitUntil: 'domcontentloaded', timeout: 45000,
     });
     const pathname = new URL(page.url()).pathname;
-    if (/^\/(?:accounts\/login|challenge|checkpoint)(?:\/|$)/i.test(pathname)) throw Error('TARGET_SESSION_INVALID');
+    if (/^\/(?:challenge|checkpoint)(?:\/|$)/i.test(pathname)) throw Error('TARGET_SESSION_INVALID_CHECKPOINT_REQUIRED');
+    if (/^\/accounts\/login(?:\/|$)/i.test(pathname)) throw Error('TARGET_SESSION_INVALID');
     if (response?.status() !== 200) throw Error(`TARGET_BOOTSTRAP_HTTP_${response?.status() ?? 'ERROR'}`);
     if (pathname !== '/accounts/edit/') throw Error('TARGET_BOOTSTRAP_UNEXPECTED_REDIRECT');
     const profile = await page.goto(`https://www.instagram.com/${username}/`, {
       waitUntil: 'domcontentloaded', timeout: 45000,
     });
     const profilePath = new URL(page.url()).pathname;
-    if (/^\/(?:accounts\/login|challenge|checkpoint)(?:\/|$)/i.test(profilePath)) throw Error('TARGET_SESSION_INVALID');
+    if (/^\/(?:challenge|checkpoint)(?:\/|$)/i.test(profilePath)) throw Error('TARGET_SESSION_INVALID_CHECKPOINT_REQUIRED');
+    if (/^\/accounts\/login(?:\/|$)/i.test(profilePath)) throw Error('TARGET_SESSION_INVALID');
     if (profile?.status() !== 200) throw Error(`TARGET_LOOKUP_HTTP_${profile?.status() ?? 'ERROR'}`);
     if (profilePath.toLowerCase() !== `/${username.toLowerCase()}/`) throw Error('TARGET_LOOKUP_UNEXPECTED_REDIRECT');
     // External scripts stay blocked. Parse embedded JSON without evaluating its contents.
@@ -104,7 +106,8 @@ export async function ensureAuthenticated(log = () => {}, browser = chromium) {
     const page = context.pages()[0] ?? await context.newPage();
     const response = await page.goto('https://www.instagram.com/accounts/edit/', { waitUntil: 'domcontentloaded', timeout: 45000 });
     const pathname = new URL(page.url()).pathname;
-    if (/^\/(?:accounts\/login|challenge|checkpoint)(?:\/|$)/i.test(pathname)) throw Error('TARGET_SESSION_INVALID');
+    if (/^\/(?:challenge|checkpoint)(?:\/|$)/i.test(pathname)) throw Error('TARGET_SESSION_INVALID_CHECKPOINT_REQUIRED');
+    if (/^\/accounts\/login(?:\/|$)/i.test(pathname)) throw Error('TARGET_SESSION_INVALID');
     if (response?.status() !== 200 || pathname !== '/accounts/edit/' || guard.blockedReadReceipt) throw Error('TARGET_SESSION_PROBE_FAILED');
   } catch (error) {
     failure = /^TARGET_[A-Z0-9_]+$/.test(error.message) ? error : Error('TARGET_SESSION_PROBE_FAILED');

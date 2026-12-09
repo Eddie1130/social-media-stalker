@@ -3,7 +3,7 @@ import { ensureTargetUserId } from './target-user.mjs';
 export { configuredTargets } from './target-config.mjs';
 
 export function checkpointResponse({ status, text }) {
-  if (status !== 400) return false;
+  if (![200, 400, 403].includes(status) || typeof text !== 'string') return false;
   try {
     return JSON.parse(text.replace(/^\s*for\s*\(\s*;\s*;\s*\)\s*;\s*/, ''))?.message === 'checkpoint_required';
   } catch {
@@ -12,7 +12,7 @@ export function checkpointResponse({ status, text }) {
 }
 
 export function checkpointRequired(error) {
-  return /^(?:CATALOG_)?SESSION_INVALID_CHECKPOINT_REQUIRED(?:$|:http=400:exit=(?:-?\d+|null)$)/.test(error?.message || '');
+  return /^(?:(?:CATALOG|TARGET|MANUAL)_)?SESSION_INVALID_CHECKPOINT_REQUIRED(?:$|:http=\d{3}:exit=(?:-?\d+|null)$|:exit=(?:-?\d+|null)$)/.test(error?.message || '');
 }
 
 export function sessionInvalid(error) {

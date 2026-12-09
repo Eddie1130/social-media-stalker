@@ -1,8 +1,10 @@
 """Normal interactive Chromium login, independent of the automated reader."""
 
+from contextlib import suppress
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import threading
 
@@ -39,12 +41,12 @@ def main():
 
     lease = ProfileLease(profile)
     try:
-        run_login(profile, cookies())
+        run_login(profile, cookies(), lease=lease)
     finally:
         lease.close()
 
 
-def run_login(profile, cookie_map):
+def run_login(profile, cookie_map, lease=None):
     from playwright.sync_api import sync_playwright
 
     prepare_profile(profile, cookie_map)
@@ -60,24 +62,43 @@ def run_login(profile, cookie_map):
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+    hostname = socket.gethostname()
+    owned_singletons = {}
+
+    def record_links():
+        nonlocal owned_singletons
+        if lease is not None:
+            links = lease.chromium_links(process, hostname)
+            if links:
+                owned_singletons = links
+
     try:
         if stop.wait(1) or process.poll() is not None:
+            record_links()
             if process.poll() not in (None, 0):
                 raise RuntimeError("TIKTOK_LOGIN_BROWSER_START_FAILED")
         else:
+            record_links()
             print("TIKTOK_LOGIN_READY", flush=True)
         while process.poll() is None and not stop.wait(1):
-            pass
+            if not owned_singletons:
+                record_links()
         if not stop.is_set() and process.returncode not in (None, 0):
             raise RuntimeError("TIKTOK_LOGIN_BROWSER_EXIT_FAILED")
     finally:
+        record_links()
         if process.poll() is None:
-            os.killpg(process.pid, signal.SIGTERM)
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
             try:
                 process.wait(timeout=15)
             except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=5)
+        if lease is not None and owned_singletons:
+            lease.clear_chromium_links(process, owned_singletons)
 
 
 if __name__ == "__main__":

@@ -52,10 +52,13 @@ def safe_open(root, relative):
         result = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     finally:
         os.close(fd)
-    if not stat.S_ISREG(os.fstat(result).st_mode):
+    try:
+        if not stat.S_ISREG(os.fstat(result).st_mode):
+            raise ValueError("UNSAFE_PATH")
+        return os.fdopen(result, "rb")
+    except BaseException:
         os.close(result)
-        raise ValueError("UNSAFE_PATH")
-    return os.fdopen(result, "rb")
+        raise
 
 
 def read_json(root, relative, fallback=None):
@@ -173,8 +176,10 @@ class Snapshot:
 
     def add(self, relative, expected=False):
         relative = str(relative)
+        if expected and relative in self.files:
+            return relative
         normalized = unicodedata.normalize("NFC", relative)
-        if expected and relative not in self.files:
+        if expected:
             matches = [name for name in self._noncanonical_paths.get(normalized, ()) if name in self.files]
             if normalized in self.files:
                 matches.append(normalized)
@@ -190,7 +195,14 @@ class Snapshot:
             and not (self.platform == "x" and re.search(r"/posts/\d+\.txt$", relative))
         ):
             return
-        if any(part.startswith(".") or ".part" in part or part in {"manual", "media"} and self.platform == "tt" for part in PurePosixPath(relative).parts):
+        if any(
+            part.startswith(".")
+            or part == "@eaDir"
+            or part.startswith("SYNOFILE_THUMB")
+            or ".part" in part
+            or part in {"manual", "media"} and self.platform == "tt"
+            for part in PurePosixPath(relative).parts
+        ):
             return
         try:
             with safe_open(self.root, relative) as stream:
@@ -216,7 +228,14 @@ class Snapshot:
             if folder.resolve() != folder.absolute():
                 raise ValueError("UNSAFE_DIRECTORY")
             for entry in sorted(folder.iterdir()):
-                if entry.name.startswith(".") or ".part" in entry.name or entry.name.endswith("_parts") or entry.name.endswith("_flv.mp4"):
+                if (
+                    entry.name.startswith(".")
+                    or entry.name == "@eaDir"
+                    or entry.name.startswith("SYNOFILE_THUMB")
+                    or ".part" in entry.name
+                    or entry.name.endswith("_parts")
+                    or entry.name.endswith("_flv.mp4")
+                ):
                     continue
                 if entry.is_symlink():
                     self.missing.append(str(entry.relative_to(self.root)))
@@ -255,7 +274,9 @@ class Snapshot:
                 relative = self.add(relative, True) or relative
                 code = asset.get("code")
                 if asset.get("kind") == "highlight":
-                    url = f"https://www.instagram.com/stories/highlights/{asset['parent']}/"
+                    parent = str(asset.get("parent") or "")
+                    highlight_id = parent.removeprefix("highlight:")
+                    url = f"https://www.instagram.com/stories/highlights/{highlight_id}/" if re.fullmatch(r"[A-Za-z0-9_-]+", highlight_id) else None
                 elif asset.get("kind") == "avatar":
                     url = f"https://www.instagram.com/{self.name}/"
                 elif code and re.fullmatch(r"[A-Za-z0-9_-]+", code):
@@ -328,9 +349,20 @@ class Snapshot:
     def tiktok(self):
         folders = {self.name}
         db_file = self.state / "tiktok/catalog/catalog.sqlite"
+        for candidate in (
+            self.state / "tiktok",
+            self.state / "tiktok/catalog",
+            db_file,
+            db_file.with_name(db_file.name + "-wal"),
+            db_file.with_name(db_file.name + "-shm"),
+        ):
+            if candidate.is_symlink():
+                raise ValueError("UNSAFE_PATH")
         if not db_file.exists() and db_file.with_suffix(".required").exists():
             raise ValueError("ARCHIVE_HISTORY_MISSING")
         if db_file.exists():
+            if db_file.resolve() != db_file.absolute() or not db_file.is_file():
+                raise ValueError("UNSAFE_PATH")
             ready = []
             with closing(sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True, timeout=15.0)) as db:
                 db.execute("PRAGMA busy_timeout=15000")
@@ -368,8 +400,13 @@ class Snapshot:
         # A final MP4 can exist while finalization/splitting is still in progress.
         for subdir in ("captures", "processing"):
             folder = self.state / "tiktok" / subdir
+            if not folder.is_dir() or folder.is_symlink():
+                continue
             for file in folder.glob("*.json"):
-                job = read_json(self.state, str(file.relative_to(self.state)))
+                try:
+                    job = read_json(self.state, str(file.relative_to(self.state)))
+                except FileNotFoundError:
+                    continue
                 if job.get("username") == self.name:
                     for key in ("source", "dest"):
                         value = job.get(key, "")

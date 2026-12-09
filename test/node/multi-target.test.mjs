@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { configuredTargets, resolveTarget, sessionInvalid, aggregateHealth, targetIssueKey } from '../../src/instagram/targets.mjs';
-import { main } from '../../src/instagram/watch-media.mjs';
-import { accountArchiveRoot } from '../../src/instagram/archive-layout.mjs';
+import { main, createTargetWatcher } from '../../src/instagram/watch-media.mjs';
+import { accountArchiveRoot, LAYOUT_LOCK_STALE_MS, migrateInstagramLayout } from '../../src/instagram/archive-layout.mjs';
 import { CatalogWatcher } from '../../src/instagram/catalog-watch.mjs';
 import { Issues, eventIssue } from '../../src/shared/error-monitor.mjs';
 
@@ -447,4 +447,80 @@ test('archive backlog runs between Instagram polls without repeated discovery', 
  assert.ok(now-started<30000,'backlog must not wait for the five-minute poll');
  assert.equal(fetches,1,'archive-only cycles must not fetch Stories again');
  assert.equal(queries,1,'archive-only cycles must not query catalog again');
+});
+
+test('target resolution checkpoint error triggers blockCheckpoint and corrupt checkpoint file fails closed without crashing', async t => {
+  const f = fixture(t), calls = [];
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => ({ ok: true }) }));
+  await main({
+    env: { ...env, IG_EXTERNAL_ERROR_MONITOR: '1' }, args: ['--once'], dir: f.state,
+    resolve: async () => { throw Error('TARGET_SESSION_INVALID_CHECKPOINT_REQUIRED'); },
+    fetcher: fakeFetch(calls), sleepImpl: async () => {},
+  });
+  assert.equal(calls.length, 0);
+  assert.equal(fs.existsSync(path.join(f.state, 'instagram-checkpoint.json')), true);
+  assert.equal(process.exitCode, 1);
+
+  // Corrupt checkpoint JSON must fail closed (stay paused) without throwing SyntaxError crash loop.
+  fs.writeFileSync(path.join(f.state, 'instagram-checkpoint.json'), '{broken-json');
+  process.exitCode = 0;
+  await main({
+    env: { ...env, IG_EXTERNAL_ERROR_MONITOR: '1' }, args: ['--once'], dir: f.state,
+    resolve: async () => assert.fail('must not resolve while checkpoint file is corrupt'),
+    fetcher: fakeFetch(calls), sleepImpl: async () => {},
+  });
+  assert.equal(calls.length, 0);
+  assert.equal(process.exitCode, 1);
+  process.exitCode = 0;
+});
+
+test('stale layout lock older than LAYOUT_LOCK_STALE_MS is automatically reclaimed while fresh lock still blocks', t => {
+  const f = fixture(t);
+  const lock = path.join(f.state, '.instagram-layout.lock');
+  fs.mkdirSync(lock);
+  fs.mkdirSync(path.join(f.root, 'manual'));
+  assert.throws(() => migrateInstagramLayout(f.root, f.state), /ARCHIVE_LAYOUT_LOCKED/);
+  const staleAt = new Date(Date.now() - LAYOUT_LOCK_STALE_MS - 60_000);
+  fs.utimesSync(lock, staleAt, staleAt);
+  migrateInstagramLayout(f.root, f.state);
+  assert.equal(fs.existsSync(path.join(f.root, 'instagram/manual')), true);
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test('subscriptionPolicy merges subscriptions across notifications aliases', async t => {
+  const { initializeSettings, settingsFile } = await import('../../src/telegram/telegram-settings.mjs');
+  const { atomic } = await import('../../src/shared/error-monitor.mjs');
+  const f = fixture(t);
+  const controlDir = path.join(f.dir, 'control');
+  const s = initializeSettings({ IG_CONTROL_DIR: controlDir, TELEGRAM_CHAT_ID: '100', TELEGRAM_ALLOWED_USER_IDS: '200' }, 1000);
+  const notif = { story: { enabled: true, since: 1000 }, post: { enabled: true, since: 1000 }, highlight: { enabled: true, since: 1000 } };
+  s.users['100'].targets = {
+    alice: { generation: 'g1', joinedAt: 5000, monitorOnly: true, historyAt: 0, notifications: notif },
+  };
+  s.users['200'].targets = {
+    '101': { generation: 'g2', joinedAt: 2000, monitorOnly: true, historyAt: 9000, archivedHistory: { default: true }, notifications: notif },
+  };
+  atomic(settingsFile({ IG_CONTROL_DIR: controlDir }), s);
+  let observedPolicy;
+  t.mock.method(CatalogWatcher.prototype, 'check', async function () {
+    observedPolicy = this.subscriptionPolicy();
+  });
+  t.mock.method(CatalogWatcher.prototype, 'deliver', async () => true);
+  const watcher = createTargetWatcher({
+    target: '101', username: 'alice', dir: f.state, root: f.root, interval: 300,
+    control: { stopping: false, signal: new AbortController().signal, onChild: () => {} },
+    telegram: async () => {},
+    env: { IG_CONTROL_DIR: controlDir, IG_CATALOG_ENABLED: '1' },
+    notifications: {
+      aliases: () => ['alice', '101'],
+      stories: () => {},
+      media: async () => {},
+    },
+    fetcher: async (_s, _c, _t, e) => {
+      fs.writeFileSync(e.IG_STORY_RESULT_FILE, JSON.stringify({ version: 1, targetUserId: '101', storyCount: 0, stories: [], skippedIds: [] }));
+      return { targetUserId: '101', storyCount: 0, stories: [], guard: { blockedReadReceipt: 0 } };
+    },
+  });
+  await watcher.cycle();
+  assert.deepEqual(observedPolicy, { cutoff: 2000, historyAt: 9000, previouslyArchived: true });
 });

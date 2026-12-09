@@ -12,19 +12,32 @@ import secrets
 import shutil
 import signal
 import sqlite3
+import stat
 import threading
 import time
 from urllib.parse import urlsplit
 import zipfile
 
-from .snapshot import MAPS, Snapshot, generation, read_json, safe_open, valid_name
+from .snapshot import Snapshot, generation, read_json, safe_open
 
 TTL = 24 * 3600
+RETENTION = 7 * TTL
 RESERVE = 1024**3
 ACTIVE = {"queued", "building"}
+TERMINAL = {"expired", "cancelled", "failed"}
 HEARTBEAT_INTERVAL = 15
 PROGRESS_INTERVAL = 10
+MAX_RANGE_HEADER = 128
+REQUEST_TIMEOUT = 30
 X_ALT_VERSION = 1
+
+
+def fsync_dir(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def atomic(file, value):
@@ -34,16 +47,14 @@ def atomic(file, value):
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, file)
-    fd = os.open(file.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    fsync_dir(file.parent)
 
 
 def byte_range(value, size):
     if value is None:
         return 0, size - 1, False
+    if not isinstance(value, str) or len(value) > MAX_RANGE_HEADER or "," in value or size <= 0:
+        raise ValueError("INVALID_RANGE")
     match = re.fullmatch(r"bytes=(\d*)-(\d*)", value)
     if not match or not any(match.groups()):
         raise ValueError("INVALID_RANGE")
@@ -79,6 +90,8 @@ class ExportService:
         self.worker = None
         self._persisted = {}
         self._last_heartbeat = None
+        self._settings_cache = None
+        self._cleaned_zips = set()
         file = self.dir / "state.json"
         if (self.dir / "state.required").exists() and not file.exists():
             raise ValueError("EXPORT_HISTORY_MISSING")
@@ -97,9 +110,38 @@ class ExportService:
         (self.dir / "state.required").touch(mode=0o600, exist_ok=True)
 
     def settings(self):
-        value = read_json(self.control, "settings.json")
+        path = self.control / "settings.json"
+        try:
+            info = os.lstat(path)
+        except OSError:
+            info = None
+        if info is not None and stat.S_ISREG(info.st_mode):
+            stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+            with self.guard:
+                cached = self._settings_cache
+                if cached is not None and cached[0] == stamp:
+                    return cached[1]
+        try:
+            with safe_open(self.control, "settings.json") as stream:
+                finfo = os.fstat(stream.fileno())
+                value = json.load(stream)
+        except FileNotFoundError:
+            with self.guard:
+                self._settings_cache = None
+            if (self.control / "settings.json.required").exists():
+                raise ValueError("ARCHIVE_HISTORY_MISSING") from None
+            raise
+        except Exception:
+            with self.guard:
+                self._settings_cache = None
+            raise
         if value.get("version") != 1 or value.get("ownerId") not in value.get("allowedIds", []) or not isinstance(value.get("users"), dict):
+            with self.guard:
+                self._settings_cache = None
             raise ValueError("EXPORT_SETTINGS_INVALID")
+        stamp = (finfo.st_dev, finfo.st_ino, finfo.st_mtime_ns, finfo.st_ctime_ns, finfo.st_size)
+        with self.guard:
+            self._settings_cache = (stamp, value)
         return value
 
     def persist(self):
@@ -134,10 +176,11 @@ class ExportService:
         grant = {"platform": job["platform"], "name": job["name"], "generation": waiter["generation"], "expires": job["expires"]}
         self.report(uid, text, self.buttons(job["platform"], job["name"]), request, grant, waiter.get("messageId"))
 
-    def preview(self, command, settings):
+    def preview(self, command, settings, snapshot=None):
         uid, platform, name = command["userId"], command["platform"], command["name"]
         gen = generation(settings, uid, platform, name)
-        snapshot = Snapshot(self.root, self.watch, platform, name).collect()
+        if snapshot is None:
+            snapshot = Snapshot(self.root, self.watch, platform, name).collect()
         identity = secrets.token_hex(8)
         self.state["previews"][identity] = {"userId": uid, "platform": platform, "name": name, "generation": gen, "expires": self.clock() + 600}
         text = f"匯出 {platform.upper()} @{name} 的全部自動封存\n目前可讀檔案：{len(snapshot['files'])}；估算 {snapshot['bytes'] / 1024**3:.2f} GiB\n已知缺失：{len(snapshot['missing'])} 項\n包含已有說明、來源清單；TikTok 包含已完成 LIVE。\n實際快照於開始打包時建立；有效 ZIP 會重用且不延長期限。\n確認後排隊，完成後下載連結有效 24 小時。"
@@ -209,18 +252,6 @@ class ExportService:
         if action == "confirm":
             self.confirm(command, settings)
             return
-        if action == "owner":
-            if uid != settings["ownerId"]:
-                raise ValueError("FORBIDDEN")
-            names = self.accounts(command["platform"], settings)
-            page = min(max(command.get("page", 0), 0), max(0, (len(names) - 1) // 8))
-            rows = [[{"text": "@" + name, "callback_data": f"ex:preview:{command['platform']}:{name}"}] for name in names[page * 8:page * 8 + 8]]
-            if page:
-                rows.append([{"text": "上一頁", "callback_data": f"ex:owner:{command['platform']}:{page - 1}"}])
-            if (page + 1) * 8 < len(names):
-                rows.append([{"text": "下一頁", "callback_data": f"ex:owner:{command['platform']}:{page + 1}"}])
-            self.report(uid, "管理員：選擇要匯出的帳號" if names else "尚無已知封存帳號。", rows, command["id"])
-            return
         platform, name = command["platform"], command["name"]
         if not generation(settings, uid, platform, name):
             raise ValueError("FORBIDDEN")
@@ -247,42 +278,61 @@ class ExportService:
                 text = self.progress_text(job) if job and job["status"] in ACTIVE else f"{platform.upper()} @{name}：{text}"
                 self.report(uid, text, self.buttons(platform, name), command["id"])
 
-    def accounts(self, platform, settings):
-        names = set()
-        for user in settings["users"].values():
-            names.update(user.get(MAPS[platform], {}))
-        base = self.root / {"ig": "instagram", "x": "x", "tt": "tiktok"}[platform]
-        if base.is_dir() and not base.is_symlink():
-            names.update(entry.name for entry in base.iterdir() if entry.is_dir() and not entry.is_symlink() and entry.name != "manual")
-        if platform == "ig":
-            names.update(t["username"] for t in read_json(self.watch, "health.json", {}).get("targets", []) if t.get("username"))
-        return sorted(name for name in names if valid_name(platform, name))
-
     def tick(self):
         settings = self.settings()  # Fail closed if settings cannot be read.
+        pending = []
         with self.guard:
+            now = self.clock()
             for key in settings.get("exportReceipts", {}):
                 self.state["reports"].pop(key, None)
-            for job in self.state["jobs"].values():
+            for job_id, job in list(self.state["jobs"].items()):
                 job["waiters"] = {uid: waiter for uid, waiter in job["waiters"].items() if generation(settings, uid, job["platform"], job["name"]) == waiter["generation"]}
                 if job["status"] == "queued" and not job["waiters"]:
                     job["status"] = "cancelled"
-                if job["status"] == "ready" and job["expires"] <= self.clock():
+                if job["status"] == "ready" and job["expires"] <= now:
                     job["status"] = "expired"
-                if job["status"] in {"expired", "cancelled", "failed"} and not self.downloads.get(job["id"]):
-                    (self.dir / (job["id"] + ".zip")).unlink(missing_ok=True)
+                if job["status"] in TERMINAL and not self.downloads.get(job_id):
+                    if job_id not in self._cleaned_zips:
+                        (self.dir / (job_id + ".zip")).unlink(missing_ok=True)
+                        self._cleaned_zips.add(job_id)
+                    if now - job.get("expires", job.get("at", now)) > RETENTION:
+                        self.state["jobs"].pop(job_id, None)
+                        self._cleaned_zips.discard(job_id)
             for command in settings.get("exportRequests", {}).values():
                 identity = command.get("id", "")
                 if identity in self.state["processed"]:
                     continue
                 if not re.fullmatch(r"\d{1,20}-\d{1,16}", identity) or not identity.startswith(str(command.get("userId")) + "-"):
                     raise ValueError("EXPORT_INVALID_COMMAND")
+                pending.append((identity, command))
+        for identity, command in pending:
+            snapshot = None
+            preflight_error = None
+            if command.get("action") == "preview":
+                uid = command.get("userId")
+                if uid in settings["allowedIds"]:
+                    try:
+                        platform, name = command["platform"], command["name"]
+                        if not generation(settings, uid, platform, name):
+                            raise ValueError("FORBIDDEN")
+                        snapshot = Snapshot(self.root, self.watch, platform, name).collect()
+                    except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+                        preflight_error = error
+            with self.guard:
+                if identity in self.state["processed"]:
+                    continue
                 try:
-                    self.command(command, settings)
+                    if preflight_error is not None:
+                        raise preflight_error
+                    if command.get("action") == "preview" and snapshot is not None:
+                        self.preview(command, settings, snapshot=snapshot)
+                    else:
+                        self.command(command, settings)
                 except (OSError, ValueError, KeyError, sqlite3.Error) as error:
                     reasons = {"FORBIDDEN": "目前沒有此帳號的匯出權限。", "PREVIEW_EXPIRED": "確認畫面已過期或權限已變更，請重新開啟匯出。", "ONE_PENDING_REQUEST": "每人最多一個未完成申請，請先等待或取消原本的匯出。", "ACCOUNT_NOT_RESOLVED": "帳號尚未解析，請等待監控完成首次初始化。"}
                     self.report(command["userId"], reasons.get(str(error), "無法讀取完整封存資料，請稍後再試或聯絡管理員。"), request=identity)
                 self.state["processed"][identity] = True
+        with self.guard:
             self.state["processed"] = {key: True for key in self.state["processed"] if key in settings.get("exportRequests", {})}
             self.state["previews"] = {key: value for key, value in self.state["previews"].items() if value["expires"] > self.clock()}
             for job in self.state["jobs"].values():
@@ -378,8 +428,11 @@ class ExportService:
                 os.fsync(stream.fileno())
             self.check_build(job)
             with self.guard:
-                os.replace(temporary, self.dir / (job["id"] + ".zip"))
-                job.update(status="ready", expires=self.clock() + TTL, bytes=(self.dir / (job["id"] + ".zip")).stat().st_size, missing=len(set(missing)))
+                zip_path = self.dir / (job["id"] + ".zip")
+                os.replace(temporary, zip_path)
+                fsync_dir(self.dir)
+                self._cleaned_zips.discard(job["id"])
+                job.update(status="ready", expires=self.clock() + TTL, bytes=zip_path.stat().st_size, missing=len(set(missing)))
                 if job["platform"] == "x":
                     job["xAltVersion"] = X_ALT_VERSION
                 settings = self.settings()
@@ -388,6 +441,7 @@ class ExportService:
                         self.ready(job, uid)
                 self.persist()
         except Exception as error:
+            temporary.unlink(missing_ok=True)
             with self.guard:
                 if self.stop.is_set():
                     job["status"] = "queued"
@@ -422,15 +476,23 @@ class ExportService:
                 if job:
                     break
             if job:
-                stream = safe_open(self.dir, job["id"] + ".zip")
-                self.downloads[job["id"]] = self.downloads.get(job["id"], 0) + 1
+                try:
+                    stream = safe_open(self.dir, job["id"] + ".zip")
+                except FileNotFoundError:
+                    job = None
+                else:
+                    self.downloads[job["id"]] = self.downloads.get(job["id"], 0) + 1
         try:
             yield job, stream
         finally:
             if stream:
                 stream.close()
                 with self.guard:
-                    self.downloads[job["id"]] -= 1
+                    remaining = self.downloads.get(job["id"], 0) - 1
+                    if remaining > 0:
+                        self.downloads[job["id"]] = remaining
+                    else:
+                        self.downloads.pop(job["id"], None)
 
 
 class DownloadServer(ThreadingHTTPServer):
@@ -440,6 +502,11 @@ class DownloadServer(ThreadingHTTPServer):
         self.service = service
         self.slots = threading.BoundedSemaphore(8)
         super().__init__(address, Handler)
+
+    def get_request(self):
+        request, client_address = super().get_request()
+        request.settimeout(REQUEST_TIMEOUT)
+        return request, client_address
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
@@ -488,7 +555,11 @@ class Handler(BaseHTTPRequestHandler):
                 size = os.fstat(stream.fileno()).st_size
                 # A stable validator allows download managers to resume one snapshot.
                 etag = '"' + job["id"] + '"'
-                requested_range = self.headers.get("Range") if self.headers.get("If-Range", etag) == etag else None
+                range_headers = self.headers.get_all("Range") or []
+                if len(range_headers) > 1:
+                    requested_range = ",".join(range_headers)
+                else:
+                    requested_range = range_headers[0] if range_headers and self.headers.get("If-Range", etag) == etag else None
                 try:
                     start, end, partial = byte_range(requested_range, size)
                 except ValueError:

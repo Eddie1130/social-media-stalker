@@ -94,9 +94,13 @@ test('X upload groups use shared uploader and preserve group acknowledgements', 
   await delivery.drain(f.client); assert.equal(f.calls.length, 2);
 });
 
-test('X invalid event or damaged delivery history fails closed', async t => {
+test('X invalid event is isolated without delivery and damaged delivery history fails closed', async t => {
   const f = fixture(t); f.publish({...f.event, username:'../escape'});
-  await assert.rejects(f.delivery().drain(f.client), /X_EVENT_INVALID/);
+  const logs = [];
+  const delivery = new XDelivery({ root: f.root, dir: f.dir, stateDir: f.stateDir, settings: () => f.settings, log: (e, d) => logs.push({ e, d }) });
+  assert.equal(await delivery.drain(f.client), false);
+  assert.equal(f.calls.length, 0);
+  assert.ok(logs.some(entry => entry.e === 'X_EVENT_INVALID'));
   fs.mkdirSync(f.dir,{recursive:true}); fs.writeFileSync(path.join(f.dir,'x-delivery.json'), '{}');
   assert.throws(() => f.delivery(), /X_DELIVERY_HISTORY_INVALID/);
 });
@@ -258,13 +262,14 @@ test('manual link sends the full text when the local media cannot be uploaded', 
   assert.deepEqual(f.calls.map(c=>c.method),['sendMessage','sendMessage']);assert.match(f.calls[0].body.text,/hello/);assert.match(f.calls[1].body.text,/X_FILE_INCOMPLETE/);
 });
 
-test('X delivery refuses missing required receipt history and symlink events', async t => {
+test('X delivery refuses missing required receipt history and isolates symlink events without delivery', async t => {
   const f = fixture(t);f.delivery();fs.unlinkSync(path.join(f.dir,'x-delivery.json'));
   assert.throws(()=>f.delivery(),/X_DELIVERY_HISTORY_MISSING/);
   fs.rmSync(path.join(f.dir,'x-delivery.json.required'));
   f.publish();const eventFile=path.join(f.stateDir,'x/events',fs.readdirSync(path.join(f.stateDir,'x/events'))[0]);
   const outside=path.join(f.root,'outside.json');fs.renameSync(eventFile,outside);fs.symlinkSync(outside,eventFile);
-  await assert.rejects(f.delivery().drain(f.client),/X_EVENT_INVALID/);
+  assert.equal(await f.delivery().drain(f.client), false);
+  assert.equal(f.calls.length, 0);
 });
 
 test('X text chunks preserve emoji surrogate pairs',()=>{
@@ -291,7 +296,8 @@ test('manual X events upload from the new manual directory with existing receipt
 test('automatic X events cannot read a manual directory or another account directory', async t => {
   for (const relativePath of ['x/manual/alice/media/123_01.jpg','x/manual/bob/media/123_01.jpg','x/bob/media/123_01.jpg']) {
     const f=fixture(t);f.event.result.files=[{relativePath,bytes:16,mediaType:1}];f.publish();
-    await assert.rejects(f.delivery().drain(f.client),/X_EVENT_INVALID/);
+    assert.equal(await f.delivery().drain(f.client), false);
+    assert.equal(f.calls.length, 0);
   }
 });
 
@@ -369,4 +375,60 @@ test('X quote notifications preserve original text in older queued events', asyn
   f.publish();
   assert.equal(await f.delivery().drain(f.client), true);
   assert.match(f.calls[0].body.text, /Quote\n@bob\n\[X\/twitter Post\]\noriginal$/);
+});
+
+test('X drain isolates corrupt event files while delivering healthy posts', async t => {
+  const f = fixture(t);
+  f.event.recipients = f.event.recipients.slice(0, 1);
+  // Corrupt JSON file + invalid event schema alongside one valid post
+  fs.writeFileSync(path.join(f.stateDir, 'x/events', 'a'.repeat(64) + '.json'), '{corrupt');
+  f.publish({ ...f.event, id: 'bad-event', username: '../escape' });
+  f.publish({ ...f.event, id: 'good-event' });
+  const logs = [];
+  const delivery = new XDelivery({ root: f.root, dir: f.dir, stateDir: f.stateDir, settings: () => f.settings, log: (e, d) => logs.push({ e, d }) });
+  assert.equal(await delivery.drain(f.client), false);
+  assert.equal(f.calls.length, 1);
+  assert.match(f.calls[0].body.text, /hello/);
+  assert.equal(logs.filter(l => l.e === 'X_EVENT_INVALID').length, 2);
+});
+
+test('X backed-off items do not consume drain limit quota and starve newer posts', async t => {
+  const f = fixture(t);
+  f.event.recipients = f.event.recipients.slice(0, 1);
+  const delivery = f.delivery();
+  // Create 5 older backed-off events and 2 ready newer events, drain with limit=2
+  for (let i = 1; i <= 5; i++) {
+    const id = `backed-off-${i}`;
+    f.publish({ ...f.event, id, at: 100 + i, statusId: String(100 + i), result: { ...f.event.result, contentId: String(100 + i), url: `https://x.com/alice/status/${100 + i}`, caption: `old-${i}` } });
+    const key = createHash('sha256').update(`${id}:1`).digest('hex');
+    delivery.state.receipts[key] = { nextText: 0, nextGroup: 0, failures: 1, retryAt: Date.now() + 60000 };
+  }
+  delivery.persist();
+  for (let i = 1; i <= 2; i++) {
+    const id = `ready-${i}`;
+    f.publish({ ...f.event, id, at: 500 + i, statusId: String(500 + i), result: { ...f.event.result, contentId: String(500 + i), url: `https://x.com/alice/status/${500 + i}`, caption: `ready-${i}` } });
+  }
+  assert.equal(await delivery.drain(f.client, { limit: 2 }), false);
+  assert.equal(f.calls.length, 2);
+  assert.ok(f.calls.some(c => c.body.text.includes('ready-1')));
+  assert.ok(f.calls.some(c => c.body.text.includes('ready-2')));
+});
+
+test('X upload does not leak Instagram manualCaption when captionMode is false', async t => {
+  const f = fixture(t);
+  f.event.recipients = f.event.recipients.slice(0, 1);
+  const image = Buffer.alloc(16);
+  image.set([255, 216, 255]);
+  fs.mkdirSync(path.join(f.root, 'x/alice/media'), { recursive: true });
+  fs.writeFileSync(path.join(f.root, 'x/alice/media/123_01.jpg'), image);
+  f.event.result.files = [{ relativePath: 'x/alice/media/123_01.jpg', bytes: 16, mediaType: 1 }];
+  f.publish();
+  const delivery = f.delivery();
+  const key = createHash('sha256').update(`${f.event.id}:1`).digest('hex');
+  delivery.state.receipts[key] = { nextText: 1, nextGroup: 0, failures: 0, captionMode: false };
+  delivery.persist();
+  await delivery.drain(f.client);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].method, 'sendPhoto');
+  assert.equal(f.calls[0].body.caption, undefined);
 });

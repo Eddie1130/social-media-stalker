@@ -9,13 +9,41 @@ function directory(file) {
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw Error('ARCHIVE_LAYOUT_UNSAFE_DIRECTORY');
 }
 
+export const LAYOUT_LOCK_STALE_MS = 10 * 60 * 1000;
+
 // The state directory is shared by workers; serialize all layout updates.
-// A lock left by a terminated process must be removed only after stopping all writers.
-function withLayoutLock(stateDir, action) {
+// A lock older than LAYOUT_LOCK_STALE_MS (e.g. left after SIGKILL) is reclaimed automatically.
+function withLayoutLock(stateDir, action, { staleMs = LAYOUT_LOCK_STALE_MS, now = Date.now } = {}) {
   const lock = path.join(stateDir, '.instagram-layout.lock');
-  try { fs.mkdirSync(lock, { mode: 0o700 }); }
-  catch (error) { if (error.code === 'EEXIST') throw Error('ARCHIVE_LAYOUT_LOCKED'); throw error; }
-  try { return action(); } finally { fs.rmdirSync(lock); }
+  const acquire = () => fs.mkdirSync(lock, { mode: 0o700 });
+  try { acquire(); }
+  catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    let stat;
+    try { stat = fs.lstatSync(lock); }
+    catch (statErr) {
+      if (statErr.code === 'ENOENT') {
+        try { acquire(); }
+        catch (retryErr) { if (retryErr.code === 'EEXIST') throw Error('ARCHIVE_LAYOUT_LOCKED'); throw retryErr; }
+        stat = null;
+      } else throw statErr;
+    }
+    if (stat) {
+      const ageMs = now() - stat.mtimeMs;
+      if (!stat.isDirectory() || stat.isSymbolicLink() || ageMs < staleMs) {
+        throw Error('ARCHIVE_LAYOUT_LOCKED');
+      }
+      try { fs.rmdirSync(lock); }
+      catch (rmErr) { if (rmErr.code !== 'ENOENT') throw Error('ARCHIVE_LAYOUT_LOCKED'); }
+      try { acquire(); }
+      catch (retryErr) { if (retryErr.code === 'EEXIST') throw Error('ARCHIVE_LAYOUT_LOCKED'); throw retryErr; }
+    }
+  }
+  try { return action(); }
+  finally {
+    try { fs.rmdirSync(lock); }
+    catch (err) { if (err.code !== 'ENOENT') throw err; }
+  }
 }
 const folded = name => name.toLowerCase();
 function findName(directoryPath, name) {

@@ -76,7 +76,7 @@ class RegularBrowserTransport(BrowserTransport):
                 trace.mark("hydrated")
         return super().relationship_dialog_scan(kind, sec_uid, scan, **limits)
 
-    def open(self, name, cookies, manual=False):
+    def open(self, name, cookies):
         from playwright.sync_api import sync_playwright
 
         profile = Path(os.getenv("TIKTOK_CATALOG_PROFILE", "/data/catalog-profile"))
@@ -119,10 +119,12 @@ class RegularBrowserTransport(BrowserTransport):
             env={**os.environ, "DISPLAY": ":98"},
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=os.getenv("TIKTOK_BROWSER_CHILD_PROCESS") != "1",
+            start_new_session=True,
         )
         self.wait_for_cdp()
-        self.owned_singletons = self.lease.chromium_links(self.chrome, socket.gethostname())
+        links = self.lease.chromium_links(self.chrome, socket.gethostname())
+        if links:
+            self.owned_singletons = links
         self.remote = self.engine.chromium.connect_over_cdp(
             "http://127.0.0.1:9222", timeout=10000
         )
@@ -159,6 +161,11 @@ class RegularBrowserTransport(BrowserTransport):
         self.context = self.anonymous_context if anonymous else self.authenticated_context
         self.anonymous = anonymous
         # Existing popup guards must allow the replacement page during switching.
+        old_lifecycle = self.lifecycle
+        self.lifecycle = None
+        if old_lifecycle is not None:
+            with suppress(Exception):
+                old_lifecycle.detach()
         self.page = None
         self.prepare_reader_page()
         self.lifecycle = self.context.new_cdp_session(self.page)
@@ -176,13 +183,23 @@ class RegularBrowserTransport(BrowserTransport):
     def wait_for_cdp(self, timeout=60):
         """Allow disk-bound NAS startup without waiting indefinitely."""
         deadline = time.monotonic() + timeout
+        hostname = socket.gethostname()
+        lease = getattr(self, "lease", None)
         while time.monotonic() < deadline:
+            if lease and self.chrome:
+                links = lease.chromium_links(self.chrome, hostname)
+                if links:
+                    self.owned_singletons = links
             if self.chrome.poll() is not None:
                 raise RuntimeError("TIKTOK_BROWSER_START_FAILED")
             try:
                 with urllib.request.urlopen(
                     "http://127.0.0.1:9222/json/version", timeout=0.5
                 ):
+                    if lease and self.chrome:
+                        links = lease.chromium_links(self.chrome, hostname)
+                        if links:
+                            self.owned_singletons = links
                     return
             except OSError:
                 time.sleep(0.25)
@@ -233,13 +250,19 @@ class RegularBrowserTransport(BrowserTransport):
 
     def park(self):
         """Release the TikTok renderer between scheduler ticks, retaining login."""
+        old_lifecycle = getattr(self, "lifecycle", None)
+        self.lifecycle = None
+        if old_lifecycle is not None:
+            with suppress(Exception):
+                old_lifecycle.detach()
         old_page = self.page
         # Allow exactly this replacement through the popup guard.
         self.page = None
         try:
             self.page = self.context.new_page()
         finally:
-            old_page.close()
+            if old_page is not None:
+                old_page.close()
         self.lifecycle = self.context.new_cdp_session(self.page)
         self.lifecycle.send("Network.enable")
         self.lifecycle.send("Network.setBypassServiceWorker", {"bypass": True})
@@ -247,47 +270,67 @@ class RegularBrowserTransport(BrowserTransport):
         self.navigation = None
 
     def close(self):
-        if self.context:
+        lifecycle = getattr(self, "lifecycle", None)
+        if lifecycle is not None:
             with suppress(Exception):
-                self.context.close()
-        if self.remote:
+                lifecycle.detach()
+        contexts = []
+        for ctx in (
+            getattr(self, "context", None),
+            getattr(self, "anonymous_context", None),
+            getattr(self, "authenticated_context", None),
+        ):
+            if ctx is not None and ctx not in contexts:
+                contexts.append(ctx)
+        for ctx in contexts:
             with suppress(Exception):
-                self.remote.close()
-        if self.engine:
+                ctx.close()
+        remote = getattr(self, "remote", None)
+        if remote:
             with suppress(Exception):
-                self.engine.stop()
-        if self.chrome and self.chrome.poll() is None:
+                remote.close()
+        engine = getattr(self, "engine", None)
+        if engine:
+            with suppress(Exception):
+                engine.stop()
+        chrome = getattr(self, "chrome", None)
+        if chrome and chrome.poll() is None:
             with suppress(ProcessLookupError):
-                if os.getenv("TIKTOK_BROWSER_CHILD_PROCESS") == "1":
-                    self.chrome.terminate()
-                else:
-                    os.killpg(self.chrome.pid, signal.SIGTERM)
+                os.killpg(chrome.pid, signal.SIGTERM)
             try:
-                self.chrome.wait(timeout=10)
+                chrome.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 with suppress(ProcessLookupError):
-                    if os.getenv("TIKTOK_BROWSER_CHILD_PROCESS") == "1":
-                        self.chrome.kill()
-                    else:
-                        os.killpg(self.chrome.pid, signal.SIGKILL)
-                self.chrome.wait()
-        if self.display and self.display.poll() is None:
-            self.display.terminate()
+                    os.killpg(chrome.pid, signal.SIGKILL)
+                with suppress(subprocess.TimeoutExpired):
+                    chrome.wait(timeout=5)
+        display = getattr(self, "display", None)
+        if display and display.poll() is None:
+            with suppress(ProcessLookupError):
+                display.terminate()
             try:
-                self.display.wait(timeout=5)
+                display.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self.display.kill()
-                self.display.wait()
+                with suppress(ProcessLookupError):
+                    display.kill()
+                with suppress(subprocess.TimeoutExpired):
+                    display.wait(timeout=5)
         try:
-            if self.cache:
+            if getattr(self, "cache", None):
                 self.cache.cleanup()
         finally:
             self.cache = None
-            self.context = self.engine = self.lifecycle = None
-            if self.lease:
+            self.context = self.authenticated_context = self.anonymous_context = None
+            self.remote = self.engine = self.lifecycle = self.page = None
+            self.display = None
+            owned = getattr(self, "owned_singletons", None)
+            self.owned_singletons = {}
+            self.chrome = None
+            lease = getattr(self, "lease", None)
+            if lease:
                 try:
-                    if self.chrome:
-                        self.lease.clear_chromium_links(self.chrome, self.owned_singletons)
+                    if chrome and owned:
+                        lease.clear_chromium_links(chrome, owned)
                 finally:
-                    self.lease.close()
+                    lease.close()
                     self.lease = None

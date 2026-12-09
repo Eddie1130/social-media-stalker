@@ -30,6 +30,7 @@ try {
   context = await chromium.launchPersistentContext(PROFILE_DIR, {
     executablePath: CHROMIUM,
     headless: true,
+    serviceWorkers: 'block',
     viewport: {
       width: 1280,
       height: 900,

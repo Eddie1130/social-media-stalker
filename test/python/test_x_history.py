@@ -175,9 +175,10 @@ class WorkerTests(unittest.TestCase):
     def test_status_never_returns_credentials_or_usernames(self):
         import x_history_worker as worker
         db = self.root / "pool.db"
-        with sqlite3.connect(db) as conn:
+        with contextlib.closing(sqlite3.connect(db)) as conn:
             conn.execute("CREATE TABLE accounts(username TEXT, active INTEGER, locks TEXT, cookies TEXT)")
             conn.executemany("INSERT INTO accounts VALUES(?,?,?,?)", [("secret-user", 1, '{}', 'secret-cookie'), ("other", 1, '{"SearchTimeline":"2099-01-01 00:00:00"}', 'secret-cookie'), ("inactive", 0, '{}', 'secret-cookie')])
+            conn.commit()
         status = worker.pool_status(db)
         self.assertEqual({k: status[k] for k in ["total", "active", "locked", "available", "inactive"]}, {"total": 3, "active": 2, "locked": 1, "available": 1, "inactive": 1})
         self.assertNotIn("secret", json.dumps(status))
@@ -186,19 +187,38 @@ class WorkerTests(unittest.TestCase):
         import x_history_worker as worker
         db = self.root / "locked.db"
         now = datetime(2026, 11, 12, 18, 6, tzinfo=timezone.utc)
-        with sqlite3.connect(db) as conn:
+        with contextlib.closing(sqlite3.connect(db)) as conn:
             conn.execute("CREATE TABLE accounts(active INTEGER, locks TEXT)")
             conn.executemany("INSERT INTO accounts VALUES(?,?)", [
                 (1, json.dumps({"UserTweetsAndReplies": "2026-11-12 18:16:16", "SearchTimeline": "2026-11-12 18:18:00"})),
                 (1, json.dumps({"SearchTimeline": "2026-11-12 18:18:28"})),
                 (1, json.dumps({"SearchTimeline": "2026-11-12 18:18:54"})),
             ])
+            conn.commit()
         status = worker.pool_status(db, now=now)
         self.assertEqual(status["available"], 0)
         self.assertEqual(status["nextAvailableAt"], int(datetime(2026,11,12,18,18,tzinfo=timezone.utc).timestamp()*1000))
         ready = worker.pool_status(db, now=datetime(2026,11,12,18,19,tzinfo=timezone.utc))
         self.assertEqual(ready["available"], 3)
         self.assertIsNone(ready["nextAvailableAt"])
+
+    def test_pool_status_ignores_malformed_lock_values_and_supports_per_endpoint_queries(self):
+        import x_history_worker as worker
+        db = self.root / "per_endpoint.db"
+        now = datetime(2026, 11, 12, 18, 6, tzinfo=timezone.utc)
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            conn.execute("CREATE TABLE accounts(active INTEGER, locks TEXT)")
+            conn.executemany("INSERT INTO accounts VALUES(?,?)", [
+                (1, json.dumps({"SearchTimeline": "2026-11-12 18:20:00", "Followers": None, "BadKey": "not-a-timestamp"})),
+            ])
+            conn.commit()
+        overall = worker.pool_status(db, now=now)
+        self.assertEqual((overall["active"], overall["locked"], overall["available"]), (1, 1, 0))
+        followers = worker.pool_status(db, now=now, endpoint="Followers")
+        self.assertEqual((followers["active"], followers["locked"], followers["available"]), (1, 0, 1))
+        self.assertIsNone(followers["nextAvailableAt"])
+        search = worker.pool_status(db, now=now, endpoint="SearchTimeline")
+        self.assertEqual((search["active"], search["locked"], search["available"]), (1, 1, 0))
 
     def test_corrupt_pool_is_explicit_error(self):
         import x_history_worker as worker
@@ -209,15 +229,33 @@ class WorkerTests(unittest.TestCase):
 
     def test_render_only_does_not_download_and_uses_common_manifest(self):
         import extract_x_archive as extract
+        self.assertFalse(hasattr(extract, "download"))
+        self.assertEqual(
+            extract.choose_video_url({
+                "best_url": "https://video.twimg.com/ext_tw_video/1/pl/master.m3u8",
+                "variants": [
+                    {"url": "https://video.twimg.com/ext_tw_video/1/pl/master.m3u8", "content_type": "application/x-mpegURL"},
+                    {"url": "https://video.twimg.com/ext_tw_video/1/vid/720.mp4", "content_type": "video/mp4", "bitrate": 832000},
+                    {"url": "https://video.twimg.com/ext_tw_video/1/vid/1080.mp4", "content_type": "video/mp4", "bitrate": 2176000},
+                ],
+            }),
+            "https://video.twimg.com/ext_tw_video/1/vid/1080.mp4",
+        )
+        self.assertIsNone(
+            extract.choose_video_url({
+                "best_url": "https://video.twimg.com/ext_tw_video/1/pl/master.m3u8",
+                "variants": [{"url": "https://video.twimg.com/ext_tw_video/1/pl/master.m3u8", "content_type": "application/x-mpegURL"}],
+            })
+        )
         media = self.root / "media" / "shared.jpg"
         media.parent.mkdir()
         media.write_bytes(b"image")
         post = {"id": "1", "username": "alice", "text": "hello", "media": {"images": ["https://pbs.twimg.com/a.jpg"]}}
-        (self.root / "alice_posts.jsonl").write_text(json.dumps(post) + "\n")
-        (self.root / "media_manifest.json").write_text(json.dumps({"media": {"https://pbs.twimg.com/a.jpg": {"path": "media/shared.jpg"}}}))
-        with patch.object(sys, "argv", ["extract_x_archive.py", str(self.root), "--render-only"]), patch.object(extract, "download", side_effect=AssertionError("must not download")):
+        (self.root / "alice_posts.jsonl").write_text(json.dumps(post) + "\n", encoding="utf-8")
+        (self.root / "media_manifest.json").write_text(json.dumps({"media": {"https://pbs.twimg.com/a.jpg": {"path": "media/shared.jpg"}}}), encoding="utf-8")
+        with patch.object(sys, "argv", ["extract_x_archive.py", str(self.root), "--render-only"]):
             extract.main()
-        markdown = (self.root / "extract.md").read_text()
+        markdown = (self.root / "extract.md").read_text(encoding="utf-8")
         self.assertIn("media/shared.jpg", markdown)
         self.assertIn("hello", markdown)
 

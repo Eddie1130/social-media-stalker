@@ -10,8 +10,6 @@
   min-width: 0;
 }
 
-.status-dashboard [hidden] { display: none; }
-
 .status-dashboard-header {
   display: grid;
   gap: .4rem;
