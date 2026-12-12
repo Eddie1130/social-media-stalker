@@ -1,7 +1,37 @@
 import { record } from '../shared/performance-metrics.mjs';
 import { telegramApiBase } from './telegram-endpoint.mjs';
 import path from 'node:path';
-import { atomic, load } from '../shared/error-monitor.mjs';
+import { atomic, load, log as defaultLog } from '../shared/error-monitor.mjs';
+
+const albumRejectionReasons = [
+  'failed to get HTTP URL content',
+  'wrong type of the web page content',
+  'wrong file identifier/HTTP URL specified',
+  'file is too big',
+  'PHOTO_INVALID_DIMENSIONS',
+  'IMAGE_PROCESS_FAILED',
+  'MEDIA_INVALID',
+  'VIDEO_CONTENT_TYPE_INVALID',
+  'WEBPAGE_CURL_FAILED',
+  'WEBPAGE_MEDIA_EMPTY',
+  'message caption is too long',
+  "can't parse InputMedia",
+  "can't parse media JSON object",
+  "can't parse entities",
+  'chat not found',
+];
+
+function albumRejectionDetails(description) {
+  const detail = typeof description === 'string' ? description.replace(/^Bad Request: /i, '') : '';
+  const member = /^failed to send message #(10|[1-9]) with the error message "/i.exec(detail);
+  const reason = (member ? detail.slice(member[0].length) : detail).toLowerCase();
+  // Return only known phrases. Telegram can echo request values in the remaining text.
+  const safeReason = albumRejectionReasons.find(phrase => {
+    const expected = phrase.toLowerCase();
+    return reason === expected || reason.startsWith(`${expected}"`) || reason.startsWith(`${expected}:`);
+  });
+  return { description: safeReason || 'unrecognized', ...(member && { item: Number(member[1]) }) };
+}
 
 const defaultSleep = (ms, signal) => new Promise(resolve => {
   if (signal?.aborted) { resolve(); return; }
@@ -11,9 +41,9 @@ const defaultSleep = (ms, signal) => new Promise(resolve => {
 });
 
 export class TelegramClient {
-  constructor({ token, dir, signal, fetchImpl = fetch, baseUrl = telegramApiBase(), sleep = defaultSleep }) {
+  constructor({ token, dir, signal, fetchImpl = fetch, baseUrl = telegramApiBase(), sleep = defaultSleep, log = defaultLog }) {
     if (!/^\d+:[A-Za-z0-9_-]+$/.test(token || '')) throw Error('INVALID_TELEGRAM_CONFIG');
-    Object.assign(this, { token, signal, fetchImpl, sleep, baseUrl });
+    Object.assign(this, { token, signal, fetchImpl, sleep, baseUrl, log });
     this.file = path.join(dir, 'api-rate.json');
     this.rate = load(this.file, { retryAt: 0 });
     if (!Number.isFinite(this.rate.retryAt) || this.rate.retryAt < 0) throw Error('INVALID_TELEGRAM_RATE_STATE');
@@ -105,7 +135,11 @@ export class TelegramClient {
       if (method === 'editMessageText' && data.error_code === 400 && /^Bad Request: message is not modified/.test(data.description || '')) return true;
       const retry = Number(data.parameters?.retry_after);
       if (Number.isFinite(retry) && retry > 0) { this.rate.retryAt = Date.now() + retry * 1000; atomic(this.file, this.rate); }
-      const error = Error(`TELEGRAM_ERROR_${Number.isInteger(data.error_code) ? data.error_code : response.status}`);
+      const errorCode = Number.isInteger(data.error_code) ? data.error_code : response.status;
+      if (method === 'sendMediaGroup' && errorCode === 400) {
+        this.log('TELEGRAM_ALBUM_REJECTED', albumRejectionDetails(data.description));
+      }
+      const error = Error(`TELEGRAM_ERROR_${errorCode}`);
       if (data.error_code === 400 && /message to edit not found|message can't be edited/.test(data.description || '')) error.messageUnavailable = true;
       if (method === 'deleteMessage' && data.error_code === 400 && /message to delete not found|message can't be deleted/.test(data.description || '')) return true;
       throw error;

@@ -132,7 +132,7 @@ export async function run({ env = process.env, args = process.argv } = {}) {
   });
   const client = new TelegramClient({ token: env.TELEGRAM_BOT_TOKEN, baseUrl: telegramApiBase(env), dir, signal: signal.signal, sleep: wait });
   const isolated=!args.includes('--once');
-  const delivery = isolated ? {state:{pending:{}},persist(){}} : new PersonalDelivery({ dir, stateDir, settings: () => settings, log });
+  const delivery = isolated ? {state:{pending:{}},persist(){}} : new PersonalDelivery({ dir, stateDir, root: env.IG_ARCHIVE_DIR || '/downloads', settings: () => settings, log });
   const manual = isolated ? null : new ManualDelivery({ root: env.IG_ARCHIVE_DIR || '/downloads', dir, stateDir, settings: () => settings, log });
   const xDelivery = isolated || env.X_ENABLED === '0' ? null : new XDelivery({ root: env.IG_ARCHIVE_DIR || '/downloads', dir, stateDir, settings: () => settings, log });
   const ttDelivery = isolated ? null : new TikTokDelivery({ root: env.IG_ARCHIVE_DIR || "/downloads", dir, stateDir, settings: () => settings, log });

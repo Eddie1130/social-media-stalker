@@ -85,6 +85,8 @@ stateDiagram-v2
 
 - **唯一 Poller 原則**：同一組 `TELEGRAM_BOT_TOKEN` 同時只能有一個 `stalker-telegram` 輪詢。若偵測到既有 Webhook，系統會直接回報設定錯誤，**不會**自動刪除 Webhook。
 - **429 共用冷卻**：一般選單與媒體請求共用持久化冷卻時間；`ig-watchdog` 備援路徑則保留獨立冷卻狀態。
+- **相簿 400**：`stalker-telegram` 的 `TELEGRAM_ALBUM_REJECTED` 記錄白名單內的 Bot API 描述。若回應含有媒體項次，`item` 為該組 API 請求中的項次。無法辨識的描述記為 `unrecognized`，避免把網址、憑證或訊息內容寫入日誌。
+- **Instagram 貼文相簿**：Local Bot API 優先讀取已完整封存的相簿分組，由配送程序驗證每件檔案，再交給 DeliveryBroker 的路徑白名單檢查。全組可用時可避開 Telegram 代抓 CDN；任一檔案尚未就緒時整組沿用 CDN 網址。
 
 ---
 

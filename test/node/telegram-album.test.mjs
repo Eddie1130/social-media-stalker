@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { initializeSettings } from '../../src/telegram/telegram-settings.mjs';
 import { PersonalDelivery } from '../../src/telegram/telegram-delivery.mjs';
+import { TelegramClient } from '../../src/telegram/telegram-client.mjs';
 import { notificationPublisher } from '../../src/telegram/telegram-events.mjs';
 import { tikTokContentPlan } from '../../src/tiktok/tiktok-content-files.mjs';
 function fixture(t) {
@@ -13,6 +15,70 @@ function fixture(t) {
  const args={dir,stateDir:dir,settings:()=>settings};return {dir,settings,args,delivery:new PersonalDelivery(args)};
 }
 const album=()=>({version:1,type:'media',username:'alice',target:'99',at:3000,publishedAt:2000,kind:'post',id:'post:7:album:71-72',ids:['post:7:71','post:7:72'],method:'sendMediaGroup',body:{media:[{type:'photo',media:'https://s.cdninstagram.com/a.jpg',caption:'one caption'},{type:'video',media:'https://s.cdninstagram.com/b.mp4',supports_streaming:true}]}});
+
+test('album 400 logs a safe Telegram description and leaves the group eligible for retry', async t => {
+  const f = fixture(t);
+  const events = [];
+  const replies = [
+    'Bad Request: failed to send message #2 with the error message "Failed to get HTTP URL content"',
+    'Bad Request: rejected https://download.example.com/a?sig=private and private caption',
+  ];
+  const client = new TelegramClient({
+    token: '1:example', dir: f.dir, sleep: async () => {},
+    log: (event, fields) => events.push([event, fields]),
+    fetchImpl: async url => {
+      assert.ok(url.endsWith('/sendMediaGroup'));
+      return { ok: false, status: 400, json: async () => ({ ok: false, error_code: 400, description: replies.shift() }) };
+    },
+  });
+  f.delivery.ingest(album());
+  assert.equal(await f.delivery.drain(client), false);
+  const [task] = Object.values(f.delivery.state.pending);
+  assert.equal(task.error, 'TELEGRAM_ERROR_400');
+  assert.ok(task.retryAt > Date.now());
+  assert.equal(task.uncertain, undefined);
+  task.retryAt = 0;
+  assert.equal(await f.delivery.drain(client), false);
+  assert.deepEqual(events, [
+    ['TELEGRAM_ALBUM_REJECTED', { description: 'failed to get HTTP URL content', item: 2 }],
+    ['TELEGRAM_ALBUM_REJECTED', { description: 'unrecognized' }],
+  ]);
+});
+
+test('local Bot API uses archived IG album files while preserving queued CDN URLs', async t => {
+  const f = fixture(t);
+  const archive = path.join(f.dir, 'instagram', 'alice', 'posts');
+  fs.mkdirSync(archive, { recursive: true });
+  const event = album();
+  const assets = Object.fromEntries(event.ids.map((key, index) => {
+    const filename = index === 0 ? 'first photo.jpg' : 'second.mp4';
+    fs.writeFileSync(path.join(archive, filename), Buffer.alloc(20));
+    return [key, { relativePath: `posts/${filename}`, archiveDone: true, bytes: 20 }];
+  }));
+  fs.writeFileSync(path.join(f.dir, 'archive-layout.json'), JSON.stringify({ accounts: { 99: 'alice' } }));
+  fs.writeFileSync(path.join(f.dir, 'catalog-99.json'), JSON.stringify({ assets }));
+  const delivery = new PersonalDelivery({ ...f.args, root: f.dir });
+  delivery.ingest(event);
+  const stored = Object.values(delivery.state.pending)[0].body.media.map(({ media }) => media);
+  let tried;
+  await delivery.drain({ baseUrl: 'http://telegram-bot-api:8081', async call(_method, body) {
+    tried = body.media.map(({ media }) => media);
+    throw Error('TELEGRAM_ERROR_400');
+  } });
+  assert.deepEqual(tried, ['first photo.jpg', 'second.mp4'].map(file => pathToFileURL(fs.realpathSync(path.join(archive, file))).href));
+  const [task] = Object.values(delivery.state.pending);
+  assert.deepEqual(task.body.media.map(({ media }) => media), stored);
+
+  fs.unlinkSync(path.join(archive, 'second.mp4'));
+  fs.symlinkSync(path.join(f.dir, 'catalog-99.json'), path.join(archive, 'second.mp4'));
+  task.retryAt = 0;
+  await delivery.drain({ baseUrl: 'http://telegram-bot-api:8081', async call(_method, body) {
+    tried = body.media.map(({ media }) => media);
+  } });
+  assert.deepEqual(tried, stored);
+  assert.equal(Object.keys(delivery.state.pending).length, 0);
+  assert.ok(task.receiptKeys.every(key => Object.hasOwn(delivery.state.seen, key)));
+});
 test('publisher to personal delivery keeps a mixed carousel together, refreshes URLs, retries and deduplicates members',async t=>{
  const f=fixture(t),event=album(),publisher=notificationPublisher({IG_STATE_DIR:f.dir});
  publisher.media(event.username,event.target,event.method,event.body,{id:event.id,ids:event.ids,kind:event.kind,detectedAt:event.at,publishedAt:event.publishedAt});

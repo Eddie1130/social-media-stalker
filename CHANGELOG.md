@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-12｜Telegram 相簿封存檔配送與拒收診斷
+
+- `sendMediaGroup` 收到 400 時記錄 `TELEGRAM_ALBUM_REJECTED`，辨識常見 Bot API 錯誤描述及回應中的媒體項次。日誌僅使用固定描述，重試與配送收據沿用原流程。
+- Instagram 貼文相簿使用 Local Bot API 且全組已封存時，由配送程序驗證並傳送本機檔案。使用雲端 API 或本機檔案未齊全時沿用 CDN 網址配送。
+
 ## 2026-12-09｜全專案深度審查 Phase 1 高危修復與 Phase 2 死碼清理及 NAS 效能優化
 
 - **Telegram 控制面、共用層與 TikTok Node 配送修復與降載（`src/telegram/`、`src/shared/`、`src/tiktok/`）**：

@@ -1,6 +1,7 @@
 import { updateNotice, validateNotices } from './telegram-notices.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { atomic, isRelationshipAlertKey, load } from '../shared/error-monitor.mjs';
 import { userTarget, subscribed, alertRecipients, alertText, validUsername, mediaEnabled } from './telegram-settings.mjs';
 import { mediaRequest, validMediaUrl } from '../instagram/story-media.mjs';
@@ -18,9 +19,32 @@ function mediaBody(items) {
   if(items.length>1)return {method:'sendMediaGroup',body:{media:items}};
   const item=items[0];return {method:item.type==='video'?'sendVideo':'sendPhoto',body:{[item.type]:item.media,...(item.type==='video'?{supports_streaming:true,...(validMediaDimensions(item.width,item.height)?{width:item.width,height:item.height}:{})}:{}),...(item.caption!==undefined?{caption:item.caption}:{})}};
 }
+
+async function archivedAlbum(root, folder, media, assets) {
+  if (typeof folder !== 'string' || !/^[A-Za-z0-9_.]{1,60}$/.test(folder) || ['.', '..'].includes(folder)) return null;
+  try {
+    const accountRoot = path.join(await fs.promises.realpath(root), 'instagram', folder);
+    return await Promise.all(media.map(async (item, index) => {
+      const asset = assets[index];
+      const relative = asset?.relativePath;
+      if (!asset?.archiveDone || typeof relative !== 'string' || !relative.startsWith('posts/') ||
+          relative.split('/').some(part => !part || part === '.' || part === '..') || /[\\\0]/.test(relative)) {
+        throw Error('IG_ALBUM_ARCHIVE_UNAVAILABLE');
+      }
+      const filename = path.join(accountRoot, relative);
+      if (await fs.promises.realpath(filename) !== filename) throw Error('IG_ALBUM_ARCHIVE_UNAVAILABLE');
+      const stat = await fs.promises.stat(filename);
+      if (!stat.isFile() || stat.size < 12 || stat.size !== asset.bytes) throw Error('IG_ALBUM_ARCHIVE_UNAVAILABLE');
+      return { ...item, media: pathToFileURL(filename).href };
+    }));
+  } catch {
+    return null;
+  }
+}
+
 export class PersonalDelivery {
-  constructor({ dir, stateDir, settings, log = () => {} }) {
-    Object.assign(this, { dir, stateDir, settings, log });
+  constructor({ dir, stateDir, root, settings, log = () => {} }) {
+    Object.assign(this, { dir, stateDir, root, settings, log });
     this.file = path.join(dir, 'delivery.json');
     if (fs.existsSync(this.file + '.required') && !fs.existsSync(this.file)) throw Error('TELEGRAM_DELIVERY_HISTORY_MISSING');
     this.state = load(this.file, { version: 1, pending: {}, seen: {}, firstSeen: {}, initialized: {}, summaries: {}, legacyImported: false });
@@ -149,6 +173,7 @@ export class PersonalDelivery {
     let count = 0, ok = true;
     const blockedPosts=new Set();
     const catalogCache = new Map();
+    let archiveLayout;
     const postKey=task=>task.postId?JSON.stringify([task.userId,task.generation,task.username,task.target,task.postId]):null;
     const tasks=Object.entries(this.state.pending).sort(([,a],[,b])=>a.at-b.at);
     // Sort within each post without disturbing other recipients' queue positions.
@@ -163,6 +188,7 @@ export class PersonalDelivery {
       if(task.uncertain){if(id)blockedPosts.add(id);ok=false;if(!task.uncertaintyReported){task.uncertaintyReported=true;this.persist();this.log('PERSONAL_DELIVERY_UNCERTAIN',{reason:'TELEGRAM_RESULT_UNCERTAIN'});}continue;}
       if (Date.now() < task.retryAt) { if(id)blockedPosts.add(id);ok = false; continue; }
       if (!['sendMessage', 'sendPhoto', 'sendVideo', 'sendMediaGroup'].includes(task.method) || String(task.body?.chat_id) !== task.userId) throw Error('TELEGRAM_PENDING_INVALID');
+      let albumMedia;
       // Refresh a queued catalog URL from the shared archive history, without re-sending
       // already acknowledged media or making another Instagram request.
       if (task.catalogKey || task.catalogKeys) {
@@ -181,6 +207,13 @@ export class PersonalDelivery {
           if(url&&validMediaUrl(url))media[i].media=url;
         }
         task.body={...mediaBody(media).body,chat_id:task.userId};
+        if (this.root && client.baseUrl && client.baseUrl !== 'https://api.telegram.org' && task.kind === 'post' && task.method === 'sendMediaGroup') {
+          if (!archiveLayout) {
+            try { archiveLayout = load(path.join(this.stateDir, 'archive-layout.json'), null) || {}; }
+            catch { archiveLayout = {}; }
+          }
+          albumMedia = await archivedAlbum(this.root, archiveLayout.accounts?.[task.target], media, keys.map(key => catalog?.assets?.[key]));
+        }
       }
       // Re-render persisted alerts so pre-upgrade retries cannot expose details.
       if (task.type === 'alert') task.body.text = alertText(this.settings(), task.userId, task.scope);
@@ -194,7 +227,10 @@ export class PersonalDelivery {
           await updateNotice(guarded, this.state, JSON.stringify([task.userId, task.scope.issueKey]), {
             at: task.scope.at, userId: task.userId, text: task.body.text, recovery: task.scope.kind === 'recovery',
           }, () => this.persist());
-        } else if (task.type !== 'alert' || task.scope.kind !== 'recovery') await guarded.call(task.method,task.body,{beforeRequest:()=>{task.inflight=true;this.persist();}});
+        } else if (task.type !== 'alert' || task.scope.kind !== 'recovery') {
+          const body = albumMedia ? { ...task.body, media: albumMedia } : task.body;
+          await guarded.call(task.method, body, { beforeRequest: () => { task.inflight = true; this.persist(); } });
+        }
       }
       catch (error) {
         if(id)blockedPosts.add(id);
