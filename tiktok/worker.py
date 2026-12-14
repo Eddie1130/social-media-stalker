@@ -9,8 +9,10 @@ import queue
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
+import traceback
 from datetime import datetime
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -25,6 +27,90 @@ PROCESS_STOP = threading.Event()
 STATUS = {}
 STATUS_LOCK = threading.Lock()
 
+_LOG_URL_QUERY_RE = re.compile(r'(https?://[^\s"\'<>?#]+)\?[^\s"\'<>]+')
+_LOG_SENSITIVE_KV_RE = re.compile(
+    r'(?i)\b(sessionid(?:_ss)?|sid_tt|sid_guard|sid_ucp_v1|ssid_ucp_v1|'
+    r'msToken|ttwid|X-Bogus|X-Gnarly|X-Dynosaur|sign|signature|token|csrfToken|tt_csrf_token)'
+    r'(\s*[=:]\s*)([^\s;,&"\'\)\]}]+)'
+)
+_LOG_COOKIE_HEADER_RE = re.compile(r'(?i)\b(cookie|set-cookie|authorization)\s*:\s*[^\r\n]+')
+
+
+def redact_log_text(text):
+    """Strip URL query strings, cookies, and auth/signature tokens from log text."""
+    cleaned = str(text or '')
+    cleaned = _LOG_COOKIE_HEADER_RE.sub(lambda m: f'{m.group(1)}: [REDACTED]', cleaned)
+    cleaned = _LOG_URL_QUERY_RE.sub(r'\1?[REDACTED]', cleaned)
+    cleaned = _LOG_SENSITIVE_KV_RE.sub(r'\1\2[REDACTED]', cleaned)
+    return cleaned
+
+
+class RedactingLogFilter(logging.Filter):
+    """Redact signed URLs, cookies, and tokens from messages and tracebacks."""
+
+    def filter(self, record):
+        try:
+            message = record.getMessage()
+        except Exception:
+            message = str(record.msg)
+        record.msg = redact_log_text(message)
+        record.args = ()
+        if record.exc_info:
+            formatted = ''.join(traceback.format_exception(*record.exc_info))
+            record.exc_text = redact_log_text(formatted).rstrip()
+            record.exc_info = None
+        elif record.exc_text:
+            record.exc_text = redact_log_text(record.exc_text)
+        return True
+
+
+def configure_logging(stream=None):
+    """Enable INFO/WARNING/ERROR logs with strict redaction and no raw file handlers."""
+    logging.disable(logging.NOTSET)
+    handler = logging.StreamHandler(stream or sys.stderr)
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s', '%Y-%m-%d %H:%M:%S'))
+    handler.addFilter(RedactingLogFilter())
+
+    for logger_name in ('', 'logger'):
+        target = logging.getLogger(logger_name)
+        for existing in list(target.handlers):
+            target.removeHandler(existing)
+            try:
+                existing.close()
+            except Exception:
+                pass
+        target.setLevel(logging.INFO)
+        target.addHandler(handler)
+        if logger_name:
+            target.propagate = False
+
+    for noisy in ('urllib3', 'requests'):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    return handler
+
+
+def has_unresolved_notice(notice_key):
+    """Read-only check of stalker-telegram notice state to clear pre-restart stale alerts."""
+    try:
+        data = json.loads((CONTROL / 'tiktok' / 'x-delivery.json').read_text())
+    except Exception:
+        return False
+    notices = data.get('notices') if isinstance(data, dict) else None
+    if not isinstance(notices, dict):
+        return False
+    for raw_key, record in notices.items():
+        if not isinstance(record, dict):
+            continue
+        try:
+            parsed = json.loads(raw_key)
+        except Exception:
+            continue
+        if isinstance(parsed, list) and len(parsed) == 2 and parsed[1] == notice_key:
+            if not record.get('resolved', True) or record.get('messages'):
+                return True
+    return False
+
 
 def needs_attention(error):
     """Local storage, authentication and unsafe state cannot heal by retrying."""
@@ -35,7 +121,8 @@ def needs_attention(error):
         }
         or bool(re.search(
             r'CAPTCHA_REQUIRED|LOGIN_REQUIRED|COOKIE_.*INVALID|SETTINGS_INVALID|'
-            r'UNSAFE|HISTORY_.*(?:MISSING|INVALID)|IDENTITY_INVALID', str(error)
+            r'UNSAFE|HISTORY_.*(?:MISSING|INVALID)|IDENTITY_INVALID|'
+            r'TIKTOK_STREAM_AUTH_OR_WAF_BLOCKED', str(error)
         ))
     )
 
@@ -154,7 +241,8 @@ def finalize(job, limit=1_900_000_000):
             seconds = max(1, seconds // 2)
     emit(job['username'], 'video', live_message(job['username'], job.get('room'), job['at']), job['recipients'],
          [str(p.relative_to(ROOT)) for p in parts], job['at'], 'video:' + str(dest))
-    cleanup_recording_start(job)
+    if not job.get('keepStartNotice'):
+        cleanup_recording_start(job)
     # Preserve source until successful MP4 conversion and durable delivery enqueue.
     source.unlink(missing_ok=True)
 
@@ -279,11 +367,26 @@ def record_account(name, cookie_map, wake=None):
         def stopping(self):
             return STOP.is_set()
 
+        def wait(self, seconds):
+            STOP.wait(seconds)
+
+        def _current_part_stem(self):
+            part = getattr(self, '_part_index', 1) or 1
+            return self.stem if part <= 1 else f'{self.stem}_part{part}'
+
+        def _stem_from_source(self, source):
+            filename = Path(source).name
+            for suffix in ('_hls.ts', '_flv.mp4'):
+                if filename.endswith(suffix):
+                    return filename[:-len(suffix)]
+            return self._current_part_stem()
+
         def _build_output_path(self, user, protocol='flv', timestamp=None):
             folder = ROOT / 'tiktok' / name / 'live'
             folder.mkdir(parents=True, exist_ok=True)
-            source = str(folder / (self.stem + ('_hls.ts' if protocol == 'hls' else '_flv.mp4')))
-            atomic(STATE / 'captures' / (name + '.json'), {'source': source, 'dest': str(folder / (self.stem + '.mp4')), 'username': name, 'recipients': self.recipients, 'at': self.started, 'room': str(self.room_id)})
+            part_stem = self._current_part_stem()
+            source = str(folder / (part_stem + ('_hls.ts' if protocol == 'hls' else '_flv.mp4')))
+            atomic(STATE / 'captures' / (name + '.json'), {'source': source, 'dest': str(folder / (part_stem + '.mp4')), 'username': name, 'recipients': self.recipients, 'at': self.started, 'room': str(self.room_id)})
             return source
 
         def _download_stream(self, url, protocol):
@@ -309,18 +412,64 @@ def record_account(name, cookie_map, wake=None):
             if previous and now - previous < 600:
                 return
             self._last_integration_alert = now
-            emit(name, 'notice', f'TikTok @{name} 錄影異常／中斷（{kind}）；本機已保留取得的資料。', self.recipients, notice_key=f'recording:{name}', notice_kind='error')
+            safe_stage = f'（{redact_log_text(stage)}）' if stage else ''
+            safe_reason = redact_log_text(reason)[:240]
+            detail = f'\n原因：{safe_reason}' if safe_reason else ''
+            emit(
+                name,
+                'notice',
+                f'🚨 TikTok @{name} 錄影異常／中斷（{kind}）{safe_stage}；本機已保留取得的資料。{detail}',
+                self.recipients,
+                notice_key=f'recording:{name}',
+                notice_kind='error',
+            )
 
-        def finalize(self, source):
-            job = {'source': source, 'dest': str(Path(source).parent / (self.stem + '.mp4')), 'username': name, 'recipients': self.recipients, 'at': self.started, 'room': str(self.room_id)}
+        def _tiktok_info_notice(self, message, identity_suffix='info'):
+            emit(
+                name,
+                'notice',
+                redact_log_text(message),
+                self.recipients,
+                identity=f'recording-info:{name}:{self.room_id}:{self.started}:{identity_suffix}',
+            )
+
+        def _finish_session(self):
+            jobs = [j for j in live_requests(settings()).values() if j.get('name') == name
+                    and (not j.get('room') or j['room'] == str(self.room_id))]
+            dest = str(ROOT / 'tiktok' / name / 'live' / (self.stem + '.mp4'))
+            cleanup_recording_start({
+                'username': name,
+                'recipients': merge_recipients(self.recipients, jobs),
+                'at': self.started,
+                'dest': dest,
+            })
+            for request in jobs:
+                finish_request(request)
+            capture_file = STATE / 'captures' / (name + '.json')
+            if capture_file.is_file():
+                try:
+                    capture_data = json.loads(capture_file.read_text())
+                    capture_source = Path(capture_data.get('source', ''))
+                    has_valid = capture_source.is_file() and capture_source.stat().st_size >= 4096
+                except Exception:
+                    has_valid = False
+                if not has_valid:
+                    capture_file.unlink(missing_ok=True)
+
+        def finalize(self, source, continuing=False):
+            part_stem = self._stem_from_source(source)
+            job = {'source': source, 'dest': str(Path(source).parent / (part_stem + '.mp4')), 'username': name, 'recipients': self.recipients, 'at': self.started, 'room': str(self.room_id)}
+            if continuing:
+                job['keepStartNotice'] = True
             jobs = [j for j in live_requests(settings()).values() if j.get('name') == name
                     and (not j.get('room') or j['room'] == str(self.room_id))]
             job['recipients'] = merge_recipients(self.recipients, jobs)
-            file = STATE / 'processing' / (self.stem + '_' + name + '.json')
+            file = STATE / 'processing' / (part_stem + '_' + name + '.json')
             atomic(file, job)
-            for request in jobs:
-                finish_request(request)
-            cleanup_recording_start(job)
+            if not continuing:
+                for request in jobs:
+                    finish_request(request)
+                cleanup_recording_start(job)
             if STOP.is_set():
                 emit(name, 'notice', f'TikTok @{name} 錄影因服務停止而中斷，已保留原檔及轉檔工作。', self.recipients, notice_key=f'recording:{name}', notice_kind='error')
             PROCESSING.put(file)
@@ -332,6 +481,7 @@ def record_account(name, cookie_map, wake=None):
     rec = Recorder(config)
     failures = 0
     alerted = False
+    startup_notice_checked = False
     recipients = []
     while not STOP.is_set():
         urgent = False
@@ -374,6 +524,7 @@ def record_account(name, cookie_map, wake=None):
                 rec.stem = datetime.now(ZoneInfo('Asia/Tokyo')).strftime(f'TK_{name}_%Y.%m.%d_%H-%M-%S')
                 rec.announced = False
                 rec._integration_recovered = False
+                rec._part_index = 1
                 rec._recording_bytes = rec._stream_retry_failures = 0
                 rec._recording_phase = 'starting'
                 capture_file = STATE / 'captures' / (name + '.json')
@@ -398,6 +549,9 @@ def record_account(name, cookie_map, wake=None):
             if alerted:
                 emit(name, 'notice', f'TikTok @{name} 監控已恢復。', recipients, notice_key=f'live-monitor:{name}', notice_kind='recovery')
                 alerted = False
+            elif not startup_notice_checked and recipients and has_unresolved_notice(f'live-monitor:{name}'):
+                emit(name, 'notice', '', recipients, notice_key=f'live-monitor:{name}', notice_kind='recovery')
+            startup_notice_checked = True
             failures = 0
             status(name, '監看中')
         except (UserLiveError, LiveNotFound) as error:
@@ -407,6 +561,9 @@ def record_account(name, cookie_map, wake=None):
                 if alerted:
                     emit(name, 'notice', f'TikTok @{name} 監控已恢復。', recipients, notice_key=f'live-monitor:{name}', notice_kind='recovery')
                     alerted = False
+                elif not startup_notice_checked and recipients and has_unresolved_notice(f'live-monitor:{name}'):
+                    emit(name, 'notice', '', recipients, notice_key=f'live-monitor:{name}', notice_kind='recovery')
+                startup_notice_checked = True
                 failures = 0
                 status(name, '未開播')
             else:
@@ -452,8 +609,13 @@ def recover_captures():
 
 
 def main():
-    # Imported implementations may log request details; expose only sanitized health/events.
-    logging.disable(logging.CRITICAL)
+    # Pre-import logger setup: expose sanitized INFO/WARNING/ERROR logs without leaking URLs/cookies.
+    configure_logging()
+    try:
+        from utils.logger_manager import logger as _imported_logger  # noqa: F401
+        configure_logging()
+    except Exception:
+        pass
     cookie_map = cookies()
     STATE.mkdir(parents=True, exist_ok=True)
     for sig in (signal.SIGTERM, signal.SIGINT):

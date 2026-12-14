@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-14｜TikTok LIVE 斷流重連、狀態分級告警與去識別化日誌修復
+
+- **TikTok LIVE 房間狀態區分與統一串流錯誤處理（`tiktok/vendor/tiktok_recorder.py`、`tiktok/vendor/tiktok_api.py`）**：
+  - 明確區分 `liveRoom.status`（`2` 直播中、`3` 主播暫停、`4` 已結束與未知狀態），日誌輸出實際 `status` 與 HTTP 狀態碼，並遮蔽所有網址查詢參數、Cookie 與簽章 token。
+  - 修正切換串流候選時 `_stream_retry_failures` 未歸零導致後續候選零重試的缺陷；將 FFmpeg HLS 讀取改為擷取並去識別化 `stderr` 後統一拋出 `StreamError`，與 FLV 共用重試、完場確認與實際協定 `stage` 紀錄。
+  - 錄影中途斷流且房間尚未結束時，立即封存已完成分段並於 75 秒觀察窗口內以 `2s → 5s → 10s → 15s` 指數退避重新解析 `room_id` 與候選網址（納入原閒置之 `_get_stream_urls_from_user_room_api()` 作為備援），輪換 FLV／HLS 協定並以 `_part2` 等獨立分段檔續錄，避免追加覆寫損檔；正常完場（`status=4`）維持零延遲即時轉檔。
+- **告警分級、去識別化日誌與殘留告警清理（`tiktok/worker.py`、`src/tiktok/tiktok-delivery.mjs`、`test/python/test_tiktok.py`、`test/node/tiktok.test.mjs`）**：
+  - 移除 `logging.disable(logging.CRITICAL)`，改掛 `RedactingLogFilter` 保留 `INFO`/`WARNING`/`ERROR` 日誌並對訊息與 traceback 全程遮蔽簽章參數與 Cookie；`tiktok-delivery.mjs` 補上 `TIKTOK_NOTICE_UPDATED` 結構化日誌（僅記 `noticeKey`/`messageId`/`resolved`，不含內文）。
+  - 實作告警分級：觀察窗口內房間轉為 `status=4` 結束或持續 `status=3` 暫停時改發單次 `ℹ️` 資訊通知（附保留秒數與 JST 時間，不留下未解決置頂告警）；僅於 `status=2` 逾時仍無法恢復、WAF／憑證攔截或磁碟異常時觸發 `🚨` 告警。啟動後首次健康輪詢同步唯讀檢查並自動清除跨重啟殘留的 `live-monitor` 舊告警。
+
 ## 2026-12-12｜Telegram 相簿封存檔配送與拒收診斷
 
 - `sendMediaGroup` 收到 400 時記錄 `TELEGRAM_ALBUM_REJECTED`，辨識常見 Bot API 錯誤描述及回應中的媒體項次。日誌僅使用固定描述，重試與配送收據沿用原流程。

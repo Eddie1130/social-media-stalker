@@ -377,3 +377,32 @@ test('non-owner TikTok like stays disabled after validateSettings and tiktokRequ
   s.tiktokRequests = { '100-1-0': { id: '100-1-0', userId: '100', url: 'https://evil.example.com/@alice/video/123', at: 2000 } };
   assert.throws(() => validateSettings(s), /TIKTOK_SETTINGS_INVALID/);
 });
+
+test('TikTok notice delivery logs structured key and messageId without message text', async t => {
+  const f = fixture(t), s = f.settings;
+  applyUpdate(s, msg(1, 100, '/ttadd alice'), 1000);
+  const sub = s.users['100'].tiktokTargets.alice;
+  const logs = [];
+  const delivery = new TikTokDelivery({ ...f, settings: () => s, log: (ev, data) => logs.push({ ev, data }) });
+  const eventsDir = path.join(f.stateDir, 'tiktok/events');
+  fs.mkdirSync(eventsDir, { recursive: true });
+  atomic(path.join(eventsDir, 'a'.repeat(64) + '.json'), {
+    username: 'alice',
+    kind: 'notice',
+    at: 2000,
+    text: 'secret notice body',
+    files: [],
+    noticeKey: 'recording:alice',
+    noticeKind: 'error',
+    recipients: [{ userId: '100', generation: sub.generation }],
+  });
+  const client = { call: async (_m, _b, o) => { o?.beforeRequest?.(); return { message_id: 3112 }; } };
+  assert.equal(await delivery.drain(client, { lane: 'notice' }), true);
+  const entry = logs.find(item => item.ev === 'TIKTOK_NOTICE_UPDATED');
+  assert.ok(entry);
+  assert.equal(entry.data.noticeKey, 'recording:alice');
+  assert.equal(entry.data.noticeKind, 'error');
+  assert.equal(entry.data.messageId, 3112);
+  assert.equal(entry.data.resolved, false);
+  assert.equal('text' in entry.data, false);
+});

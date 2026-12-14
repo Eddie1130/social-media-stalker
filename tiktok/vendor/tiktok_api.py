@@ -446,7 +446,7 @@ class TikTokAPI:
         except Exception as error:
             logger.warning(
                 "Authenticated user-room fallback failed: "
-                f"{error}"
+                f"{type(error).__name__}"
             )
             return []
 
@@ -501,7 +501,7 @@ class TikTokAPI:
         except Exception as error:
             logger.warning(
                 "Headless browser resolver failed: "
-                f"{type(error).__name__}: {error}"
+                f"{type(error).__name__}"
             )
             return []
 
@@ -521,7 +521,10 @@ class TikTokAPI:
                 for url in flv_matches:
                     url = html.unescape(url.rstrip("\\"))
                     if "_or4" in url or "_sd" in url:
-                        logger.info(f"Found stream URL from page: {url[:80]}...")
+                        parsed = urlparse(url)
+                        logger.info(
+                            f"Found stream URL from page: {parsed.scheme}://{parsed.netloc}{parsed.path}"
+                        )
                         return url
                 return html.unescape(flv_matches[0].rstrip("\\"))
 
@@ -531,18 +534,23 @@ class TikTokAPI:
 
             return None
         except Exception as e:
-            logger.warning(f"Failed to extract stream URL from page: {e}")
+            logger.warning(f"Failed to extract stream URL from page: {type(e).__name__}")
             return None
 
     def _add_live_url_candidate(self, candidates: list[str], url: str | None) -> None:
         if url and url not in candidates:
             candidates.append(url)
 
-    def get_live_urls(self, room_id: str, user: str = None) -> list[str]:
+    def get_live_urls(
+        self,
+        room_id: str,
+        user: str = None,
+        include_user_room_fallback: bool = False,
+    ) -> list[str]:
         """
         Return candidate CDN URLs (flv or m3u8) for the streaming.
         If the API returns status code 4003110 and a username is provided,
-        falls back to scraping the live page directly.
+        falls back to browser resolver, user-room API, then HTML scraping.
         """
         data = self.http_client.get(
             f"{self.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}",
@@ -572,6 +580,15 @@ class TikTokAPI:
 
                 logger.info(
                     "Browser resolver returned no stream URL. "
+                    "Trying authenticated user-room API fallback..."
+                )
+
+                user_room_urls = self._get_stream_urls_from_user_room_api(user)
+                if user_room_urls:
+                    return user_room_urls
+
+                logger.info(
+                    "User-room API returned no stream URL. "
                     "Trying HTML fallback..."
                 )
 
@@ -613,6 +630,9 @@ class TikTokAPI:
                 self._add_live_url_candidate(candidates, flv_pull_url.get(key))
             self._add_live_url_candidate(candidates, stream_url.get("hls_pull_url"))
             self._add_live_url_candidate(candidates, stream_url.get("rtmp_pull_url"))
+            if user and (include_user_room_fallback or not candidates):
+                for url in self._get_stream_urls_from_user_room_api(user):
+                    self._add_live_url_candidate(candidates, url)
             return candidates
 
         # Extract stream options
@@ -624,7 +644,10 @@ class TikTokAPI:
             .get("qualities", [])
         )
         if not qualities:
-            logger.warning("No qualities found in the stream data. Returning None.")
+            logger.warning("No qualities found in the stream data. Returning fallback candidates if available.")
+            if user and (include_user_room_fallback or not candidates):
+                for url in self._get_stream_urls_from_user_room_api(user):
+                    self._add_live_url_candidate(candidates, url)
             return candidates
         level_map = {q["sdk_key"]: q["level"] for q in qualities}
 
@@ -645,6 +668,10 @@ class TikTokAPI:
         self._add_live_url_candidate(candidates, stream_url.get("hls_pull_url"))
         self._add_live_url_candidate(candidates, stream_url.get("rtmp_pull_url"))
 
+        if user and (include_user_room_fallback or not candidates):
+            for url in self._get_stream_urls_from_user_room_api(user):
+                self._add_live_url_candidate(candidates, url)
+
         return candidates
 
     def get_live_url(self, room_id: str, user: str = None) -> str | None:
@@ -654,9 +681,18 @@ class TikTokAPI:
             return live_urls[0]
         return None
 
-    def get_live_url_candidates(self, room_id: str, user: str = None) -> list[str]:
+    def get_live_url_candidates(
+        self,
+        room_id: str,
+        user: str = None,
+        include_user_room_fallback: bool = False,
+    ) -> list[str]:
         """Return candidate CDN URLs for the streaming."""
-        return self.get_live_urls(room_id, user=user)
+        return self.get_live_urls(
+            room_id,
+            user=user,
+            include_user_room_fallback=include_user_room_fallback,
+        )
 
     @staticmethod
     def is_hls_url(live_url: str) -> bool:

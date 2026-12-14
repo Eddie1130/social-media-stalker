@@ -127,7 +127,17 @@ export class TikTokDelivery extends XDelivery {
         if (!this.eligible(event, recipient)) { entry.done = true; this.persist(); continue; }
         if ((event.kind === 'notice' && typeof event.noticeKey === 'string') || event.kind === 'start') {
           try {
-            await updateNotice(client, this.state, JSON.stringify([recipient.userId, event.kind === 'start' ? `recording-start:${event.username}:${event.at}` : event.noticeKey]), { at: event.at, userId: recipient.userId, text: event.text, recovery: event.noticeKind === 'recovery' }, () => this.persist());
+            const noticeScope = event.kind === 'start' ? `recording-start:${event.username}:${event.at}` : event.noticeKey;
+            const stateKey = JSON.stringify([recipient.userId, noticeScope]);
+            await updateNotice(client, this.state, stateKey, { at: event.at, userId: recipient.userId, text: event.text, recovery: event.noticeKind === 'recovery' }, () => this.persist());
+            const record = this.state.notices?.[stateKey];
+            this.log('TIKTOK_NOTICE_UPDATED', {
+              kind: event.kind,
+              noticeKind: event.noticeKind || null,
+              noticeKey: noticeScope,
+              resolved: Boolean(record?.resolved),
+              messageId: record?.messages?.at(-1) ?? null,
+            });
             entry.done = true; delete entry.retryAt; this.persist();
           } catch (error) {
             if (!/^TELEGRAM_/.test(error.message)) throw error;
