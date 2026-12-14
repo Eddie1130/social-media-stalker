@@ -917,3 +917,162 @@ test('health() avoids rewriting unchanged job files on idle ticks', t => {
   f.watcher.health(3000);
   assert.equal(syncs, 0, 'unchanged job and throttled health must not trigger disk fsync');
 });
+
+test('timeline falls back to count=20 on HTTP 5xx just like 404', async t => {
+  const f = fixture(t);
+  const start = 1700000000000;
+  await f.watcher.pollAccount('alice', start);
+  const counts = [];
+  f.watcher.fetchImpl = async url => {
+    const count = new URL(url).searchParams.get('count');
+    counts.push(count);
+    return count === '100'
+      ? new Response('{}', { status: 500 })
+      : new Response(JSON.stringify({ code: 200, results: [post('2'), post('1')] }));
+  };
+  await f.watcher.pollAccount('alice', start + 60000);
+  assert.deepEqual(counts, ['100', '20']);
+  assert.equal(f.watcher.account('alice').failures, 0);
+  assert.ok(f.watcher.account('alice').pending['post:2']);
+});
+
+test('degraded vxTwitter fallback tracks avatar and tweet count delta during FxTwitter outage, caps backoff, and clears on recovery or double failure', async t => {
+  const f = fixture(t);
+  const base = Date.parse('2026-12-10T00:00:00Z');
+  let fxOk = true;
+  let vxOk = true;
+  let vxCalls = 0;
+  let vxTweets = 100;
+  let vxAvatar = 'https://pbs.twimg.com/profile_images/2000/new_normal.jpg';
+  f.watcher.fetchImpl = async url => {
+    if (url.startsWith('https://api.fxtwitter.com/2/profile/alice/statuses')) {
+      if (!fxOk) return new Response('{}', { status: 404 });
+      return new Response(JSON.stringify({
+        code: 200,
+        results: [{
+          ...post('10'),
+          author: { screen_name: 'alice', id: '42', avatar_url: 'https://pbs.twimg.com/profile_images/1000/old_normal.jpg', tweets: 100 },
+        }],
+      }));
+    }
+    if (url.startsWith('https://api.vxtwitter.com/alice?t=')) {
+      vxCalls++;
+      if (!vxOk) return new Response('{}', { status: 503 });
+      return new Response(JSON.stringify({
+        screen_name: 'alice',
+        profile_image_url: vxAvatar,
+        tweet_count: vxTweets,
+        followers_count: 500,
+        fetched_on: Math.floor((base + 500000) / 1000),
+      }));
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  await f.watcher.pollAccount('alice', base);
+  assert.equal(f.watcher.account('alice').officialCounts.posts, 100);
+  assert.equal(vxCalls, 0);
+
+  // First two transient failures stay silent and do not call vxTwitter
+  fxOk = false;
+  await f.watcher.pollAccount('alice', base + 60000);
+  await f.watcher.pollAccount('alice', base + 120000);
+  assert.equal(vxCalls, 0);
+  assert.equal(f.watcher.account('alice').failures, 0);
+
+  // Third consecutive failure activates vxTwitter degraded fallback, detects +2 posts, updates avatar, and caps backoff
+  vxTweets = 102;
+  const t3 = base + 180000;
+  await f.watcher.pollAccount('alice', t3);
+  const acc = f.watcher.account('alice');
+  assert.equal(vxCalls, 1);
+  assert.equal(acc.failures, 1);
+  assert.equal(acc.fallback.source, 'vxtwitter_profile');
+  assert.equal(acc.fallback.tweetCountDelta, 2);
+  assert.equal(acc.officialCounts.posts, 102);
+  assert.equal(acc.avatar.currentVersion, '2000');
+  assert.ok(acc.nextAt <= t3 + 600000, 'new post delta caps retry backoff to at most 10 minutes');
+  assert.equal(events(f).filter(e => e.type === 'notice' && /監控異常/.test(e.text)).length, 1);
+
+  const degradedHealth = f.watcher.health(t3 + 1000).targets[0];
+  assert.equal(degradedHealth.failures, 1);
+  assert.equal(degradedHealth.fallbackActive, true);
+  assert.equal(degradedHealth.fallback.tweetCountDelta, 2);
+
+  // If vxTwitter also fails on a later poll, fallbackActive is cleared so healthcheck fails honestly
+  vxOk = false;
+  const t4 = acc.nextAt;
+  await f.watcher.pollAccount('alice', t4);
+  assert.equal(acc.failures, 2);
+  assert.equal(acc.fallback, undefined);
+  assert.equal(f.watcher.health(t4 + 1000).targets[0].fallbackActive, undefined);
+  assert.equal(events(f).filter(e => e.type === 'notice' && /監控異常/.test(e.text)).length, 1, 'no Telegram spam on repeated failure');
+
+  // Recovery clears fallback and resets failures
+  fxOk = true;
+  await f.watcher.pollAccount('alice', acc.nextAt);
+  assert.equal(acc.failures, 0);
+  assert.equal(acc.fallback, undefined);
+  assert.equal(events(f).filter(e => e.type === 'notice' && /監控已恢復/.test(e.text)).length, 1);
+});
+
+test('manualRequests falls back to vxTwitter single-post API when FxTwitter returns 404/500 and preserves altText and quote', async t => {
+  const f = fixture(t);
+  const id = '200-99-0';
+  f.settings.xRequests[id] = { id, userId: '200', type: 'manual', username: 'alice', url: 'https://x.com/alice/status/99', at: 100 };
+  let savedEvent = null;
+  f.archive.save = async (event, opts) => {
+    savedEvent = { event, opts };
+    return { username: event.targetUsername, kind: event.kind, contentId: event.statusId, url: event.url, caption: event.text, files: [], errors: [] };
+  };
+  const calls = [];
+  f.watcher.fetchImpl = async url => {
+    calls.push(url);
+    if (url === 'https://api.fxtwitter.com/alice/status/99') {
+      return new Response(JSON.stringify({ code: 404, message: 'NOT_FOUND' }), { status: 404 });
+    }
+    if (url === 'https://api.vxtwitter.com/alice/status/99') {
+      return new Response(JSON.stringify({
+        tweetID: '99',
+        user_screen_name: 'Alice',
+        user_name: 'Alice Display',
+        date_epoch: 1700000500,
+        text: 'hello from vx fallback',
+        media_extended: [{
+          type: 'image',
+          url: 'https://pbs.twimg.com/media/Abc123.jpg',
+          altText: 'descriptive alt text',
+          size: { width: 1200, height: 800 },
+        }],
+        qrt: {
+          tweetID: '88',
+          user_screen_name: 'bob',
+          date_epoch: 1700000100,
+          text: 'quoted body',
+          media_extended: [{
+            type: 'video',
+            url: 'https://video.twimg.com/ext_tw_video/88/pu/vid/720x1280/clip.mp4',
+            size: { width: 720, height: 1280 },
+          }],
+        },
+      }));
+    }
+    throw Error('UNEXPECTED_' + url);
+  };
+
+  f.watcher.syncRequests(1000);
+  await f.watcher.manualRequests(1000);
+  assert.deepEqual(calls, ['https://api.fxtwitter.com/alice/status/99', 'https://api.vxtwitter.com/alice/status/99']);
+  assert.equal(f.watcher.state.requests[id].status, 'complete');
+  assert.equal(savedEvent.opts.manual, true);
+  assert.equal(savedEvent.event.kind, 'quote');
+  assert.equal(savedEvent.event.statusId, '99');
+  assert.equal(savedEvent.event.media.length, 2);
+  assert.equal(savedEvent.event.media[0].url, 'https://pbs.twimg.com/media/Abc123.jpg?name=orig');
+  assert.equal(savedEvent.event.media[1].mediaType, 2);
+  assert.equal(savedEvent.event.raw.media.all[0].altText, 'descriptive alt text');
+  const emitted = events(f).find(e => e.manual);
+  assert.equal(emitted.quote.author, 'bob');
+  assert.equal(emitted.quote.statusId, '88');
+  assert.equal(emitted.quote.text, 'quoted body');
+});

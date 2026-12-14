@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-15｜X 日常監控與手動連結補齊 vxTwitter 輕量容錯備援與降級健康檢查
+
+- **FxTwitter 時間軸／個人頁／單篇連結容錯與 vxTwitter 輕量備援（`src/x/x-model.mjs`、`src/x/x-watch.mjs`、`docker/compose.x.yml`、`test/node/x-watch.test.mjs`、`test/node/x-avatar.test.mjs`、`docs/operations/x.md`）**：
+  - 將日常時間軸 `count=100 → count=20` 降級條件由僅限 `X_HTTP_404` 擴充至涵蓋 `X_HTTP_5xx`；當時間軸連續 3 次可恢復失敗時，改以 15 分鐘時間桶查詢 `api.vxtwitter.com/{user}?t={bucket}`（繞過 Cloudflare 24 小時舊快取並以 `fetched_on` 防呆避免陳舊頭像／計數倒退），在 FxTwitter 短暫中斷期間持續維護頭像追蹤、官方計數與新貼文數異動偵測（偵測到增量時將退避上限收斂至 10 分鐘，否則 15 分鐘，不再卡滿 1 小時），且維持單次告警不洗版 Telegram。
+  - `pollAvatar()` 於 FxTwitter 個人頁端點失敗時自動以 vxTwitter 補查頭像與官方計數，並保留既有橫幅（`header_photo`）狀態不誤判清空；`manualRequests()` 於 FxTwitter 單篇端點回傳可恢復錯誤時回退 `api.vxtwitter.com/{user}/status/{id}`（保留文字、原圖、影片、`altText` 與引用貼文 `qrt`）。
+  - `x/health.json` 新增 `fallback` 與 `fallbackActive` 欄位，同步調整 `docker/compose.x.yml` 健康檢查條件為 `!t.failures || t.fallbackActive`，使單一帳號上游短暫波動且由備援接手時不誤判整個 `x-watch` 容器不健康，雙源皆失效或程序卡死仍如實回報異常。
+
 ## 2026-12-14｜TikTok LIVE 斷流重連、狀態分級告警與去識別化日誌修復
 
 - **TikTok LIVE 房間狀態區分與統一串流錯誤處理（`tiktok/vendor/tiktok_recorder.py`、`tiktok/vendor/tiktok_api.py`）**：

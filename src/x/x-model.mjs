@@ -162,6 +162,92 @@ export function normalizeFxPost(payload, link) {
   return event;
 }
 
+function vxMediaToFx(mediaExtended) {
+  if (!Array.isArray(mediaExtended)) return { all: [] };
+  const all = mediaExtended.map(item => {
+    if (!object(item)) throw Error('X_INVALID_MEDIA');
+    const type = item.type === 'image' ? 'photo' : item.type;
+    return {
+      type,
+      url: item.url,
+      ...(Number.isFinite(item.size?.width) ? { width: item.size.width } : {}),
+      ...(Number.isFinite(item.size?.height) ? { height: item.size.height } : {}),
+      ...(typeof item.altText === 'string' && item.altText.trim() ? { altText: item.altText } : {}),
+    };
+  });
+  return { all };
+}
+
+function vxTweetToFx(tweet, depth = 0) {
+  if (!object(tweet)) throw Error('X_INVALID_STATUS');
+  const fx = {
+    source: 'vxtwitter',
+    id: id(tweet.tweetID),
+    author: {
+      screen_name: username(tweet.user_screen_name),
+      ...(typeof tweet.user_name === 'string' ? { name: tweet.user_name } : {}),
+      ...(typeof tweet.user_profile_image_url === 'string' ? { avatar_url: tweet.user_profile_image_url } : {}),
+    },
+    text: String(tweet.text ?? ''),
+    created_timestamp: timestamp(tweet.date_epoch ?? tweet.date),
+    ...(tweet.replyingToID ? {
+      replying_to: {
+        status: String(tweet.replyingToID),
+        ...(typeof tweet.replyingTo === 'string' ? { screen_name: tweet.replyingTo } : {}),
+      },
+    } : {}),
+    media: vxMediaToFx(tweet.media_extended),
+  };
+  if (depth < 1 && object(tweet.qrt) && tweet.qrt.tweetID) {
+    fx.quote = vxTweetToFx(tweet.qrt, depth + 1);
+  }
+  return fx;
+}
+
+export function normalizeVxPost(payload, link) {
+  if (!object(payload) || link?.kind !== 'post' || typeof payload.tweetID !== 'string') throw Error('X_INVALID_POST_RESPONSE');
+  const event = fxEvent(vxTweetToFx(payload), username(link.username), { manual: true });
+  if (event.statusId !== link.statusId) throw Error('X_POST_ID_MISMATCH');
+  return event;
+}
+
+export function vxOfficialCounts(payload, target, observedAt = Date.now()) {
+  if (!object(payload) || handle(payload.screen_name) !== target) return undefined;
+  const counts = {};
+  const candidates = {
+    posts: [payload.tweet_count],
+    mediaPosts: [payload.media_count],
+    followers: [payload.followers_count],
+    following: [payload.following_count],
+    likes: [payload.likes_count],
+  };
+  for (const [key, values] of Object.entries(candidates)) {
+    const count = values.find(isOfficialCount);
+    if (count !== undefined) counts[key] = count;
+  }
+  if (!Object.keys(counts).length) return undefined;
+  return { ...counts, observedAt, source: 'profile_query' };
+}
+
+export function normalizeVxProfileAvatar(payload, targetUsername, observedAt = Date.now()) {
+  const target = username(targetUsername);
+  if (!object(payload) || typeof payload.screen_name !== 'string') {
+    throw Error('X_INVALID_PROFILE_RESPONSE');
+  }
+  if (username(payload.screen_name) !== target) throw Error('X_PROFILE_USER_MISMATCH');
+  // Omit vxTwitter's numeric user id: JSON numbers lose 64-bit snowflake precision.
+  const candidate = buildAvatarCandidate({ profile_image_url_https: payload.profile_image_url }, target, 'vxtwitter_profile');
+  if (!candidate) throw Error('X_AVATAR_URL_MISSING');
+  const fetchedAt = timestamp(payload.fetched_on);
+  const effectiveObservedAt = Number.isSafeInteger(fetchedAt) && fetchedAt > 0 ? fetchedAt : observedAt;
+  const officialCounts = vxOfficialCounts(payload, target, effectiveObservedAt);
+  return {
+    ...candidate,
+    ...(Number.isSafeInteger(fetchedAt) && fetchedAt > 0 ? { fetchedAt } : {}),
+    ...(officialCounts ? { officialCounts } : {}),
+  };
+}
+
 export function normalizeHistory(record, targetUsername) {
   const target = username(targetUsername);
   if (!object(record) || username(record.username) !== target) throw Error('X_HISTORY_AUTHOR_MISMATCH');

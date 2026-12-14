@@ -10,6 +10,7 @@ import {
   isDefaultXAvatarUrl,
   normalizeFxProfileAvatar,
   normalizeFxProfileHeader,
+  normalizeVxProfileAvatar,
   originalXAvatarUrl,
   validXAvatarUrl,
   validXHeaderUrl,
@@ -540,4 +541,112 @@ test('X header_photo validates banner URLs, prefers 1500x500 with fallback, trac
     () => new XWatcher({ stateDir, root: dlRoot, settings: () => settings, fetchImpl, env: { X_CHECK_INTERVAL_SECONDS: '60' } }),
     /X_WORKER_HISTORY_INVALID/,
   );
+});
+
+test('vxTwitter profile fallback recovers avatar on FxTwitter 404, guards stale cache, and preserves header state', async t => {
+  const vxOk = normalizeVxProfileAvatar({
+    screen_name: 'Alice',
+    id: 1234567890123456789,
+    profile_image_url: 'https://pbs.twimg.com/profile_images/444/vx_normal.jpg',
+    tweet_count: 88,
+    followers_count: 120,
+    following_count: 45,
+    fetched_on: 1700000100,
+  }, 'alice', 1700000200000);
+  assert.equal(vxOk.versionId, '444');
+  assert.equal(vxOk.userId, null, 'numeric vxTwitter id is ignored to avoid 64-bit precision loss');
+  assert.equal(vxOk.fetchedAt, 1700000100000);
+  assert.equal(vxOk.officialCounts.posts, 88);
+  assert.equal(vxOk.officialCounts.followers, 120);
+  assert.equal(vxOk.officialCounts.source, 'profile_query');
+
+  assert.throws(() => normalizeVxProfileAvatar({ screen_name: 'bob', profile_image_url: 'https://pbs.twimg.com/profile_images/1/a.jpg' }, 'alice'), /X_PROFILE_USER_MISMATCH/);
+  assert.throws(() => normalizeVxProfileAvatar({ screen_name: 'alice' }, 'alice'), /X_AVATAR_URL_MISSING/);
+  assert.throws(() => normalizeVxProfileAvatar({ screen_name: 'alice', profile_image_url: 'https://evil.example/a.jpg' }, 'alice'), /X_UNEXPECTED_CDN_URL/);
+
+  const dir = tempDir(t);
+  const stateDir = path.join(dir, 'state');
+  const root = path.join(dir, 'downloads');
+  fs.mkdirSync(root);
+  const settings = { ownerId: '100', allowedIds: ['100'], users: { 100: { xTargets: { alice: sub('gen1') } } }, xRequests: {} };
+
+  const t0 = Date.parse('2026-12-05T08:00:00Z');
+  let vxCalls = 0;
+  let vxAvatar = 'https://pbs.twimg.com/profile_images/6001/fresh_normal.jpg';
+  let vxFetchedOn = Math.floor(t0 / 1000) + 100;
+  let vxTweets = 50;
+  const fetchImpl = async url => {
+    if (url.startsWith('https://api.fxtwitter.com/2/profile/alice/statuses')) {
+      return new Response(JSON.stringify({
+        code: 200,
+        results: [{
+          type: 'status',
+          id: '10',
+          author: {
+            screen_name: 'alice',
+            id: '42',
+            avatar_url: 'https://pbs.twimg.com/profile_images/5001/init_normal.jpg',
+            banner_url: 'https://pbs.twimg.com/profile_banners/42/1700000050',
+            tweets: 49,
+          },
+          text: 'hello',
+          created_timestamp: Math.floor(t0 / 1000),
+        }],
+      }));
+    }
+    if (url === 'https://api.fxtwitter.com/alice') {
+      return new Response(JSON.stringify({ code: 404, message: 'User not found' }), { status: 404 });
+    }
+    if (url.startsWith('https://api.vxtwitter.com/alice?t=')) {
+      vxCalls++;
+      return new Response(JSON.stringify({
+        screen_name: 'alice',
+        profile_image_url: vxAvatar,
+        tweet_count: vxTweets,
+        followers_count: 300,
+        fetched_on: vxFetchedOn,
+      }));
+    }
+    if (url.startsWith('https://pbs.twimg.com/profile_images/')) return new Response(jpeg);
+    if (url.startsWith('https://pbs.twimg.com/profile_banners/')) return new Response(png);
+    throw Error('UNEXPECTED_' + url);
+  };
+
+  const watcher = new XWatcher({
+    stateDir,
+    root,
+    settings: () => settings,
+    fetchImpl,
+    env: { X_CHECK_INTERVAL_SECONDS: '60', X_AVATAR_ENABLED: '1', X_HEADER_ENABLED: '1', X_AVATAR_INTERVAL_SECONDS: '300', X_HEADER_INTERVAL_SECONDS: '300' },
+  });
+
+  // Establish initial avatar + header from FxTwitter timeline
+  await watcher.pollAccount('alice', t0);
+  await watcher.archiveAvatars(t0);
+  await watcher.archiveHeaders(t0);
+  assert.equal(watcher.account('alice').avatar.currentVersion, '5001');
+  assert.equal(watcher.account('alice').header.currentVersion, '1700000050');
+
+  // Next profile poll: FxTwitter profile returns 404 -> vxTwitter recovers fresh avatar without clearing header
+  const t1 = t0 + 301000;
+  vxFetchedOn = Math.floor(t1 / 1000);
+  await watcher.pollAvatar('alice', t1);
+  await watcher.archiveAvatars(t1);
+  assert.equal(vxCalls, 1);
+  assert.equal(watcher.account('alice').avatar.failures, 0);
+  assert.equal(watcher.account('alice').avatar.currentVersion, '6001');
+  assert.equal(watcher.account('alice').officialCounts.posts, 50);
+  assert.equal(watcher.account('alice').header.currentVersion, '1700000050', 'vxTwitter fallback must never clear existing banner');
+  assert.equal(watcher.account('alice').header.failures, 1);
+
+  // Stale vxTwitter edge cache (older fetched_on) must NOT revert current avatar or regress official counts
+  const t2 = t1 + 301000;
+  vxAvatar = 'https://pbs.twimg.com/profile_images/5001/init_normal.jpg';
+  vxFetchedOn = Math.floor(t0 / 1000) - 3600;
+  vxTweets = 45;
+  await watcher.pollAvatar('alice', t2);
+  assert.equal(vxCalls, 2);
+  assert.equal(watcher.account('alice').avatar.currentVersion, '6001', 'stale vxTwitter cache must not revert avatar');
+  assert.equal(watcher.account('alice').avatar.failures, 0);
+  assert.equal(watcher.account('alice').officialCounts.posts, 50, 'stale vxTwitter cache must not regress tweet count');
 });

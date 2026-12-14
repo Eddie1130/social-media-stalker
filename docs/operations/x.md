@@ -146,7 +146,7 @@ flowchart TD
 
 | 狀況 | 系統行為與處理方式 |
 | --- | --- |
-| FxTwitter HTTP 404／408／429／5xx 或網路錯誤 | 連續 3 次輪詢失敗才告警一次，前 2 次依正常間隔重試，之後個別帳號退避；恢復時自動刪除告警 |
+| FxTwitter HTTP 404／408／429／5xx 或網路錯誤 | 時間軸 `count=100` 遇 404／5xx 先降回 `count=20`；連續 3 次輪詢失敗才告警一次，並切換至 `api.vxtwitter.com` 個人頁輕量降級備援（以 15 分鐘時間桶避開 24 小時邊緣快取，維持頭像、官方計數與新貼文計數偵測，並將時間軸重試退避上限收斂至 10–15 分鐘、保持容器健康且不重複告警）；單篇手動連結下載遇 404／5xx 同步回退至 `api.vxtwitter.com/{user}/status/{id}`；橫幅（`header_photo`）與完整時間軸內容待 FxTwitter 恢復或未來選配付費 API 時補齊 |
 | 媒體下載失敗 | 連續 3 次失敗才發單一彙整告警，恢復清除；磁碟滿、權限或非法路徑則立即告警 |
 | 歷史回補一直顯示等待 | 確認 `x-watch` 運行中、`X_HISTORY_ENABLED=1`，並執行 `x_history_worker.py status` 檢查帳號池有效數 |
 | NAS 啟動報 `NanoCPUs can not be set` | 於 NAS `.env` 設定 `X_CPU_LIMIT=0` 後重建容器（見 [NAS 執行環境](nas.md#cpu-cfs-相容設定)） |

@@ -12,7 +12,7 @@ import { atomic, load, log } from '../shared/error-monitor.mjs';
 import { readSettings, settingsFile } from '../telegram/telegram-settings.mjs';
 import { XArchive } from './x-archive.mjs';
 import { XPendingStore, syncDirectory } from './x-pending-store.mjs';
-import { extractFxAvatar, extractFxHeader, fxOfficialCounts, normalizeFxPost, normalizeFxProfileAvatar, normalizeFxProfileHeader, normalizeFxTimeline, normalizeHistory, parseXLink, quotedPost, validXAvatarUrl, validXHeaderUrl, validXUsername, xArchiveCategory, xAvatarIdOK, xHeaderIdOK } from './x-model.mjs';
+import { extractFxAvatar, extractFxHeader, fxOfficialCounts, normalizeFxPost, normalizeFxProfileAvatar, normalizeFxProfileHeader, normalizeFxTimeline, normalizeHistory, normalizeVxPost, normalizeVxProfileAvatar, parseXLink, quotedPost, validXAvatarUrl, validXHeaderUrl, validXUsername, xArchiveCategory, xAvatarIdOK, xHeaderIdOK } from './x-model.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const dateJST = ms => {
@@ -43,6 +43,8 @@ const startBefore = (left, right) => {
 };
 const circuitBreakerReason = reason => /^(X_ACCOUNT_SUSPECTED_BANNED|X_SEARCH_CIRCUIT_OPEN|X_UPSTREAM_BLOCKED)$/.test(reason || '');
 const recoverable = reason => /^(X_HTTP_(404|408|429|5\d\d)|X_NETWORK_ERROR|X_FETCH_FAILED|X_MEDIA_DOWNLOAD_INCOMPLETE|X_HISTORY_PROCESS_FAILED|X_HISTORY_TIMEOUT)$/.test(reason);
+const timelineCountFallbackError = reason => /^X_HTTP_(?:404|5\d\d)$/.test(reason || '');
+const vxProfileBucketMs = 900000;
 const goneMediaError = item => item?.reason === 'X_HTTP_404' || item?.reason === 'X_HTTP_410';
 const onlyGoneMediaErrors = result => Array.isArray(result?.errors) && result.errors.length > 0 && result.errors.every(goneMediaError);
 const pythonScript = name => fileURLToPath(new URL('../../x_worker/' + name, import.meta.url));
@@ -228,6 +230,49 @@ export class XWatcher {
   ingestHeader(name, candidate, now = Date.now()) {
     return this.ingestProfileMedia('header', name, candidate, now);
   }
+  vxProfileUrl(name, now) {
+    // 15-minute bucket bypasses vxTwitter's 24h Cloudflare edge cache without hammering origin on every poll.
+    const bucket = Math.floor(Math.max(0, Number(now) || 0) / vxProfileBucketMs);
+    return `https://api.vxtwitter.com/${name}?t=${bucket}`;
+  }
+  vxAvatarFresh(state, fetchedAt) {
+    return !state?.baseline || !Number.isFinite(fetchedAt) || fetchedAt >= (state.lastCheckedAt || 0);
+  }
+  async fallbackProfileCheck(name, a, fetchReason, now) {
+    try {
+      const vxPayload = await this.json(this.vxProfileUrl(name, now));
+      const candidate = normalizeVxProfileAvatar(vxPayload, name, now);
+      let avatarUpdated = false;
+      if (this.avatarEnabled) {
+        const avatar = this.avatarState(a);
+        if (this.vxAvatarFresh(avatar, candidate.fetchedAt)) {
+          const prevVersion = avatar.currentVersion;
+          this.ingestAvatar(name, candidate, now);
+          avatarUpdated = avatar.currentVersion !== prevVersion;
+        }
+      }
+      const prevPosts = a.officialCounts?.posts;
+      const nextPosts = candidate.officialCounts?.posts;
+      const countsFresh = !Number.isFinite(candidate.fetchedAt) || candidate.fetchedAt >= (a.officialCounts?.observedAt || 0);
+      let delta = 0;
+      if (countsFresh && candidate.officialCounts) {
+        if (Number.isSafeInteger(prevPosts) && Number.isSafeInteger(nextPosts) && nextPosts > prevPosts) {
+          delta = nextPosts - prevPosts;
+        }
+        a.officialCounts = mergeOfficialCounts(a.officialCounts, candidate.officialCounts);
+      }
+      const tweetCountDelta = (a.fallback?.tweetCountDelta || 0) + delta;
+      a.fallback = { source: 'vxtwitter_profile', at: now, tweetCountDelta };
+      const retryCap = Math.max(this.interval, tweetCountDelta > 0 ? 600000 : 900000);
+      a.nextAt = Math.min(a.nextAt, now + retryCap);
+      log('X_TIMELINE_FALLBACK_VX', { username: name, reason: fetchReason, tweetCountDelta, avatarUpdated });
+      return true;
+    } catch (error) {
+      if (error.code) throw error;
+      delete a.fallback;
+      return false;
+    }
+  }
   async pollAvatar(name, now = Date.now()) {
     if (this.stopping) return;
     const a = this.account(name);
@@ -240,7 +285,30 @@ export class XWatcher {
     } catch (error) {
       if (error.code) throw error;
       const failReason = safeReason(error);
-      if (wantAvatar) {
+      let avatarRecovered = false;
+      if (wantAvatar && recoverable(failReason)) {
+        try {
+          const vxPayload = await this.json(this.vxProfileUrl(name, now));
+          const candidate = normalizeVxProfileAvatar(vxPayload, name, now);
+          const avatar = this.avatarState(a);
+          const fresh = this.vxAvatarFresh(avatar, candidate.fetchedAt);
+          if (fresh) {
+            this.ingestAvatar(name, candidate, now);
+          } else {
+            avatar.failures = 0;
+            delete avatar.reason;
+            avatar.nextAt = now + this.avatarInterval;
+          }
+          if (candidate.officialCounts && (!Number.isFinite(candidate.fetchedAt) || candidate.fetchedAt >= (a.officialCounts?.observedAt || 0))) {
+            a.officialCounts = mergeOfficialCounts(a.officialCounts, candidate.officialCounts);
+          }
+          avatarRecovered = true;
+          log('X_AVATAR_FALLBACK_VX', { username: name, reason: failReason, staleSkipped: !fresh });
+        } catch (vxError) {
+          if (vxError.code) throw vxError;
+        }
+      }
+      if (wantAvatar && !avatarRecovered) {
         const avatar = this.avatarState(a);
         avatar.failures++;
         avatar.reason = failReason;
@@ -544,7 +612,7 @@ export class XWatcher {
       let payload, fallback=false;
       try { payload=await timeline(100); }
       catch (error) {
-        if(error.message!=='X_HTTP_404') throw error;
+        if(!timelineCountFallbackError(error.message)) throw error;
         payload=await timeline(20);
         fallback=true;
       }
@@ -636,7 +704,7 @@ export class XWatcher {
       const latest=rows.filter(e=>e.kind!=='repost'&&Number.isFinite(e.publishedAt))
         .sort((left,right)=>right.publishedAt-left.publishedAt|| (BigInt(left.statusId)>BigInt(right.statusId)?-1:1))[0];
       a.timelineAnchor=latest?eventKey(latest):null;
-      a.baseline=true;a.lastSuccess=now;a.nextAt=now+this.interval;a.failures=0;a.consecutive404=0;a.consecutiveTransient=0;delete a.reason;
+      a.baseline=true;a.lastSuccess=now;a.nextAt=now+this.interval;a.failures=0;a.consecutive404=0;a.consecutiveTransient=0;delete a.reason;delete a.fallback;
       this.persist();
     } catch(error) {
       if(error.code)throw error;
@@ -651,6 +719,8 @@ export class XWatcher {
       a.failures++;a.reason=fetchReason;
       if(a.baseline) a.gapStart ||= a.lastSuccess;
       a.nextAt=now+Math.min(3600000,this.interval*2**Math.min(a.failures,6));
+      if(recoverable(fetchReason)) await this.fallbackProfileCheck(name,a,fetchReason,now);
+      else delete a.fallback;
       if(a.failures===1)this.notice(`X @${name} 監控異常：${a.reason}。將退避重試。`,name,`${name}:fetch:${now}`,undefined,{noticeKey:`monitor:${name}`,noticeKind:'error'});
       this.persist();
     }
@@ -759,8 +829,22 @@ export class XWatcher {
       try {
         const link=parseXLink(r.url);
         if(link.kind!=='post'||link.username!==r.username)throw Error('X_INVALID_LINK');
-        const payload=await this.json(`https://api.fxtwitter.com/${link.username}/status/${link.statusId}`);
-        const e=normalizeFxPost(payload,link), result=await this.archive.save(e,{manual:true});
+        let e;
+        try {
+          const payload=await this.json(`https://api.fxtwitter.com/${link.username}/status/${link.statusId}`);
+          e=normalizeFxPost(payload,link);
+        } catch(fxError) {
+          if(fxError.code||!recoverable(safeReason(fxError)))throw fxError;
+          try {
+            const vxPayload=await this.json(`https://api.vxtwitter.com/${link.username}/status/${link.statusId}`);
+            e=normalizeVxPost(vxPayload,link);
+            log('X_MANUAL_FALLBACK_VX',{username:link.username,statusId:link.statusId,reason:safeReason(fxError)});
+          } catch(vxError) {
+            if(vxError.code)throw vxError;
+            throw fxError;
+          }
+        }
+        const result=await this.archive.save(e,{manual:true});
         if(result.errors?.length)throw Error('X_MEDIA_DOWNLOAD_INCOMPLETE');
         const quote = e.kind === 'quote' ? quotedPost(e.raw) : undefined;
         this.emit({type:'post',username:e.targetUsername,kind:e.kind,statusId:e.statusId,publishedAt:e.publishedAt,at:r.at,manual:true,requestId:r.id,userId:r.userId,recipients:[{userId:r.userId}],result,quote},`manual:${r.id}`);
@@ -994,7 +1078,7 @@ export class XWatcher {
     const running=Object.values(this.state.history).find(j=>['working','importing'].includes(j.status));
     for(const job of Object.values(this.state.history)) if(active(job.status)||job.fetchDone&&!job.reported)this.writeJob(job,now);
     const data={at:now,enabled:true,phase:this.stopping?'stopped':'running',pool:this.state.pool,
-      targets:this.names().map(username=>{const a=this.account(username);const mediaSummary=state=>({baseline:!!state.baseline,versions:Object.keys(state.records||{}).length,pending:Object.values(state.records||{}).filter(record=>!record.archiveDone).length,failures:state.failures||0,currentVersion:state.currentVersion||null,lastCheckedAt:state.lastCheckedAt||0});return {username,failures:a.failures,reason:a.reason,pending:Object.keys(a.pending).length,saved:a.coverage?.uniquePosts,lastSuccess:a.lastSuccess,officialCounts:a.officialCounts,coverage:a.coverage,...(a.avatar?{avatar:mediaSummary(a.avatar)}:{}),...(a.header?{header:mediaSummary(a.header)}:{})};}),
+      targets:this.names().map(username=>{const a=this.account(username);const mediaSummary=state=>({baseline:!!state.baseline,versions:Object.keys(state.records||{}).length,pending:Object.values(state.records||{}).filter(record=>!record.archiveDone).length,failures:state.failures||0,currentVersion:state.currentVersion||null,lastCheckedAt:state.lastCheckedAt||0});const fallbackWindow=Math.max(this.interval*3,1800000);const fallbackActive=!!(a.fallback?.at&&now-a.fallback.at<=fallbackWindow);return {username,failures:a.failures,reason:a.reason,pending:Object.keys(a.pending).length,saved:a.coverage?.uniquePosts,lastSuccess:a.lastSuccess,officialCounts:a.officialCounts,coverage:a.coverage,...(a.fallback?{fallback:a.fallback,fallbackActive}:{}),...(a.avatar?{avatar:mediaSummary(a.avatar)}:{}),...(a.header?{header:mediaSummary(a.header)}:{})};}),
       history:running?{username:running.username,status:running.status}:null,
       historyJobs:Object.values(this.state.history).sort((a,b)=>Number(active(b.status)||!!(b.fetchDone&&!b.reported))-Number(active(a.status)||!!(a.fetchDone&&!a.reported))||b.at-a.at).slice(0,50).map(job=>this.historyReport(job,now))};
     this.healthWriter ||= createHealthWriter(path.join(this.dir,'health.json'), {
