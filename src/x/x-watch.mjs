@@ -45,6 +45,7 @@ const circuitBreakerReason = reason => /^(X_ACCOUNT_SUSPECTED_BANNED|X_SEARCH_CI
 const recoverable = reason => /^(X_HTTP_(404|408|429|5\d\d)|X_NETWORK_ERROR|X_FETCH_FAILED|X_MEDIA_DOWNLOAD_INCOMPLETE|X_HISTORY_PROCESS_FAILED|X_HISTORY_TIMEOUT)$/.test(reason);
 const timelineCountFallbackError = reason => /^X_HTTP_(?:404|5\d\d)$/.test(reason || '');
 const vxProfileBucketMs = 900000;
+const profileMediaRetryMs = 300000;
 const goneMediaError = item => item?.reason === 'X_HTTP_404' || item?.reason === 'X_HTTP_410';
 const onlyGoneMediaErrors = result => Array.isArray(result?.errors) && result.errors.length > 0 && result.errors.every(goneMediaError);
 const pythonScript = name => fileURLToPath(new URL('../../x_worker/' + name, import.meta.url));
@@ -108,6 +109,8 @@ export class XWatcher {
         delete p.event;
       } else this.pendingStore.file(p.eventRef);
     }
+    const startupNow = Date.now();
+    for (const a of Object.values(this.state.accounts)) this.clampFailedRetry(a, startupNow);
     this.state.version=2;
     this.persist();
     this.pendingStore.collect(new Set(Object.values(this.state.accounts).flatMap(a=>Object.values(a.pending).map(p=>p.eventRef))));
@@ -145,6 +148,22 @@ export class XWatcher {
   headerState(account) {
     account.header ??= emptyProfileMediaState();
     return account.header;
+  }
+  clampFailedRetry(account, now) {
+    let changed = false;
+    if (account.failures > 0 && account.nextAt > now + this.interval) {
+      account.nextAt = now + this.interval;
+      changed = true;
+    }
+    if (account.avatar?.failures > 0 && account.avatar.nextAt > now + profileMediaRetryMs) {
+      account.avatar.nextAt = now + profileMediaRetryMs;
+      changed = true;
+    }
+    if (account.header?.failures > 0 && account.header.nextAt > now + profileMediaRetryMs) {
+      account.header.nextAt = now + profileMediaRetryMs;
+      changed = true;
+    }
+    return changed;
   }
   ingestProfileMedia(kind, name, candidate, now = Date.now()) {
     const a = this.account(name);
@@ -263,8 +282,6 @@ export class XWatcher {
       }
       const tweetCountDelta = (a.fallback?.tweetCountDelta || 0) + delta;
       a.fallback = { source: 'vxtwitter_profile', at: now, tweetCountDelta };
-      const retryCap = Math.max(this.interval, tweetCountDelta > 0 ? 600000 : 900000);
-      a.nextAt = Math.min(a.nextAt, now + retryCap);
       log('X_TIMELINE_FALLBACK_VX', { username: name, reason: fetchReason, tweetCountDelta, avatarUpdated });
       return true;
     } catch (error) {
@@ -276,6 +293,16 @@ export class XWatcher {
   async pollAvatar(name, now = Date.now()) {
     if (this.stopping) return;
     const a = this.account(name);
+    let clamped = false;
+    if (a.avatar?.failures > 0 && a.avatar.nextAt > now + profileMediaRetryMs) {
+      a.avatar.nextAt = now + profileMediaRetryMs;
+      clamped = true;
+    }
+    if (a.header?.failures > 0 && a.header.nextAt > now + profileMediaRetryMs) {
+      a.header.nextAt = now + profileMediaRetryMs;
+      clamped = true;
+    }
+    if (clamped) this.persist();
     const wantAvatar = this.avatarEnabled && typeof this.archive.downloadAvatar === 'function' && now >= ((a.avatar?.nextAt) || 0);
     const wantHeader = this.headerEnabled && typeof this.archive.downloadHeader === 'function' && now >= ((a.header?.nextAt) || 0);
     if (!wantAvatar && !wantHeader) return;
@@ -312,14 +339,14 @@ export class XWatcher {
         const avatar = this.avatarState(a);
         avatar.failures++;
         avatar.reason = failReason;
-        avatar.nextAt = now + Math.min(3600000, 300000 * 2 ** Math.min(avatar.failures, 4));
+        avatar.nextAt = now + profileMediaRetryMs;
         log('X_AVATAR_CHECK_FAILED', { username: name, reason: failReason });
       }
       if (wantHeader) {
         const header = this.headerState(a);
         header.failures++;
         header.reason = failReason;
-        header.nextAt = now + Math.min(3600000, 300000 * 2 ** Math.min(header.failures, 4));
+        header.nextAt = now + profileMediaRetryMs;
         log('X_HEADER_CHECK_FAILED', { username: name, reason: failReason });
       }
       this.persist();
@@ -335,7 +362,7 @@ export class XWatcher {
         const avatar = this.avatarState(a);
         avatar.failures++;
         avatar.reason = safeReason(error);
-        avatar.nextAt = now + Math.min(3600000, 300000 * 2 ** Math.min(avatar.failures, 4));
+        avatar.nextAt = now + profileMediaRetryMs;
         log('X_AVATAR_CHECK_FAILED', { username: name, reason: avatar.reason });
       }
     }
@@ -348,7 +375,7 @@ export class XWatcher {
         const header = this.headerState(a);
         header.failures++;
         header.reason = safeReason(error);
-        header.nextAt = now + Math.min(3600000, 300000 * 2 ** Math.min(header.failures, 4));
+        header.nextAt = now + profileMediaRetryMs;
         log('X_HEADER_CHECK_FAILED', { username: name, reason: header.reason });
       }
     }
@@ -603,7 +630,9 @@ export class XWatcher {
     if(changed)this.persist();
   }
   async pollAccount(name,now) {
-    const a=this.account(name);if(now<a.nextAt)return;
+    const a=this.account(name);
+    if(a.failures>0&&a.nextAt>now+this.interval){a.nextAt=now+this.interval;this.persist();}
+    if(now<a.nextAt)return;
     // A stopped container cannot record fetch errors. Infer a gap from its checkpoint.
     if(a.baseline&&a.lastSuccess&&(!(a.consecutiveTransient||a.consecutive404)||now>a.nextAt+this.interval*2)&&now-a.lastSuccess>this.interval*2)a.gapStart ||= a.lastSuccess;
     const subscribers=this.subscriptions(name);
@@ -718,10 +747,10 @@ export class XWatcher {
       }
       a.failures++;a.reason=fetchReason;
       if(a.baseline) a.gapStart ||= a.lastSuccess;
-      a.nextAt=now+Math.min(3600000,this.interval*2**Math.min(a.failures,6));
+      a.nextAt=now+this.interval;
       if(recoverable(fetchReason)) await this.fallbackProfileCheck(name,a,fetchReason,now);
       else delete a.fallback;
-      if(a.failures===1)this.notice(`X @${name} 監控異常：${a.reason}。將退避重試。`,name,`${name}:fetch:${now}`,undefined,{noticeKey:`monitor:${name}`,noticeKind:'error'});
+      if(a.failures===1)this.notice(`X @${name} 監控異常：${a.reason}。將定時重試。`,name,`${name}:fetch:${now}`,undefined,{noticeKey:`monitor:${name}`,noticeKind:'error'});
       this.persist();
     }
   }

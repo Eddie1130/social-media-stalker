@@ -650,3 +650,60 @@ test('vxTwitter profile fallback recovers avatar on FxTwitter 404, guards stale 
   assert.equal(watcher.account('alice').avatar.failures, 0);
   assert.equal(watcher.account('alice').officialCounts.posts, 50, 'stale vxTwitter cache must not regress tweet count');
 });
+
+test('avatar and header check failures retry every 5 minutes without exponential backoff while successes keep 1-hour interval', async t => {
+  const dir = tempDir(t);
+  const stateDir = path.join(dir, 'state');
+  const root = path.join(dir, 'downloads');
+  fs.mkdirSync(root);
+  const settings = { ownerId: '100', allowedIds: ['100'], users: { 100: { xTargets: { alice: sub('gen1') } } }, xRequests: {} };
+
+  let mode = 'http_error';
+  const fetchImpl = async url => {
+    if (url === 'https://api.fxtwitter.com/alice') {
+      if (mode === 'http_error') return new Response('{}', { status: 503 });
+      if (mode === 'parse_error') return new Response(JSON.stringify({ code: 200, user: { screen_name: 'alice', banner_url: 'https://evil.example/profile_banners/1/2' } }));
+      return new Response(JSON.stringify({
+        code: 200,
+        user: {
+          screen_name: 'alice',
+          id: '42',
+          avatar_url: 'https://pbs.twimg.com/profile_images/7001/ok_normal.jpg',
+          banner_url: 'https://pbs.twimg.com/profile_banners/42/1700000070',
+        },
+      }));
+    }
+    if (url.startsWith('https://api.vxtwitter.com/alice?t=')) {
+      return new Response('{}', { status: 503 });
+    }
+    throw Error('UNEXPECTED_' + url);
+  };
+
+  const watcher = new XWatcher({
+    stateDir,
+    root,
+    settings: () => settings,
+    fetchImpl,
+    env: { X_CHECK_INTERVAL_SECONDS: '300', X_AVATAR_ENABLED: '1', X_HEADER_ENABLED: '1', X_AVATAR_INTERVAL_SECONDS: '3600', X_HEADER_INTERVAL_SECONDS: '3600' },
+  });
+
+  let now = Date.parse('2026-12-10T03:00:00Z');
+  for (let i = 1; i <= 5; i++) {
+    mode = i === 5 ? 'parse_error' : 'http_error';
+    await watcher.pollAvatar('alice', now);
+    const acc = watcher.account('alice');
+    assert.equal(acc.avatar.failures, i);
+    assert.equal(acc.header.failures, i);
+    assert.equal(acc.avatar.nextAt, now + 300000, `avatar failure #${i} must retry in 5 minutes`);
+    assert.equal(acc.header.nextAt, now + 300000, `header failure #${i} must retry in 5 minutes`);
+    now += 300000;
+  }
+
+  mode = 'ok';
+  await watcher.pollAvatar('alice', now);
+  const acc = watcher.account('alice');
+  assert.equal(acc.avatar.failures, 0);
+  assert.equal(acc.header.failures, 0);
+  assert.equal(acc.avatar.nextAt, now + 3600000, 'successful avatar check stays at 1 hour');
+  assert.equal(acc.header.nextAt, now + 3600000, 'successful header check stays at 1 hour');
+});

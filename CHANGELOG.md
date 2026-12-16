@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-16｜X 日常輪詢與頭像／橫幅補查移除指數退避，改為固定 5 分鐘重試
+
+- **移除日常時間軸與頭像／橫幅檢查指數退避並收斂既有狀態（`src/x/x-watch.mjs`、`test/node/x-watch.test.mjs`、`test/node/x-avatar.test.mjs`、`docs/operations/x.md`）**：
+  - 時間軸 `pollAccount()` 失敗後不再依 `failures` 做指數退避（原最長 60 分鐘），亦移除 `fallbackProfileCheck()` 的 10／15 分鐘退避上限覆寫，改為無論累計失敗次數或 vxTwitter 備援成敗皆固定於 `X_CHECK_INTERVAL_SECONDS`（預設 5 分鐘）後重試，同時完整保留 `count=100 → 20` 降級、前 2 次可恢復錯誤靜默、單次告警、缺口補抓、vxTwitter 降級備援與恢復重置邏輯。
+  - 頭像／橫幅 `pollAvatar()` 補查失敗改以固定 5 分鐘（`300s`）重試取代指數退避，正常成功週期維持 1 小時，vxTwitter 頭像備援維持不變。
+  - 啟動與輪詢階段自動將既有 `worker.json` 中處於失敗狀態且 `nextAt` 過長的帳號（含時間軸、頭像與橫幅）安全收斂至最多 5 分鐘內重試，且不影響健康帳號既定排程。
+
 ## 2026-12-15｜X 日常監控與手動連結補齊 vxTwitter 輕量容錯備援與降級健康檢查
 
 - **FxTwitter 時間軸／個人頁／單篇連結容錯與 vxTwitter 輕量備援（`src/x/x-model.mjs`、`src/x/x-watch.mjs`、`docker/compose.x.yml`、`test/node/x-watch.test.mjs`、`test/node/x-avatar.test.mjs`、`docs/operations/x.md`）**：

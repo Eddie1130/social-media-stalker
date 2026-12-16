@@ -936,7 +936,7 @@ test('timeline falls back to count=20 on HTTP 5xx just like 404', async t => {
   assert.ok(f.watcher.account('alice').pending['post:2']);
 });
 
-test('degraded vxTwitter fallback tracks avatar and tweet count delta during FxTwitter outage, caps backoff, and clears on recovery or double failure', async t => {
+test('degraded vxTwitter fallback tracks avatar and tweet count delta during FxTwitter outage, keeps fixed retry interval, and clears on recovery or double failure', async t => {
   const f = fixture(t);
   const base = Date.parse('2026-12-10T00:00:00Z');
   let fxOk = true;
@@ -980,7 +980,7 @@ test('degraded vxTwitter fallback tracks avatar and tweet count delta during FxT
   assert.equal(vxCalls, 0);
   assert.equal(f.watcher.account('alice').failures, 0);
 
-  // Third consecutive failure activates vxTwitter degraded fallback, detects +2 posts, updates avatar, and caps backoff
+  // Third consecutive failure activates vxTwitter degraded fallback, detects +2 posts, updates avatar, and keeps fixed retry interval
   vxTweets = 102;
   const t3 = base + 180000;
   await f.watcher.pollAccount('alice', t3);
@@ -991,7 +991,7 @@ test('degraded vxTwitter fallback tracks avatar and tweet count delta during FxT
   assert.equal(acc.fallback.tweetCountDelta, 2);
   assert.equal(acc.officialCounts.posts, 102);
   assert.equal(acc.avatar.currentVersion, '2000');
-  assert.ok(acc.nextAt <= t3 + 600000, 'new post delta caps retry backoff to at most 10 minutes');
+  assert.equal(acc.nextAt, t3 + f.watcher.interval, 'failed timeline poll retries at configured interval even with vx fallback');
   assert.equal(events(f).filter(e => e.type === 'notice' && /監控異常/.test(e.text)).length, 1);
 
   const degradedHealth = f.watcher.health(t3 + 1000).targets[0];
@@ -1005,6 +1005,7 @@ test('degraded vxTwitter fallback tracks avatar and tweet count delta during FxT
   await f.watcher.pollAccount('alice', t4);
   assert.equal(acc.failures, 2);
   assert.equal(acc.fallback, undefined);
+  assert.equal(acc.nextAt, t4 + f.watcher.interval, 'failed timeline poll keeps fixed retry interval when vx fallback also fails');
   assert.equal(f.watcher.health(t4 + 1000).targets[0].fallbackActive, undefined);
   assert.equal(events(f).filter(e => e.type === 'notice' && /監控異常/.test(e.text)).length, 1, 'no Telegram spam on repeated failure');
 
@@ -1075,4 +1076,166 @@ test('manualRequests falls back to vxTwitter single-post API when FxTwitter retu
   assert.equal(emitted.quote.author, 'bob');
   assert.equal(emitted.quote.statusId, '88');
   assert.equal(emitted.quote.text, 'quoted body');
+});
+
+test('timeline failures retry at fixed 5-minute interval regardless of high failure count or vx fallback outcome', async t => {
+  const f = fixture(t);
+  const interval = 300000;
+  let vxMode = 'ok_same';
+  let fxOk = true;
+  const base = Date.parse('2026-12-10T01:00:00Z');
+  const fetchImpl = async url => {
+    if (url.startsWith('https://api.fxtwitter.com/2/profile/alice/statuses')) {
+      if (!fxOk) return new Response('{}', { status: 404 });
+      return new Response(JSON.stringify({
+        code: 200,
+        results: [{
+          ...post('10'),
+          author: { screen_name: 'alice', id: '42', avatar_url: 'https://pbs.twimg.com/profile_images/1000/old_normal.jpg', tweets: 100 },
+        }],
+      }));
+    }
+    if (url.startsWith('https://api.vxtwitter.com/alice?t=')) {
+      if (vxMode === 'fail') return new Response('{}', { status: 503 });
+      return new Response(JSON.stringify({
+        screen_name: 'alice',
+        profile_image_url: 'https://pbs.twimg.com/profile_images/1000/old_normal.jpg',
+        tweet_count: vxMode === 'ok_delta' ? 105 : 100,
+        fetched_on: Math.floor((base + 3600000) / 1000),
+      }));
+    }
+    return new Response('{}', { status: 404 });
+  };
+  const watcher = new XWatcher({
+    stateDir: f.stateDir,
+    root: f.root,
+    settings: () => f.settings,
+    fetchImpl,
+    archive: f.archive,
+    env: { X_CHECK_INTERVAL_SECONDS: '300' },
+  });
+
+  await watcher.pollAccount('alice', base);
+  fxOk = false;
+  let now = base + interval;
+  // First two recoverable failures stay silent with failures=0 and retry in 5 minutes
+  for (let i = 0; i < 2; i++) {
+    await watcher.pollAccount('alice', now);
+    assert.equal(watcher.account('alice').failures, 0);
+    assert.equal(watcher.account('alice').nextAt, now + interval);
+    now = watcher.account('alice').nextAt;
+  }
+
+  // Sustained failures up to failures=8 keep exact now + 300000 across vx fallback modes
+  const modes = ['ok_same', 'ok_delta', 'fail', 'ok_same', 'fail', 'ok_delta', 'fail', 'ok_same'];
+  for (let i = 0; i < modes.length; i++) {
+    vxMode = modes[i];
+    await watcher.pollAccount('alice', now);
+    const acc = watcher.account('alice');
+    assert.equal(acc.failures, i + 1);
+    assert.equal(acc.nextAt, now + interval, `failure #${i + 1} (${vxMode}) must schedule fixed 5-min retry`);
+    now = acc.nextAt;
+  }
+  assert.equal(events(f).filter(e => e.type === 'notice' && /監控異常/.test(e.text)).length, 1);
+
+  fxOk = true;
+  await watcher.pollAccount('alice', now);
+  assert.equal(watcher.account('alice').failures, 0);
+  assert.equal(watcher.account('alice').nextAt, now + interval);
+  assert.equal(events(f).filter(e => e.type === 'notice' && /監控已恢復/.test(e.text)).length, 1);
+});
+
+test('persisted long backoff nextAt for failed accounts is clamped on startup and poll without altering healthy schedules', async t => {
+  const f = fixture(t);
+  const interval = 300000;
+  const nowReal = Date.now();
+  const healthyAvatarNextAt = nowReal + 2400000;
+  const a = f.watcher.account('alice');
+  a.baseline = true;
+  a.lastSuccess = nowReal - 7200000;
+  a.failures = 5;
+  a.reason = 'X_HTTP_404';
+  a.nextAt = nowReal + 3600000;
+  a.avatar = {
+    baseline: true,
+    nextAt: healthyAvatarNextAt,
+    lastCheckedAt: nowReal - 1200000,
+    failures: 0,
+    nextIndex: 1,
+    currentVersion: null,
+    userId: null,
+    records: {},
+    history: [],
+    historyDirty: false,
+  };
+  a.header = {
+    baseline: true,
+    nextAt: nowReal + 3600000,
+    lastCheckedAt: nowReal - 7200000,
+    failures: 4,
+    nextIndex: 1,
+    currentVersion: null,
+    userId: null,
+    records: {},
+    history: [],
+    historyDirty: false,
+  };
+  f.watcher.persist();
+
+  const beforeStart = Date.now();
+  const restarted = new XWatcher({
+    stateDir: f.stateDir,
+    root: f.root,
+    settings: () => f.settings,
+    fetchImpl: f.fetchImpl,
+    archive: f.archive,
+    env: { X_CHECK_INTERVAL_SECONDS: '300', X_AVATAR_INTERVAL_SECONDS: '3600', X_HEADER_INTERVAL_SECONDS: '3600' },
+  });
+  const afterStart = Date.now();
+
+  const reloaded = restarted.account('alice');
+  assert.ok(reloaded.nextAt >= beforeStart + interval && reloaded.nextAt <= afterStart + interval, 'failed timeline nextAt clamped on startup');
+  assert.ok(reloaded.header.nextAt >= beforeStart + interval && reloaded.header.nextAt <= afterStart + interval, 'failed header nextAt clamped on startup');
+  assert.equal(reloaded.avatar.nextAt, healthyAvatarNextAt, 'healthy avatar 1-hour schedule must not be clamped');
+
+  const persisted = JSON.parse(fs.readFileSync(restarted.file, 'utf8'));
+  assert.equal(persisted.accounts.alice.nextAt, reloaded.nextAt);
+  assert.equal(persisted.accounts.alice.header.nextAt, reloaded.header.nextAt);
+
+  // Also verify clamping during pollAccount / pollAvatar for synthetic timestamps
+  const synthNow = Date.parse('2026-12-10T02:00:00Z');
+  reloaded.nextAt = synthNow + 3600000;
+  reloaded.avatar.failures = 3;
+  reloaded.avatar.nextAt = synthNow + 3600000;
+  reloaded.header.nextAt = synthNow + 3600000;
+  let timelineCalls = 0;
+  let profileCalls = 0;
+  restarted.archive = new XArchive({ root: f.root, fetchImpl: async () => new Response('{}', { status: 404 }) });
+  restarted.fetchImpl = async url => {
+    if (url.startsWith('https://api.fxtwitter.com/2/profile/alice/statuses')) {
+      timelineCalls++;
+      return new Response('{}', { status: 404 });
+    }
+    if (url === 'https://api.fxtwitter.com/alice') {
+      profileCalls++;
+      return new Response('{}', { status: 404 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  await restarted.pollAccount('alice', synthNow);
+  await restarted.pollAvatar('alice', synthNow);
+  assert.equal(timelineCalls, 0);
+  assert.equal(profileCalls, 0);
+  assert.equal(reloaded.nextAt, synthNow + interval);
+  assert.equal(reloaded.avatar.nextAt, synthNow + interval);
+  assert.equal(reloaded.header.nextAt, synthNow + interval);
+
+  await restarted.pollAccount('alice', synthNow + interval);
+  await restarted.pollAvatar('alice', synthNow + interval);
+  assert.ok(timelineCalls > 0, 'clamped timeline account polls after 5 minutes');
+  assert.equal(profileCalls, 1, 'clamped avatar/header poll after 5 minutes');
+  assert.equal(reloaded.nextAt, synthNow + interval * 2);
+  assert.equal(reloaded.avatar.nextAt, synthNow + interval * 2);
+  assert.equal(reloaded.header.nextAt, synthNow + interval * 2);
 });
