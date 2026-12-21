@@ -1239,3 +1239,176 @@ test('persisted long backoff nextAt for failed accounts is clamped on startup an
   assert.equal(reloaded.avatar.nextAt, synthNow + interval * 2);
   assert.equal(reloaded.header.nextAt, synthNow + interval * 2);
 });
+
+test('pool alerting supports low-active threshold, escalation to active=0, recovery, and flap cooldown', async t => {
+  const f = fixture(t);
+  assert.throws(() => new XWatcher({ ...f, settings: () => f.settings, env: { ...f.env, X_POOL_MIN_ACTIVE: '0' } }), /X_INVALID_POOL_MIN_ACTIVE/);
+  assert.throws(() => new XWatcher({ ...f, settings: () => f.settings, env: { ...f.env, X_POOL_ALERT_COOLDOWN_SECONDS: '-1' } }), /X_INVALID_POOL_ALERT_COOLDOWN/);
+
+  const watcher = new XWatcher({
+    ...f,
+    settings: () => f.settings,
+    env: { ...f.env, X_HISTORY_ENABLED: '1', X_POOL_MIN_ACTIVE: '2', X_POOL_ALERT_COOLDOWN_SECONDS: '3600' },
+  });
+  let poolReply = { status: 'ready', total: 3, active: 1, inactive: 2, locked: 0, available: 1, nextAvailableAt: null };
+  watcher.child = async () => JSON.stringify(poolReply);
+
+  // 1) Low-active threshold (< 2): 2 checks silent, 3rd check alerts once, 4th check deduplicated
+  const sortedPoolNotices = () => events(f).filter(e => e.noticeKey === 'pool').sort((a, b) => a.at - b.at);
+  for (let i = 0; i < 4; i++) {
+    await watcher.refreshPool(1000 + i * 30000);
+  }
+  let poolNotices = sortedPoolNotices();
+  assert.equal(poolNotices.length, 1);
+  assert.equal(poolNotices[0].noticeKind, 'error');
+  assert.match(poolNotices[0].text, /active=1 < 門檻 2/);
+  assert.equal(watcher.state.pool.degraded, true);
+  assert.equal(watcher.state.poolAlertLevel, 'low');
+
+  // 2) Escalation to active=0 updates alert immediately without being suppressed by low-water warning
+  poolReply = { status: 'unavailable', total: 3, active: 0, inactive: 3, locked: 0, available: 0, nextAvailableAt: null };
+  await watcher.refreshPool(121000);
+  await watcher.refreshPool(151000); // deduplicated while still active=0
+  poolNotices = sortedPoolNotices();
+  assert.equal(poolNotices.length, 2);
+  assert.equal(poolNotices[1].noticeKind, 'error');
+  assert.match(poolNotices[1].text, /active=0 \/ total=3，inactive=3/);
+  assert.match(poolNotices[1].text, /FxTwitter／vxTwitter 監控不受影響/);
+  assert.equal(watcher.state.poolAlertLevel, 'empty');
+
+  // 3) Partial recovery (0 -> 1, still < 2) updates alert back to low
+  poolReply = { status: 'ready', total: 4, active: 1, inactive: 3, locked: 0, available: 1, nextAvailableAt: null };
+  await watcher.refreshPool(181000);
+  poolNotices = sortedPoolNotices();
+  assert.equal(poolNotices.length, 3);
+  assert.equal(poolNotices[2].noticeKind, 'error');
+  assert.equal(watcher.state.poolAlertLevel, 'low');
+
+  // 4) Full recovery (active >= 2) emits one recovery notice and clears warned state
+  poolReply = { status: 'ready', total: 5, active: 2, inactive: 3, locked: 0, available: 2, nextAvailableAt: null };
+  await watcher.refreshPool(211000);
+  await watcher.refreshPool(241000);
+  poolNotices = sortedPoolNotices();
+  assert.equal(poolNotices.length, 4);
+  assert.equal(poolNotices[3].noticeKind, 'recovery');
+  assert.match(poolNotices[3].text, /active=2/);
+  assert.equal(watcher.state.poolWarned, false);
+  assert.equal(watcher.state.pool.degraded, false);
+
+  // 5) Rapid flap back to active=0 within 3600s cooldown does not spam alerts; alerts again after cooldown
+  poolReply = { status: 'unavailable', total: 5, active: 0, inactive: 5, locked: 0, available: 0, nextAvailableAt: null };
+  for (let i = 0; i < 3; i++) {
+    await watcher.refreshPool(271000 + i * 30000);
+  }
+  assert.equal(events(f).filter(e => e.noticeKey === 'pool').length, 4, 'cooldown suppresses rapid flap re-alert');
+  await watcher.refreshPool(121000 + 3600000 + 1000);
+  assert.equal(events(f).filter(e => e.noticeKey === 'pool').length, 5, 'alert fires again once cooldown expires');
+});
+
+test('active=0 defers history backfill and relationship scans cleanly without crash loops while daily monitoring continues, then auto-resumes on active>=1', async t => {
+  const f = fixture(t);
+  f.env.X_HISTORY_ENABLED = '1';
+  f.env.X_RELATIONSHIPS_ENABLED = '1';
+  const base = Date.parse('2026-12-20T00:00:00Z');
+  let poolReply = { status: 'unavailable', total: 3, active: 0, inactive: 3, locked: 0, available: 0, nextAvailableAt: null };
+  let historyRuns = 0;
+  const relSpawns = [];
+  f.watcher.child = async () => JSON.stringify(poolReply);
+  f.watcher.historyRunner = async (job, { out }) => {
+    historyRuns++;
+    fs.writeFileSync(path.join(out, `${job.username}_posts.jsonl`), JSON.stringify({
+      id: '500', username: job.username, text: 'from backfill', date: '2025-01-01T00:00:00Z', media: { images: [] },
+    }) + '\n');
+    return { status: 'complete', start: '2025-01-01' };
+  };
+  f.watcher.spawnRelationship = name => {
+    relSpawns.push(name);
+    return new EventEmitter();
+  };
+
+  // Enqueue both an explicit history request and an uncovered downtime gap backfill
+  const reqId = '100-50-0';
+  f.settings.xRequests[reqId] = { id: reqId, userId: '100', type: 'history', username: 'alice', at: base };
+  const gapJob = f.watcher.enqueueHistory({ username: 'alice', start: '2026-12-18', end: '2026-12-20', gap: true, gapSince: base - 86400000, gapAnchor: 'post:999999' }, base + 1);
+
+  // Run several cycles across 35 minutes while active=0: daily monitoring still succeeds, zero history/relationship spawns
+  await f.watcher.cycle(base);
+  f.set([post('2'), post('1')]);
+  await f.watcher.cycle(base + 60000);
+  await f.watcher.cycle(base + 120000);
+  await f.watcher.cycle(base + 180000);
+  await f.watcher.cycle(base + 2100000); // past 15-min fallback deferral window
+
+  assert.equal(historyRuns, 0, 'must not spawn history subprocess while pool active=0');
+  assert.deepEqual(relSpawns, [], 'must not spawn relationship subprocess while pool active=0');
+  assert.equal(events(f).filter(e => e.type === 'post').length, 1, 'daily FxTwitter monitoring stays operational');
+  assert.equal(events(f).filter(e => /歷史回補已開始/.test(e.text || '')).length, 0, 'no false started notice while active=0');
+  assert.equal(events(f).filter(e => e.noticeKey === 'pool' && e.noticeKind === 'error').length, 1, 'exactly one pool alert');
+
+  const explicitJob = Object.values(f.watcher.state.history).find(j => j.requestIds.includes(reqId));
+  assert.equal(explicitJob.status, 'retry');
+  assert.equal(explicitJob.reason, 'X_NO_ACCOUNT_AVAILABLE');
+  assert.equal(explicitJob.attempts, 0, 'deferral does not consume retry budget');
+  assert.equal(gapJob.status, 'retry');
+  assert.equal(gapJob.reason, 'X_NO_ACCOUNT_AVAILABLE');
+  const progressNoticesWhileWaiting = events(f).filter(e => e.noticeKey === `history:${explicitJob.id}`).length;
+  assert.ok(progressNoticesWhileWaiting <= 1, 'deferred history progress notice must not spam');
+
+  const degradedHealth = f.watcher.health(base + 2100000);
+  assert.equal(degradedHealth.pool.active, 0);
+  assert.equal(degradedHealth.pool.degraded, true);
+  assert.equal(degradedHealth.relationships.status, 'deferred');
+  assert.equal(degradedHealth.relationships.reason, 'X_NO_ACCOUNT_AVAILABLE');
+  assert.equal(degradedHealth.relationships.pendingTargets, 1);
+
+  // Operator adds a valid account (active=1, available=1): both history and relationships auto-resume cleanly
+  poolReply = { status: 'ready', total: 4, active: 1, inactive: 3, locked: 0, available: 1, nextAvailableAt: null };
+  const recoverAt = base + 2160000;
+  await f.watcher.cycle(recoverAt);
+  await f.watcher.historyTask;
+  assert.equal(historyRuns, 1, 'history job resumes immediately on active>=1');
+  assert.equal(events(f).filter(e => e.noticeKey === 'pool' && e.noticeKind === 'recovery').length, 1);
+
+  // Drain second deferred job (gapJob), then relationships automatically resume once history finishes
+  await f.watcher.cycle(recoverAt + 31000);
+  await f.watcher.historyTask;
+  assert.equal(historyRuns, 2);
+  await f.watcher.cycle(recoverAt + 62000);
+  assert.deepEqual(relSpawns, ['alice'], 'relationship scan auto-resumes once active>=1 and history is clear');
+  f.watcher.relationshipProcess.emit('close', 0);
+  assert.equal(f.watcher.health(recoverAt + 63000).relationships.status, 'idle');
+});
+
+test('relationship scans auto-resume immediately when active returns after exit code 4 or 7 with active=0', async t => {
+  const f = fixture(t);
+  f.env.X_RELATIONSHIPS_ENABLED = '1';
+  const spawns = [];
+  f.watcher.spawnRelationship = name => {
+    spawns.push(name);
+    return new EventEmitter();
+  };
+  let poolReply = { status: 'unavailable', total: 3, active: 0, inactive: 3, locked: 0, available: 0, nextAvailableAt: null };
+  f.watcher.child = async () => JSON.stringify(poolReply);
+
+  const now = Date.now();
+  // Case 1: child exits 4 before pool was known empty, then refreshPool observes active=0, then active=1
+  f.watcher.pollRelationships(now);
+  assert.deepEqual(spawns, ['alice']);
+  f.watcher.relationshipProcess.emit('close', 4);
+  await f.watcher.refreshPool(now + 1000);
+  assert.equal(f.watcher.relationshipPoolWait.waitingForActive, true);
+  poolReply = { status: 'ready', total: 4, active: 1, inactive: 3, locked: 0, available: 1, nextAvailableAt: null };
+  await f.watcher.refreshPool(now + 32000);
+  f.watcher.pollRelationships(now + 32000);
+  assert.deepEqual(spawns, ['alice', 'alice'], 'resumes immediately after active=0 -> active=1 without waiting 15m');
+
+  // Case 2: child exits 7 (suspected ban 6h backoff), pool drops to active=0, then new account restores active=1
+  f.watcher.relationshipProcess.emit('close', 7);
+  assert.ok(f.watcher.relationshipPoolRetryAt >= now + 5 * 3600000);
+  poolReply = { status: 'unavailable', total: 4, active: 0, inactive: 4, locked: 0, available: 0, nextAvailableAt: null };
+  await f.watcher.refreshPool(now + 64000);
+  poolReply = { status: 'ready', total: 5, active: 1, inactive: 4, locked: 0, available: 1, nextAvailableAt: null };
+  await f.watcher.refreshPool(now + 95000);
+  f.watcher.pollRelationships(now + 95000);
+  assert.deepEqual(spawns, ['alice', 'alice', 'alice'], 'fresh active account wakes 6h ban backoff');
+});

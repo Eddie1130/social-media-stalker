@@ -65,6 +65,8 @@ flowchart TD
 | `X_RELATIONSHIP_PAGE_DELAY_MIN`／`MAX` | `3.0`／`7.0` | 追蹤關係每頁之間的隨機停頓（秒），避免零延遲連發數百頁 |
 | `X_RELATIONSHIP_DAILY_PAGE_BUDGET` | `300` | 追蹤關係 UTC 單日全域頁數上限（達標即保存游標至隔日續傳；`0` 不限制） |
 | `X_ACCOUNTS_DIR` | `./data/x-accounts` | 主機端 `twscrape` 帳號池目錄（內含 `accounts.db`） |
+| `X_POOL_MIN_ACTIVE` | `1` | 帳號池最低可用帳號門檻（`1–100`）；低於門檻或 `active=0` 時告警 |
+| `X_POOL_ALERT_COOLDOWN_SECONDS` | `3600` | 帳號池短時間震盪重發告警冷卻秒數（`0–604800`）；等級升級（`low → empty`）不受冷卻延遲 |
 | `X_CPU_LIMIT` | `0.5` | X 容器 CPU 核心上限（NAS 不支援 CFS quota 時須設為 `0`） |
 | `X_MEMORY_LIMIT` | `768m` | 整個 X 容器（含 Python 子程序）的記憶體上限 |
 | `X_NODE_OPTIONS` | `--max-old-space-size=384` | 限制 Node.js 舊世代 heap，保留記憶體給 Python 子程序 |
@@ -99,26 +101,74 @@ flowchart TD
 
 ---
 
-## 四、設定 twscrape 帳號池
+## 四、設定與維運 twscrape 帳號池
 
-日常 FxTwitter 抓取不需要帳號池；**歷史回補、缺口補抓與追蹤關係快照**需要至少一個有效的 X 登入 session。憑證僅由管理員於主機端操作，絕不透過 Telegram 傳送或顯示。
+日常 FxTwitter／vxTwitter 抓取與單篇手動下載不需要帳號池；**歷史回補、停機缺口補抓與追蹤關係快照**需要至少一個有效的 X 登入 session。憑證僅由管理員於主機端操作，絕不透過 Telegram、命令列參數或 Git 傳送或保存。
 
-若已有既有 `accounts.db`，請先停止原程序（或使用 SQLite online backup，勿直接複製仍有未提交 WAL 的主檔），再放入 `X_ACCOUNTS_DIR`。欲透過互動提示安全新增 Cookies：
+> **重要**：`twscrape` 自動帳密登入目前會觸發 X 反機器人攔截（**error 366**）而失敗。新增或替換帳號時請務必採用「**手動瀏覽器登入 ＋ `add-cookie` 匯入**」，切勿執行 `twscrape login_accounts`。
+
+### 4.1 安全檢查帳號池狀態（不外洩帳密與帳號名稱）
+
+可透過輔助腳本 `./scripts/x-pool.sh`（或直接執行 `x_history_worker.py status --detail`）唯讀檢查帳號池計數與匿名化槽位診斷（僅回傳槽位序號、`active`、`hasCookies`、`hasProxy`、`activeLocks` 與固定列舉 `errorCategory`，絕不輸出使用者名稱、Cookie 或代理帳密）：
 
 ```sh
-./igctl stop x-watch
-./igctl run --rm --no-deps x-watch python3 /app/x_worker/x_history_worker.py import-cookie \
-  --accounts-db /app/x-accounts/accounts.db --account archive01
-./igctl run --rm --no-deps x-watch python3 /app/x_worker/x_history_worker.py status --accounts-db /app/x-accounts/accounts.db
-./igctl up -d x-watch
+./scripts/x-pool.sh status --detail
 ```
 
-- `archive01` 為本機帳號池識別名稱；互動提示（或 `--cookie-file` 支援 Netscape／JSON／Cookie header 格式）需提供 `auth_token` 與 `ct0`，切勿放入命令列參數或 Git。
-- **獨立代理與固定 User-Agent 綁定（選用）**：`import-cookie` 支援 `--proxy <http|https|socks5|socks5h URL|none>` 與 `--user-agent "<UA>"`，可為每個帳號綁定獨立的靜態住宅／ISP 代理與固定指紋（請勿使用免費公開代理，以免遭竊 Cookie 或秒封；輸出 JSON 僅顯示 `hasProxy` 不外洩帳密）。
-- **保留端點冷卻鎖**：重匯 Cookie（`import-cookie` 或 `X_COOKIE_FILE` 同步）與子程序重啟皆明確保留 `accounts.db` 既有的各端點 rate-limit `locks`，不解鎖冷卻中端點以避免立即再觸發 429；`X_COOKIE_FILE` 透過內容＋`mtime_ns` 雜湊標記防止子程序重啟誤將已失效 Cookie 重新啟用。
+範例輸出（已去識別化）：
+
+```json
+{
+  "status": "unavailable",
+  "total": 3,
+  "active": 0,
+  "inactive": 3,
+  "locked": 0,
+  "available": 0,
+  "nextAvailableAt": null,
+  "slots": [
+    {"index": 1, "active": false, "locked": false, "activeLocks": 0, "nextUnlockAt": null, "hasCookies": true, "hasProxy": false, "errorCategory": "suspended_or_locked", "lastUsed": "2026-12-20 10:00:00"}
+  ]
+}
+```
+
+### 4.2 手動瀏覽器登入並透過 `add-cookie` 新增帳號（逐步操作）
+
+若既有 `accounts.db` 來自其他機器，請先停止原程序（或使用 SQLite online backup，勿直接複製仍有未提交 WAL 的主檔），再放入 `X_ACCOUNTS_DIR`。欲補入新帳號（不須刪除既有停權槽位，`twscrape` 僅會選用 `active=1` 帳號）：
+
+1. **於一般瀏覽器手動登入 X**：在獨立瀏覽器設定檔開啟 `https://x.com`，手動完成登入與任何圖形／信箱驗證（確認可正常瀏覽時間軸與搜尋頁）。
+2. **匯出 `auth_token` 與 `ct0`**：
+   - 方法 A（開發者工具）：開啟 DevTools → **Application → Cookies → `https://x.com`**，僅複製 `auth_token` 與 `ct0` 兩個值（或存成權限 `0600` 的暫存檔，格式可為 `auth_token=...; ct0=...`、JSON 物件 `{"auth_token":"...","ct0":"..."}`、瀏覽器 Cookie 擴充匯出的 JSON 陣列或 Netscape `cookies.txt`；若同時含 `x.com` 與 `twitter.com`，系統自動優先採用 `x.com`）。
+   - 方法 B（Cookie 擴充匯出）：以可信任的本機瀏覽器擴充匯出 `x.com` 的 JSON 或 Netscape `cookies.txt` 暫存檔並設為 `chmod 600`。
+3. **執行安全匯入（自動停機寫入、檢查狀態並重啟 `x-watch`）**：
+   - **互動式遮蔽輸入**（推薦，終端不會回顯 Cookie）：
+     ```sh
+     ./scripts/x-pool.sh add-cookie --account archive04
+     ```
+   - **從本機暫存檔匯入**（透過 `stdin` 導流，Cookie 不會進入 `ps` 或容器參數；匯入後請立即刪除暫存檔）：
+     ```sh
+     chmod 600 /tmp/x-new-cookie.json
+     ./scripts/x-pool.sh add-cookie --account archive04 --cookie-file /tmp/x-new-cookie.json
+     rm -f /tmp/x-new-cookie.json
+     ```
+   - 若不想由腳本自動重啟容器，可改用底層指令：
+     ```sh
+     ./igctl stop x-watch
+     ./igctl run --rm --no-deps x-watch python3 /app/x_worker/x_history_worker.py add-cookie \
+       --accounts-db /app/x-accounts/accounts.db --account archive04
+     ./igctl run --rm -T --no-deps x-watch python3 /app/x_worker/x_history_worker.py status \
+       --accounts-db /app/x-accounts/accounts.db --detail
+     ./igctl up -d --no-build tiktok-vpn x-watch
+     ```
+4. **確認自動恢復**：確認輸出 `active >= 1`、`available >= 1` 後，`x-watch` 將於 30 秒內自動偵測恢復、清除 Telegram 帳號池告警，並自動續跑先前延後的歷史回補、缺口補抓與追蹤關係掃描。
+
+### 4.3 帳號池保護、告警與降級規則
+
+- **`--account` 命名與代理綁定**：`archive04` 為本機帳號池識別名稱，切勿將真實 Cookie 放入命令列參數或 Git。`add-cookie`／`import-cookie` 亦支援 `--proxy <http|https|socks5|socks5h URL|none>` 與 `--user-agent "<UA>"`，可為每個帳號綁定獨立的靜態住宅／ISP 代理與固定指紋（請勿使用免費公開代理；輸出 JSON 僅顯示 `hasProxy` 不外洩帳密）。
+- **保留端點冷卻鎖**：重匯 Cookie（`add-cookie`／`import-cookie` 或 `X_COOKIE_FILE` 同步）與子程序重啟皆明確保留 `accounts.db` 既有的各端點 rate-limit `locks`，不解鎖冷卻中端點以避免立即再觸發 429；`X_COOKIE_FILE` 透過內容＋`mtime_ns` 雜湊標記防止子程序重啟誤將已失效 Cookie 重新啟用。
 - **過濾內嵌貼文避免污染分頁**：`x_archive.py` 透過 `PrimaryTweetAPI` 解析 `twscrape` 原始回應，僅將 `TimelineTweet` 主貼文 ID 納入搜尋結果與 `limit` 計數（若回應缺主貼文結構則 fail-closed 報錯），避免內嵌的 quote／parent 貼文誤算為該頁結果或觸發假分頁上限。
-- 帳號池計數每 30 秒唯讀更新。所有帳號限流或暫無可用帳號時，回補會保留 SQLite 進度安靜等待（`X_NO_ACCOUNT_AVAILABLE` 不消耗重試次數、不發暫停通知），帳號恢復後自動續跑。
-- 帳號池連續 3 次檢查無啟用帳號或讀取失敗時才通知 Bot 擁有者，恢復後自動刪除原告警訊息。
+- **告警、去重與冷卻**：帳號池計數每 30 秒唯讀更新（啟動時立即重讀）。當 `active=0` 或 `active < X_POOL_MIN_ACTIVE` 連續 3 次檢查（約 60 秒）時透過既定 Telegram 告警路由（`noticeKey: 'pool'`）通知 Bot 擁有者，同等級狀態去重不洗版、震盪重發受 `X_POOL_ALERT_COOLDOWN_SECONDS`（預設 3600 秒）節流、等級升級（如 `low → empty`）立即就地更新；恢復至 `active >= X_POOL_MIN_ACTIVE` 時發出恢復通知（自動清理原告警訊息）。
+- **`active=0` 顯式優雅降級與自動續跑**：當 `active=0` 時，日常 FxTwitter／vxTwitter 監控與手動連結不受影響且容器維持健康；歷史回補（含缺口補抓）與追蹤關係掃描皆在排程層直接延後並標示 `X_NO_ACCOUNT_AVAILABLE`（不重複啟動 Python 子程序空轉、不消耗重試次數、不寫入或誤標不完整快照、且 `x_relationships.py` 仍會安全重播先前已完成但未提交的 pending 觀測），Archive Viewer 與 `x/health.json` 同步顯示 `pool.degraded=true` 與 `relationships.status=deferred`。一旦補入有效帳號使 `active >= 1` 且 `available >= 1`，延後中的歷史回補與追蹤關係掃描將於下一次檢查自動續跑。
 
 ---
 
@@ -148,7 +198,8 @@ flowchart TD
 | --- | --- |
 | FxTwitter HTTP 404／408／429／5xx 或網路錯誤 | 時間軸 `count=100` 遇 404／5xx 先降回 `count=20`；前 2 次連續可恢復失敗靜默處理，連續 3 次輪詢失敗才告警一次，並切換至 `api.vxtwitter.com` 個人頁輕量降級備援（以 15 分鐘時間桶避開 24 小時邊緣快取，維持頭像、官方計數與新貼文計數偵測、保持容器健康且不重複告警）；無論累計失敗次數或備援成敗，時間軸失敗後一律固定以 `X_CHECK_INTERVAL_SECONDS`（預設 5 分鐘）重試、不再指數退避（啟動與輪詢亦會自動將既有狀態檔中過長的失敗重試時間收斂至 5 分鐘內）；頭像／橫幅個人頁補查失敗同樣固定每 5 分鐘重試（成功後維持 1 小時週期）；單篇手動連結下載遇 404／5xx 同步回退至 `api.vxtwitter.com/{user}/status/{id}`；橫幅（`header_photo`）與完整時間軸內容待 FxTwitter 恢復或未來選配付費 API 時補齊 |
 | 媒體下載失敗 | 連續 3 次失敗才發單一彙整告警，恢復清除；磁碟滿、權限或非法路徑則立即告警 |
-| 歷史回補一直顯示等待 | 確認 `x-watch` 運行中、`X_HISTORY_ENABLED=1`，並執行 `x_history_worker.py status` 檢查帳號池有效數 |
+| `twscrape` 帳號池全滅（`active=0`）或自動登入 error 366 | 日常 FxTwitter／vxTwitter 監控不受影響；歷史回補與追蹤關係掃描自動延後並透過 Telegram 告警。切勿使用 `twscrape` 自動登入，請依第四節執行 `./scripts/x-pool.sh status --detail` 檢查並透過手動瀏覽器登入＋`./scripts/x-pool.sh add-cookie` 補入新帳號，恢復後所有延後任務自動續跑 |
+| 歷史回補一直顯示等待 | 確認 `x-watch` 運行中、`X_HISTORY_ENABLED=1`，並執行 `./scripts/x-pool.sh status --detail` 檢查帳號池有效數與鎖定狀態 |
 | NAS 啟動報 `NanoCPUs can not be set` | 於 NAS `.env` 設定 `X_CPU_LIMIT=0` 後重建容器（見 [NAS 執行環境](nas.md#cpu-cfs-相容設定)） |
 | 資源不足導致 OOM | 預設 `768m` / `0.5 CPU` 以 J4125／6 GB NAS 為起點；大量回補若超限請調高上限或設 `X_HISTORY_ENABLED=0` 暫停，**勿刪狀態檔** |
 

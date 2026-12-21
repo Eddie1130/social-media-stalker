@@ -495,6 +495,21 @@ async def scan_direction(
     return commit_observation(root, name, kind, uid, checkpoint, file, pending_file), retry
 
 
+def replay_pending_observations(root, name, directory):
+    pending_files = {}
+    replayed = {}
+    if directory:
+        for kind in KINDS:
+            file = directory / f"observation-{name.lower()}-{kind}.json"
+            pending_files[kind] = file
+            checkpoint = resume_checkpoint(file)
+            if checkpoint:
+                uid = account_id(checkpoint["target"])
+                complete = commit_observation(root, name, kind, uid, checkpoint, directory / f"{uid}-{kind}.json", file)
+                replayed[kind] = (uid, complete)
+    return pending_files, replayed
+
+
 async def collect(
     api,
     root,
@@ -520,17 +535,7 @@ async def collect(
             kind for kind in KINDS
             if (following_interval > 0 if kind == "following" else followers_interval > 0)
         )
-    pending_files = {}
-    replayed = {}
-    if directory:
-        for kind in KINDS:
-            file = directory / f"observation-{name.lower()}-{kind}.json"
-            pending_files[kind] = file
-            checkpoint = resume_checkpoint(file)
-            if checkpoint:
-                uid = account_id(checkpoint["target"])
-                complete = commit_observation(root, name, kind, uid, checkpoint, directory / f"{uid}-{kind}.json", file)
-                replayed[kind] = (uid, complete)
+    pending_files, replayed = replay_pending_observations(root, name, directory)
     if not selected_kinds:
         return True
     try:
@@ -600,7 +605,7 @@ def _parse_cli(argv):
 
 def main(argv=None):
     args = _parse_cli(sys.argv[1:] if argv is None else argv)
-    if not os.path.isfile(args.accounts):
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", args.name):
         return 1
     kinds = None
     if args.kinds:
@@ -608,6 +613,20 @@ def main(argv=None):
         if not parts or any(part not in KINDS for part in parts):
             return 1
         kinds = tuple(dict.fromkeys(parts))
+    worker_dir = Path(__file__).resolve().parent
+    if str(worker_dir) not in sys.path:
+        sys.path.insert(0, str(worker_dir))
+    import x_history_worker
+    try:
+        pool = x_history_worker.pool_status(args.accounts)
+    except ValueError:
+        return 1
+    if not pool["active"]:
+        try:
+            replay_pending_observations(args.root, args.name, Path(args.state) / "relationships" if args.state else None)
+        except (sqlite3.Error, OSError):
+            return 5
+        return 4
     os.environ.update(TWS_LOG_LEVEL="CRITICAL", TWS_TELEMETRY="0")
     with open(os.devnull, "w") as quiet, redirect_stdout(quiet), redirect_stderr(quiet):
         from twscrape import API

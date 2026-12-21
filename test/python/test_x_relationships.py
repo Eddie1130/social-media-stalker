@@ -324,3 +324,40 @@ class XRelationshipTest(unittest.TestCase):
             db.execute("INSERT INTO snapshot_diagnostics VALUES(1, NULL)")
             db.commit()
         self.assertEqual(relationships.recent_finished_directions(alt_root, "100"), {})
+
+    def test_main_defers_cleanly_when_pool_active_is_zero_and_still_replays_pending_observation(self):
+        accounts_db = self.state / "accounts.db"
+        accounts_db.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(accounts_db)) as conn:
+            conn.execute("CREATE TABLE accounts(username TEXT, active INTEGER, locks TEXT)")
+            conn.executemany("INSERT INTO accounts VALUES(?,?,?)", [("a1", 0, "{}"), ("a2", 0, "{}"), ("a3", 0, "{}")])
+            conn.commit()
+
+        # Existing mid-scan cursor checkpoint must be preserved untouched while active=0
+        self.checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint_payload = {"expected": 10, "cursor": "cur-keep", "rows": {"1": "alice"}, "profiles": {}, "lastProgressAt": int(relationships.time.time())}
+        self.checkpoint.write_text(json.dumps(checkpoint_payload), encoding="utf-8")
+
+        rc = relationships.main(["watched", str(self.root), str(accounts_db), str(self.state)])
+        self.assertEqual(rc, 4)
+        self.assertFalse(self.database.exists(), "must not create incomplete snapshot while pool active=0")
+        self.assertEqual(json.loads(self.checkpoint.read_text(encoding="utf-8"))["cursor"], "cur-keep")
+
+        # An already-finished pending observation still commits cleanly even when active=0 (no silent data loss)
+        pending_payload = {
+            "target": "100",
+            "expected": 1,
+            "rows": {"1": "alice"},
+            "profiles": {},
+            "hadErrors": False,
+            "observation": {
+                "id": "a" * 32,
+                "scanStatus": "exhausted",
+                "diagnostics": {"pages": 1, "rawRows": 1, "reason": "explicit_end"},
+            },
+        }
+        self.pending.write_text(json.dumps(pending_payload), encoding="utf-8")
+        rc2 = relationships.main(["watched", str(self.root), str(accounts_db), str(self.state)])
+        self.assertEqual(rc2, 4)
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(self.query("SELECT completeness FROM snapshots WHERE kind='followers'"), [("exact",)])

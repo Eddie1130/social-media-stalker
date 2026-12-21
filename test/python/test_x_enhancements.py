@@ -372,6 +372,63 @@ class AccountPoolCooldownTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue((self.db.parent / ".cookie-archive01.sha256").is_file())
 
+    def test_add_cookie_alias_parses_browser_json_array_and_x_pool_script_stays_secret_free(self):
+        import subprocess
+        # Browser cookie-editor JSON array format (x.com takes precedence over twitter.com, ignores other domains)
+        browser_export = json.dumps([
+            {"domain": ".twitter.com", "name": "auth_token", "value": "STALE_TW_TOKEN"},
+            {"domain": ".x.com", "name": "auth_token", "value": "FRESH_X_TOKEN_SECRET"},
+            {"domain": ".x.com", "name": "ct0", "value": "FRESH_X_CT0_SECRET"},
+            {"domain": ".example.com", "name": "auth_token", "value": "WRONG_DOMAIN"},
+        ])
+        with patch.object(
+            sys,
+            "argv",
+            ["x_history_worker.py", "add-cookie", "--accounts-db", str(self.db), "--account", "archive04"],
+        ), patch.object(sys, "stdin", io.StringIO(browser_export)), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = worker.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue())["active"], True)
+        self.assertNotIn("FRESH_X_TOKEN_SECRET", out.getvalue())
+        self.assertNotIn("FRESH_X_CT0_SECRET", out.getvalue())
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            saved = json.loads(conn.execute("SELECT cookies FROM accounts WHERE username='archive04'").fetchone()[0])
+        self.assertEqual(saved, {"auth_token": "FRESH_X_TOKEN_SECRET", "ct0": "FRESH_X_CT0_SECRET"})
+
+        # Test scripts/x-pool.sh end-to-end with --local-db: status, add-cookie via file, symlink rejection, positional rejection
+        script = str(ROOT / "scripts" / "x-pool.sh")
+        cookie_file = self.root / "browser_cookies.json"
+        cookie_file.write_text(browser_export, encoding="utf-8")
+        proc_add = subprocess.run(
+            [script, "add-cookie", "--account", "archive05", "--cookie-file", str(cookie_file), "--local-db", str(self.db)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc_add.returncode, 0, proc_add.stderr)
+        combined = proc_add.stdout + proc_add.stderr
+        self.assertNotIn("FRESH_X_TOKEN_SECRET", combined)
+        self.assertNotIn("FRESH_X_CT0_SECRET", combined)
+        self.assertNotIn("archive05", combined)
+        lines = [json.loads(line) for line in proc_add.stdout.strip().splitlines()]
+        self.assertEqual(lines[0]["status"], "ok")
+        self.assertEqual(lines[1]["active"], 2)
+        self.assertEqual(len(lines[1]["slots"]), 2)
+
+        # Positional cookie argument must be rejected
+        proc_bad = subprocess.run(
+            [script, "add-cookie", "--account", "archive06", "auth_token=BAD; ct0=BAD", "--local-db", str(self.db)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(proc_bad.returncode, 0)
+
+        # Symlink cookie file must be rejected
+        sym = self.root / "sym.json"
+        sym.symlink_to(cookie_file)
+        proc_sym = subprocess.run(
+            [script, "add-cookie", "--account", "archive06", "--cookie-file", str(sym), "--local-db", str(self.db)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(proc_sym.returncode, 0)
+
 
 class AltBackfillTests(unittest.TestCase):
     def setUp(self):
