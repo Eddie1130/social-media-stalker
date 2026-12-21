@@ -2,9 +2,11 @@
 
 import json
 import os
+import signal
 import socket
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -39,7 +41,66 @@ PORT = int(
     )
 )
 
+HEALTH_FILE = os.environ.get(
+    "RESOLVER_HEALTH_FILE",
+    "",
+).strip()
+
+HEALTH_INTERVAL_SECONDS = max(
+    5,
+    int(
+        os.environ.get(
+            "RESOLVER_HEALTH_INTERVAL_SECONDS",
+            "30",
+        )
+    ),
+)
+
 RESOLVE_LOCK = threading.Lock()
+
+
+def write_health_atomic(health_file, payload):
+    if not health_file:
+        return False
+    target = Path(health_file)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, target)
+        return True
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+def start_heartbeat(health_file, stop_event, interval=HEALTH_INTERVAL_SECONDS):
+    if not health_file:
+        return None
+
+    def beat():
+        while not stop_event.is_set():
+            write_health_atomic(
+                health_file,
+                {
+                    "at": int(time.time() * 1000),
+                    "phase": "running",
+                    "ok": True,
+                    "service": "tiktok-browser-resolver",
+                },
+            )
+            stop_event.wait(interval)
+
+    thread = threading.Thread(target=beat, name="resolver-heartbeat", daemon=True)
+    thread.start()
+    return thread
 
 
 def load_cookies():
@@ -727,6 +788,8 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     clear_stale_singletons(PROFILE_DIR)
+    stop_event = threading.Event()
+    start_heartbeat(HEALTH_FILE, stop_event)
     print(
         f"[resolver] Listening on "
         f"{BIND}:{PORT}",
@@ -738,4 +801,25 @@ if __name__ == "__main__":
         Handler,
     )
 
-    server.serve_forever()
+    def handle_stop(_signum, _frame):
+        stop_event.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+
+    try:
+        server.serve_forever()
+    finally:
+        stop_event.set()
+        if HEALTH_FILE:
+            write_health_atomic(
+                HEALTH_FILE,
+                {
+                    "at": int(time.time() * 1000),
+                    "phase": "stopped",
+                    "ok": False,
+                    "service": "tiktok-browser-resolver",
+                },
+            )
+        server.server_close()

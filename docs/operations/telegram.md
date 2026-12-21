@@ -8,7 +8,7 @@
 
 ## 一、運作架構與隔離邊界
 
-`stalker-telegram` 主程序負責唯一收訊輪詢（`getUpdates`）、白名單權限檢查、選單互動回覆與 `data/control/settings.json` 唯一寫入；實際媒體上傳則交由 `DeliveryBroker` 以子程序隔離執行，並透過排程器確保**選單按鈕回覆永遠優先於背景媒體上傳**。當控制服務或輪詢心跳異常時，`ig-watchdog` 會啟動獨立備援路徑直接告警。
+`stalker-telegram` 主程序負責唯一收訊輪詢（`getUpdates`）、白名單權限檢查、選單互動回覆與 `data/control/settings.json` 唯一寫入；實際媒體上傳則交由 `DeliveryBroker` 以子程序隔離執行，並透過排程器確保**選單按鈕回覆永遠優先於背景媒體上傳**。`social-media-stalker-watchdog` 獨立監測全套 stalker 容器，當控制服務或輪詢心跳異常時會啟動獨立備援路徑直接告警。
 
 ```mermaid
 flowchart LR
@@ -18,7 +18,7 @@ flowchart LR
     Worker -->|"串流／file:// 傳送"| LocalAPI
     Main <-->|"讀寫"| Ctrl["data/control/<br/>settings.json、delivery.json、收據"]
     Worker -->|"唯讀媒體與事件"| State["downloads/ + data/watch/"]
-    Watchdog["ig-watchdog<br/>監測心跳與健康檔"] -.->|"控制服務失效時直連備援"| LocalAPI
+    Watchdog["social-media-stalker-watchdog<br/>監測全服務心跳與健康檔"] -.->|"控制服務失效時直連備援"| LocalAPI
 ```
 
 ---
@@ -84,7 +84,7 @@ stateDiagram-v2
 ```
 
 - **唯一 Poller 原則**：同一組 `TELEGRAM_BOT_TOKEN` 同時只能有一個 `stalker-telegram` 輪詢。若偵測到既有 Webhook，系統會直接回報設定錯誤，**不會**自動刪除 Webhook。
-- **429 共用冷卻**：一般選單與媒體請求共用持久化冷卻時間；`ig-watchdog` 備援路徑則保留獨立冷卻狀態。
+- **429 共用冷卻**：一般選單與媒體請求共用持久化冷卻時間；`social-media-stalker-watchdog` 備援路徑則保留獨立冷卻狀態。
 - **相簿 400**：`stalker-telegram` 的 `TELEGRAM_ALBUM_REJECTED` 記錄白名單內的 Bot API 描述。若回應含有媒體項次，`item` 為該組 API 請求中的項次。無法辨識的描述記為 `unrecognized`，避免把網址、憑證或訊息內容寫入日誌。
 - **Instagram 貼文相簿**：Local Bot API 優先讀取已完整封存的相簿分組，由配送程序驗證每件檔案，再交給 DeliveryBroker 的路徑白名單檢查。全組可用時可避開 Telegram 代抓 CDN；任一檔案尚未就緒時整組沿用 CDN 網址。
 
@@ -99,16 +99,16 @@ stateDiagram-v2
 ```sh
 # 1. 檢查 Compose 設定並建置相關服務
 ./igctl config --quiet
-./igctl build ig-watch ig-watchdog stalker-telegram tiktok-watch tiktok-browser-resolver
+./igctl build ig-watch social-media-stalker-watchdog stalker-telegram tiktok-watch tiktok-browser-resolver
 
 # 2. 停止會使用同一 Bot 的既有服務（若有錄影進行中請先等錄影完成）
-./igctl stop ig-watch ig-watchdog stalker-telegram
+./igctl stop ig-watch social-media-stalker-watchdog stalker-telegram
 
 # 3. 執行官方雲端 API logOut（需 Node.js 22+）
 node scripts/migrate-telegram-local.mjs
 
 # 4. 僅在確認 logOut 成功後，啟動 Local Bot API 與各服務
-./igctl up -d telegram-bot-api stalker-telegram ig-watch ig-watchdog x-watch
+./igctl up -d telegram-bot-api stalker-telegram ig-watch social-media-stalker-watchdog x-watch
 ./igctl ps
 ```
 

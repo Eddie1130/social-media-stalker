@@ -122,6 +122,18 @@ TIKTOK_CATALOG_CPU_LIMIT=0
 
 `docker-compose.yml` 預設專案名稱為 `social-media-stalker`（容器命名 `social-media-stalker-<服務名稱>-1`）。切勿以 `COMPOSE_PROJECT_NAME` 或 `-p` 切回舊名稱 `ig-story-stalker`，以免誤啟動舊資料卷產生雙重 writer。
 
+### 看門狗服務更名遷移
+
+看門狗服務已由舊名稱（`ig-watchdog`）更名為 `social-media-stalker-watchdog`，並擴充為獨立監測全部 stalker 服務。既有持久化狀態目錄 `data/watchdog/` 完全相容且不須搬遷，但升級部署時須停止並移除舊服務殘留容器（避免雙重看門狗同時讀寫 `data/watchdog/`）：
+
+```sh
+./igctl preflight
+./igctl config --quiet
+./igctl up -d --no-build --remove-orphans social-media-stalker-watchdog ig-watch stalker-telegram
+```
+
+若 `tiktok-browser-resolver` 尚無 `/app/state/tiktok/resolver/health.json` 心跳輸出，請一併以既有映像疊層更新 `tiktok/browser-resolver/resolver.py` 並執行 `./igctl up -d --no-build tiktok-vpn tiktok-browser-resolver`（詳見本文件「快速疊層部署與更新 SOP」）。若需在維護期間暫時靜音個別服務告警，可於 NAS `.env` 設定 `WATCHDOG_MUTED_SERVICES`（逗號分隔服務名稱）。
+
 ---
 
 ## 五、高頻維運排障

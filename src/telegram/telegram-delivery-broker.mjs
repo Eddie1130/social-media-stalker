@@ -29,7 +29,7 @@ export async function validateBrokerFiles(body,roots){
 }
 export const validAttachmentName=name=>typeof name==='string'&&/^(?:thumbnail|photo|video|document|media[0-9]|thumb[0-9]|cover[0-9])$/.test(name);
 export function deliveryWorkerEnv(env,baseUrl){
- const result=Object.fromEntries(['PATH','TZ','ARCHIVE_PRESSURE_ENABLED','IG_CONTROL_DIR','IG_STATE_DIR','IG_ARCHIVE_DIR','IG_WATCHDOG_DIR','X_ENABLED'].filter(k=>env[k]!==undefined).map(k=>[k,env[k]]));
+ const result=Object.fromEntries(['PATH','TZ','ARCHIVE_PRESSURE_ENABLED','IG_CONTROL_DIR','IG_STATE_DIR','IG_ARCHIVE_DIR','WATCHDOG_STATE_DIR','IG_WATCHDOG_DIR','X_ENABLED'].filter(k=>env[k]!==undefined).map(k=>[k,env[k]]));
  if(baseUrl)result.TELEGRAM_BOT_API_URL=baseUrl;
  return result;
 }
@@ -48,7 +48,7 @@ export class DeliveryBroker {
   this.child.on('exit',()=>{this.health={telegramOk:false,ready:false};for(const job of this.requests.values())job.reject?.(Error('TELEGRAM_NETWORK_OR_RESPONSE_ERROR'));this.requests.clear();if(!this.stopping){this.log('TELEGRAM_WORKER_RESTART',{reason:'WORKER_EXIT'});this.restartTimer=setTimeout(()=>{if(!this.stopping){cleanupStaleUploads(this.env.IG_CONTROL_DIR||'/app/control');this.child=this.spawn();this.attach();this.update(this.settings());}},3000);}});
  }
  send(message){if(this.child.connected!==false)this.child.send(message,()=>{});}
- update(settings){this.revision++;this.send({type:'settings',revision:this.revision,settings,config:{baseUrl:this.client.baseUrl,dir:this.env.IG_CONTROL_DIR||'/app/control',stateDir:this.env.IG_STATE_DIR||'/app/state',root:this.env.IG_ARCHIVE_DIR||'/downloads',watchdogDir:this.env.IG_WATCHDOG_DIR||'/app/watchdog-state',xEnabled:this.env.X_ENABLED!=='0'}});}
+ update(settings){this.revision++;this.send({type:'settings',revision:this.revision,settings,config:{baseUrl:this.client.baseUrl,dir:this.env.IG_CONTROL_DIR||'/app/control',stateDir:this.env.IG_STATE_DIR||'/app/state',root:this.env.IG_ARCHIVE_DIR||'/downloads',watchdogDir:this.env.WATCHDOG_STATE_DIR||this.env.IG_WATCHDOG_DIR||'/app/watchdog-state',xEnabled:this.env.X_ENABLED!=='0'}});}
  async message(m){
   if(m?.type==='health'){this.health=m.health;return;}
   if(m?.type==='prepared'){

@@ -143,7 +143,7 @@ export async function run({ env = process.env, args = process.argv } = {}) {
   const transact=async mutate=>{const started=performance.now(),previous=JSON.stringify(settings);settings=await store.transact(mutate);if(JSON.stringify(settings)!==previous)broker?.update(settings);record('settings_commit',performance.now()-started);};
   const persistSettings = async () => {const snapshot=structuredClone(settings);await transact(()=>snapshot);};
   const cachedPlatformRead = createCachedJsonReader();
-  const describe = id => describeUser(settings, id, stateDir, env.IG_WATCHDOG_DIR || '/app/watchdog-state');
+  const describe = id => describeUser(settings, id, stateDir, env.WATCHDOG_STATE_DIR || env.IG_WATCHDOG_DIR || '/app/watchdog-state');
   describe.admin = page => adminStatus(settings, stateDir, page);
   describe.platform = (id, platform) => platformStatus(settings.users[id], platform, stateDir, cachedPlatformRead, Date.now(), { settings, id });
   if(!isolated)refreshQueuedDescriptions(delivery, settings, describe);

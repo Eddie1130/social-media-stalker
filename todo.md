@@ -34,11 +34,11 @@
 
 ## 監控 NAS 上的專案容器
 
-- [ ] 用 NAS 排程定期執行唯讀的 Compose 狀態檢查，將結果寫入 `ig-watchdog` 可讀取的狀態檔。Docker socket 留在主機端。
+- [x] 獨立看門狗（`social-media-stalker-watchdog`）支援直接監測各服務健康檔與 HTTP 健康端點，並可選讀取主機端唯讀 Compose 狀態快照（`WATCHDOG_CONTAINER_STATUS_FILE`，Docker socket 維持留在主機端）。
 - [ ] 維護應常駐的服務清單。只有啟用時才納入 `archive-export` 與 `archive-tunnel`。排除臨時使用的 `tiktok-login`，並允許在維護期間暫停個別服務的告警。
 - [ ] 區分容器退出、消失或反覆重啟，以及容器仍在運行但 Docker 回報 `unhealthy`。部署或短暫故障先給約兩分鐘緩衝，異常持續才透過現有 Telegram 告警路徑通知一次。先前已發出告警的服務恢復後，再通知一次。
 - [ ] 對已有健康檢查的服務直接採用 Docker 健康狀態。對 Telegram Bot API、TikTok Browser Resolver 與啟用中的 `archive-tunnel`，先確認映像是否已有可用探測，再補上缺少的服務探測。
-- [ ] 由 NAS 的獨立通知檢查 `ig-watchdog` 本身與排程是否仍在運作。各服務與 Docker 繼續負責重試及重啟。
+- [ ] 由 NAS 的獨立通知檢查 `social-media-stalker-watchdog` 本身與排程是否仍在運作。各服務與 Docker 繼續負責重試及重啟。
 - [ ] 驗證容器退出、持續 `unhealthy`、短暫重啟、故障恢復、維護暫停及選用服務未啟用時的告警行為。
 
 ## Instagram 與 X 封存增強（2026-12-03）

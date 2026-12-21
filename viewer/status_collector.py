@@ -16,7 +16,7 @@ from shared.relationship_export import open_database
 
 PLATFORMS = {"ig": ("Instagram", "instagram"), "x": ("X / Twitter", "x"), "tt": ("TikTok", "tiktok")}
 SERVICE_NAMES = {
-    "ig-watch": "Instagram Watch", "ig-watchdog": "Instagram Watchdog",
+    "ig-watch": "Instagram Watch", "social-media-stalker-watchdog": "Stalker Watchdog",
     "x-watch": "X Watch", "tiktok-watch": "TikTok LIVE", "tiktok-catalog": "TikTok Catalog",
     "stalker-telegram": "Telegram", "archive-export": "Archive Export", "archive-viewer": "Archive Viewer",
 }
@@ -138,7 +138,7 @@ def subscriptions(settings, platform):
 
 
 def service(service_id, health, now, threshold=120_000, *, monitor=None):
-    flags = values(health, ("telegramOk", "archiveOk", "catalogOk", "pollOk", "manualRequired", "storageBlocked", "ready", "lastRefreshFailed"), boolean)
+    flags = values(health, ("telegramOk", "archiveOk", "catalogOk", "pollOk", "manualRequired", "storageBlocked", "ready", "lastRefreshFailed", "selfOk"), boolean)
     at = amount(health.get("at")) or None
     shown_phase = phase(health.get("phase"))
     issues = max(amount(health.get("activeIssues")), amount(mapping(monitor).get("activeIssues")))
@@ -146,7 +146,7 @@ def service(service_id, health, now, threshold=120_000, *, monitor=None):
     if health.get("enabled") is False or (service_id == "archive-export" and not health):
         status = "disabled"
         shown_phase = shown_phase or ("not_configured" if service_id == "archive-export" else None)
-    elif shown_phase in {"fatal", "stopped", "error", "failed"} or any(flags.get(key) for key in ("manualRequired", "storageBlocked")):
+    elif shown_phase in {"fatal", "stopped", "error", "failed"} or flags.get("selfOk") is False or any(flags.get(key) for key in ("manualRequired", "storageBlocked")):
         status = "error"
     elif service_id == "archive-viewer" and flags.get("ready") is not True:
         status = "error" if flags.get("lastRefreshFailed") else "degraded"
@@ -572,7 +572,7 @@ class StatusCollector:
         errors = set()
         ig = read_state(self.watch_root, "health.json", errors, "IG_HEALTH_UNREADABLE")
         monitor = read_state(self.watch_root, "monitor/health.json", errors, "IG_MONITOR_UNREADABLE")
-        watchdog = read_state(self.watchdog_root, "health.json", errors, "IG_WATCHDOG_UNREADABLE")
+        watchdog = read_state(self.watchdog_root, "health.json", errors, "WATCHDOG_UNREADABLE")
         x = read_state(self.watch_root, "x/health.json", errors, "X_HEALTH_UNREADABLE")
         tt = read_state(self.watch_root, "tiktok/catalog/health.json", errors, "TIKTOK_CATALOG_UNREADABLE")
         live = read_state(self.watch_root, "tiktok/health.json", errors, "TIKTOK_LIVE_UNREADABLE")
@@ -582,7 +582,7 @@ class StatusCollector:
         viewer = mapping(self.viewer_health())
         services = {
             "ig-watch": service("ig-watch", ig, now, 480_000, monitor=monitor),
-            "ig-watchdog": service("ig-watchdog", watchdog, now, 180_000),
+            "social-media-stalker-watchdog": service("social-media-stalker-watchdog", watchdog, now, 180_000),
             "x-watch": service("x-watch", x, now),
             "tiktok-watch": service("tiktok-watch", live, now),
             "tiktok-catalog": service("tiktok-catalog", tt, now),
@@ -645,7 +645,7 @@ class StatusCollector:
                 "healthyServices": sum(item["status"] == "healthy" for item in services.values()),
                 "totalServices": len(services), "totalAccounts": sum(p["accountCount"] for p in platforms.values()),
                 # Supervisors can relay an issue already counted by the watchdog.
-                "activeIssues": max(services["ig-watch"]["activeIssues"], services["ig-watchdog"]["activeIssues"]),
+                "activeIssues": max(services["ig-watch"]["activeIssues"], services["social-media-stalker-watchdog"]["activeIssues"]),
                 "totalPending": sum(p["totalPending"] for p in platforms.values()), "readErrors": sorted(errors),
             },
             "services": list(services.values()),

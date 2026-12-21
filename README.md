@@ -49,7 +49,7 @@ Instagram 首次貼文／精選掃描會安靜下載可存取歷史，之後的�
 1. **單一互動入口**：`stalker-telegram` 是唯一輪詢 Telegram Bot API 與寫入個人設定（`data/control/`）的服務；媒體上傳另由 IPC 子程序 `DeliveryBroker` 隔離執行，讓按鈕選單回覆優先於大檔上傳。
 2. **唯讀訂閱、各自隔離擷取**：三大平台 Worker 唯讀讀取 `data/control/` 取得所有訂閱者的聯集清單與手動下載請求，各自於專屬網路／瀏覽器環境執行（Instagram 經 `network-guard` 阻擋已讀；X 採 FxTwitter＋twscrape 雙引擎；TikTok 共享 Gluetun Surfshark OpenVPN）。
 3. **先落地、後通知**：Worker 一律先將媒體寫入 `downloads/`（追蹤關係寫入 `downloads/relationships/*.sqlite3`），再將待配送事件與健康狀態寫入 `data/watch/`；`stalker-telegram` 再依每位使用者的通知開關與傳送收據分別配送。
-4. **看門狗與選用對外匯出**：`ig-watchdog` 獨立監測健康檔，控制面異常時直連備援告警；選用的 `archive-export` 全程唯讀掛載既有封存並透過無主機開埠的 `archive-tunnel` 提供 24 小時 HTTPS 下載。
+4. **看門狗與選用對外匯出**：`social-media-stalker-watchdog` 作為獨立容器監測所有 stalker 服務（`ig-watch`、`x-watch`、`tiktok-watch`、`tiktok-catalog`、`tiktok-browser-resolver`、`stalker-telegram` 與選用的 `archive-export`、`archive-viewer`），於異常時經現有 Telegram 路徑告警並於恢復時清理，控制面失效時直連備援；選用的 `archive-export` 全程唯讀掛載既有封存並透過無主機開埠的 `archive-tunnel` 提供 24 小時 HTTPS 下載。
 
 ```mermaid
 flowchart TB
@@ -59,7 +59,7 @@ flowchart TB
         TGAPI["telegram-bot-api<br/>Local Bot API :8081（單檔上限 2000 MB）"]
         Control["stalker-telegram 主程序<br/>唯一 Poller、權限檢查、選單狀態與背壓發布"]
         Broker["DeliveryBroker IPC 隔離子程序<br/>路徑白名單驗證、FFmpeg 比例探測、相簿分組上傳"]
-        Watchdog["ig-watchdog<br/>獨立健康監測與備援告警"]
+        Watchdog["social-media-stalker-watchdog<br/>獨立全服務健康監測與備援告警"]
         Control <-->|"IPC 隔離邊界"| Broker
         Control <-->|"HTTP :8081"| TGAPI
         Broker -->|"串流／file:// 上傳"| TGAPI
@@ -182,9 +182,9 @@ docker compose run --rm ig-check node /app/src/instagram/guard-selftest.mjs
 
 ```sh
 ./igctl up -d telegram-bot-api
-./igctl build ig-watch ig-watchdog stalker-telegram
+./igctl build ig-watch social-media-stalker-watchdog stalker-telegram
 ./igctl run --rm ig-watch node /app/src/instagram/watch-media.mjs --test-telegram
-./igctl up -d stalker-telegram ig-watchdog
+./igctl up -d stalker-telegram social-media-stalker-watchdog
 ```
 
 測試只傳送文字，不會擷取或傳送 Story。它使用 `TELEGRAM_CHAT_ID`；正常私人選單配送則使用各核准使用者的私人聊天。
@@ -217,7 +217,7 @@ docker compose run --rm ig-check node /app/src/instagram/guard-selftest.mjs
 
 ```sh
 ./igctl ps
-./igctl logs -f ig-watch ig-watchdog stalker-telegram
+./igctl logs -f ig-watch social-media-stalker-watchdog stalker-telegram
 ```
 
 在 Bot 私人聊天傳送 `/start` 或 `/menu`，以 `/status` 查看訂閱與狀態。查看其他平台日誌時，將服務名稱換成 `x-watch`、`tiktok-watch` 或 `tiktok-catalog`。
@@ -317,10 +317,10 @@ logs/                         # 本機稽核與 GUI 日誌
 ```sh
 # 查看服務／追蹤日誌
 ./igctl ps
-./igctl logs -f ig-watch ig-watchdog stalker-telegram
+./igctl logs -f ig-watch social-media-stalker-watchdog stalker-telegram
 
 # 重新建置並建立更新後的服務（NAS 僅改程式碼時請優先使用快速疊層部署）
-./igctl up -d --build --force-recreate ig-watch ig-watchdog stalker-telegram
+./igctl up -d --build --force-recreate ig-watch social-media-stalker-watchdog stalker-telegram
 
 # 停止整套服務，保留 named volumes（切勿加 -v）
 ./igctl down
@@ -340,8 +340,10 @@ docker compose run --rm -e IG_TARGET_USERNAME=alice -e IG_TARGET_USER_ID= -e IG_
 ./igctl up -d ig-watch
 
 # 測試 watchdog 告警路徑（會排入測試告警）
-./igctl exec ig-watchdog node /app/src/shared/watchdog.mjs --self-test
+./igctl exec social-media-stalker-watchdog node /app/src/shared/watchdog.mjs --self-test
 ```
+
+> **從舊版看門狗服務遷移**：原看門狗服務已更名為 `social-media-stalker-watchdog` 並擴充為監測全套 stalker 容器；既有狀態目錄仍沿用 `data/watchdog/`。升級部署時請先以 `./igctl up -d --no-build --remove-orphans social-media-stalker-watchdog` 啟動新服務並清除舊孤兒容器（詳細步驟見 [NAS 執行環境：看門狗服務更名遷移](docs/operations/nas.md#看門狗服務更名遷移)）。
 
 ## 故障排除
 
