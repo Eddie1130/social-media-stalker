@@ -252,6 +252,22 @@ export class XPendingIndex {
     const quiet = this._peekTop(this.quietHeap, limit, activeSet);
     return interleavePending(live, quiet, limit);
   }
+
+  hasReady(now, activeNames = null) {
+    this._promoteDueRetries(now);
+    const activeSet = activeNames ? (activeNames instanceof Set ? activeNames : new Set(activeNames)) : null;
+    return this._peekTop(this.liveHeap, 1, activeSet).length > 0 ||
+      this._peekTop(this.quietHeap, 1, activeSet).length > 0;
+  }
+
+  earliestRetryAt() {
+    while (this.retryHeap.size > 0) {
+      const top = this.retryHeap.peek();
+      if (this._isCurrent(top)) return top.retryAt;
+      this.retryHeap.pop();
+    }
+    return null;
+  }
 }
 
 export class XHistoryKeyIndex {
