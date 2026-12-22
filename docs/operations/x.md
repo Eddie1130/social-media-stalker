@@ -165,9 +165,12 @@ flowchart TD
 ### 4.3 帳號池保護、告警與降級規則
 
 - **`--account` 命名與代理綁定**：`archive04` 為本機帳號池識別名稱，切勿將真實 Cookie 放入命令列參數或 Git。`add-cookie`／`import-cookie` 亦支援 `--proxy <http|https|socks5|socks5h URL|none>` 與 `--user-agent "<UA>"`，可為每個帳號綁定獨立的靜態住宅／ISP 代理與固定指紋（請勿使用免費公開代理；輸出 JSON 僅顯示 `hasProxy` 不外洩帳密）。
+- **同步與恢復**：若 worker 環境已設定 `X_COOKIE_FILE`，且沒有歷史或關係作業在執行，排程會以 `sync-status` 先同步再讀取帳號數，空池也可恢復。一般 `status` 仍為唯讀。停用帳號的損壞鎖只在 `--detail` 顯示 `invalidLocks=true`，啟用帳號的損壞鎖仍會令檢查失敗。
+- **讀取失敗**：`pool.status=error` 時帳號數為 `null`，暫停派發新作業。疑似停權退避期間，只有確認空池後重新有帳號可用才會提前續跑。一般鎖到期、讀取失敗後恢復，以及每日頁數預算耗盡均不觸發提早續跑。
+- **中斷匯入**：若腳本已要求停止原本運行的服務，收到 HUP、INT 或 TERM 時會嘗試恢復服務。若主機斷電或程序被強制終止，請用 `./igctl ps x-watch` 檢查。
 - **保留端點冷卻鎖**：重匯 Cookie（`add-cookie`／`import-cookie` 或 `X_COOKIE_FILE` 同步）與子程序重啟皆明確保留 `accounts.db` 既有的各端點 rate-limit `locks`，不解鎖冷卻中端點以避免立即再觸發 429；`X_COOKIE_FILE` 透過內容＋`mtime_ns` 雜湊標記防止子程序重啟誤將已失效 Cookie 重新啟用。
 - **過濾內嵌貼文避免污染分頁**：`x_archive.py` 透過 `PrimaryTweetAPI` 解析 `twscrape` 原始回應，僅將 `TimelineTweet` 主貼文 ID 納入搜尋結果與 `limit` 計數（若回應缺主貼文結構則 fail-closed 報錯），避免內嵌的 quote／parent 貼文誤算為該頁結果或觸發假分頁上限。
-- **告警、去重與冷卻**：帳號池計數每 30 秒唯讀更新（啟動時立即重讀）。當 `active=0` 或 `active < X_POOL_MIN_ACTIVE` 連續 3 次檢查（約 60 秒）時透過既定 Telegram 告警路由（`noticeKey: 'pool'`）通知 Bot 擁有者，同等級狀態去重不洗版、震盪重發受 `X_POOL_ALERT_COOLDOWN_SECONDS`（預設 3600 秒）節流、等級升級（如 `low → empty`）立即就地更新；恢復至 `active >= X_POOL_MIN_ACTIVE` 時發出恢復通知（自動清理原告警訊息）。
+- **告警、去重與冷卻**：帳號池計數每 30 秒唯讀更新（啟動時立即重讀）。當 `active=0` 或 `active < X_POOL_MIN_ACTIVE` 連續 3 次檢查（約 60 秒）時透過既定 Telegram 告警路由（`noticeKey: 'pool'`）通知 Bot 擁有者，同等級狀態去重不洗版、震盪重發受 `X_POOL_ALERT_COOLDOWN_SECONDS`（預設 3600 秒）節流、冷卻期間暫緩降級通知，等級升級（如 `low → empty`）立即就地更新；恢復至 `active >= X_POOL_MIN_ACTIVE` 時發出恢復通知（自動清理原告警訊息）。
 - **`active=0` 顯式優雅降級與自動續跑**：當 `active=0` 時，日常 FxTwitter／vxTwitter 監控與手動連結不受影響且容器維持健康；歷史回補（含缺口補抓）與追蹤關係掃描皆在排程層直接延後並標示 `X_NO_ACCOUNT_AVAILABLE`（不重複啟動 Python 子程序空轉、不消耗重試次數、不寫入或誤標不完整快照、且 `x_relationships.py` 仍會安全重播先前已完成但未提交的 pending 觀測），Archive Viewer 與 `x/health.json` 同步顯示 `pool.degraded=true` 與 `relationships.status=deferred`。一旦補入有效帳號使 `active >= 1` 且 `available >= 1`，延後中的歷史回補與追蹤關係掃描將於下一次檢查自動續跑。
 
 ---
