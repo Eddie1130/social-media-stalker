@@ -205,3 +205,20 @@ class ViewerStatusTests(unittest.TestCase):
         self.assertEqual(self.collect("ig")["platforms"]["ig"]["accounts"][0]["pending"], 0)
         self.write_catalog(assets={"post:1:1": {"archiveDone": False}})
         self.assertEqual(self.collect("ig")["platforms"]["ig"]["accounts"][0]["pending"], 1)
+
+    def test_x_watch_pool_active_zero_surfaces_degraded_without_leaking_private_fields(self):
+        self.write(self.watch, "x/health.json", {
+            "at": self.now,
+            "targets": [{"username": "bob", "lastSuccess": self.now}],
+            "pool": {
+                "total": 3, "active": 0, "inactive": 3, "locked": 0, "available": 0,
+                "minActive": 1, "degraded": True, "checkedAt": self.now, "secretField": "MUST_NOT_LEAK",
+            },
+        })
+        result = self.collect("x")
+        x_service = self.statuses(result)["x-watch"]
+        self.assertEqual(x_service["status"], "degraded")
+        self.assertEqual(x_service["pool"]["active"], 0)
+        self.assertEqual(x_service["pool"]["total"], 3)
+        self.assertEqual(x_service["pool"]["degraded"], True)
+        self.assertNotIn("MUST_NOT_LEAK", json.dumps(result))

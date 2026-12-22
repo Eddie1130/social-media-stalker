@@ -48,11 +48,27 @@ const vxProfileBucketMs = 900000;
 const profileMediaRetryMs = 300000;
 const goneMediaError = item => item?.reason === 'X_HTTP_404' || item?.reason === 'X_HTTP_410';
 const onlyGoneMediaErrors = result => Array.isArray(result?.errors) && result.errors.length > 0 && result.errors.every(goneMediaError);
+const poolDeferralRetryMs = 900000;
+const poolAlertRank = { ok: 0, low: 1, empty: 2, error: 3 };
 const pythonScript = name => fileURLToPath(new URL('../../x_worker/' + name, import.meta.url));
 const poolCheckpoint = state => JSON.stringify({
-  pool: state.pool && { active: state.pool.active, locked: state.pool.locked, available: state.pool.available,
-    nextAvailableAt: state.pool.nextAvailableAt, reason: state.pool.reason },
-  failures: state.poolFailures || 0, emptyChecks: state.poolEmptyChecks || 0, warned: !!state.poolWarned,
+  pool: state.pool && {
+    active: state.pool.active,
+    locked: state.pool.locked,
+    available: state.pool.available,
+    total: state.pool.total,
+    inactive: state.pool.inactive,
+    status: state.pool.status,
+    minActive: state.pool.minActive,
+    degraded: !!state.pool.degraded,
+    nextAvailableAt: state.pool.nextAvailableAt,
+    reason: state.pool.reason,
+  },
+  failures: state.poolFailures || 0,
+  emptyChecks: state.poolEmptyChecks || 0,
+  warned: !!state.poolWarned,
+  alertLevel: state.poolAlertLevel || null,
+  lastAlertAt: state.poolLastAlertAt || 0,
 });
 
 // Every mutable queue has one writer: this process. Telegram owns settings.json.
@@ -80,8 +96,15 @@ export class XWatcher {
     const relInterval = Number(env.X_FOLLOWING_INTERVAL_SECONDS || 86400);
     if (!Number.isInteger(relInterval) || relInterval < 300 || relInterval > 30 * 86400) throw Error('X_INVALID_RELATIONSHIP_INTERVAL');
     this.relationshipInterval = relInterval * 1000;
+    const poolMinActive = Number(env.X_POOL_MIN_ACTIVE ?? 1);
+    if (!Number.isInteger(poolMinActive) || poolMinActive < 1 || poolMinActive > 100) throw Error('X_INVALID_POOL_MIN_ACTIVE');
+    this.poolMinActive = poolMinActive;
+    const poolAlertCooldown = Number(env.X_POOL_ALERT_COOLDOWN_SECONDS ?? 3600);
+    if (!Number.isInteger(poolAlertCooldown) || poolAlertCooldown < 0 || poolAlertCooldown > 604800) throw Error('X_INVALID_POOL_ALERT_COOLDOWN');
+    this.poolAlertCooldownMs = poolAlertCooldown * 1000;
     this.relationshipDue = new Map();
     this.relationshipPoolRetryAt = 0;
+    this.relationshipState = null;
     if (fs.existsSync(this.file+'.required') && !fs.existsSync(this.file)) throw Error('X_WORKER_HISTORY_MISSING');
     this.state = load(this.file,{version:1,accounts:{},history:{},requests:{},pool:{active:0,locked:0}});
     if (![1,2].includes(this.state?.version) || !this.state.accounts || !this.state.history || !this.state.requests ||
@@ -111,6 +134,7 @@ export class XWatcher {
     }
     const startupNow = Date.now();
     for (const a of Object.values(this.state.accounts)) this.clampFailedRetry(a, startupNow);
+    this.state.poolNextAt = 0;
     this.state.version=2;
     this.persist();
     this.pendingStore.collect(new Set(Object.values(this.state.accounts).flatMap(a=>Object.values(a.pending).map(p=>p.eventRef))));
@@ -608,8 +632,12 @@ export class XWatcher {
       }
     }
     if((!job.gap||job.requestIds.length) && job.userIds.length && (active(job.status)||job.fetchDone&&!job.reported) && !['queued','failed','cancelled','needs_start'].includes(job.status) && now-(job.lastProgressNoticeAt||0)>=60000) {
-      this.notice(simpleXHistory(report,now),job.username,`${job.id}:progress:${now}`,job.userIds,{noticeKey:`history:${job.id}`,noticeKind:'progress'});
-      job.lastProgressNoticeAt=now;
+      const text = simpleXHistory(report,now);
+      if (job.status !== 'retry' || job.reason !== 'X_NO_ACCOUNT_AVAILABLE' || job.lastProgressNoticeText !== text) {
+        this.notice(text,job.username,`${job.id}:progress:${now}`,job.userIds,{noticeKey:`history:${job.id}`,noticeKind:'progress'});
+        job.lastProgressNoticeAt=now;
+        job.lastProgressNoticeText=text;
+      }
     }
   }
   syncRequests(now=Date.now()) {
@@ -993,13 +1021,30 @@ export class XWatcher {
       if (persist) this.persist();
     }
   }
+  poolKnownEmpty() {
+    return Number.isFinite(this.state.pool?.checkedAt) && this.state.pool.active === 0;
+  }
+  poolKnownLocked(now) {
+    return this.state.pool.active > 0 && this.state.pool.available === 0 && this.state.pool.nextAvailableAt > now;
+  }
+  poolAlertText(level, pool) {
+    if (level === 'error') {
+      return `X 帳號池狀態讀取失敗（${pool.reason || 'X_POOL_INVALID'}），請管理員檢查 accounts.db。`;
+    }
+    const totalPart = Number.isInteger(pool.total) ? ` / total=${pool.total}` : '';
+    const inactivePart = Number.isInteger(pool.inactive) ? `，inactive=${pool.inactive}` : '';
+    if (level === 'empty') {
+      return `X twscrape 帳號池已無可用帳號（active=0${totalPart}${inactivePart}）。日常 FxTwitter／vxTwitter 監控不受影響；歷史回補、停機缺口補抓與追蹤關係掃描已自動延後，補入有效帳號後將自動恢復。請管理員於主機端檢查並透過 import-cookie／add-cookie 更新 accounts.db。`;
+    }
+    return `X twscrape 帳號池可用帳號偏低（active=${pool.active} < 門檻 ${this.poolMinActive}${totalPart}${inactivePart}）。歷史回補與追蹤關係仍可運行，請管理員儘早於主機端補充備援帳號。`;
+  }
   hasRunnableHistory(now) {
     if (this.historyTask) return true;
     if (this.env.X_HISTORY_ENABLED !== '1') return false;
     const job = Object.values(this.state.history).sort((a, b) => a.at - b.at)
       .find(j => ['queued', 'retry'].includes(j.status) && now >= (j.retryAt || 0) && !j.cancelRequested && this.historyAllowed(j));
     if (!job) return false;
-    if (this.state.pool.active > 0 && this.state.pool.available === 0 && this.state.pool.nextAvailableAt > now) return false;
+    if (this.state.pool.status === 'error' || this.poolKnownEmpty() || this.poolKnownLocked(now)) return false;
     return true;
   }
   startNextHistory(now) {
@@ -1007,9 +1052,16 @@ export class XWatcher {
     const job=Object.values(this.state.history).sort((a,b)=>a.at-b.at).find(j=>['queued','retry'].includes(j.status)&&now>=(j.retryAt||0));
     if(!job)return;
     if(job.cancelRequested||!this.historyAllowed(job)) {job.status='cancelled';this.persist();this.writeJob(job);return;}
-    if(this.state.pool.active>0&&this.state.pool.available===0&&this.state.pool.nextAvailableAt>now) {
+    if (this.state.pool.status === 'error') return;
+    if(this.poolKnownEmpty()) {
+      const changed = job.status !== 'retry' || job.reason !== 'X_NO_ACCOUNT_AVAILABLE';
+      job.status='retry';job.reason='X_NO_ACCOUNT_AVAILABLE';job.retryAt=now+poolDeferralRetryMs;
+      if(changed) log('X_HISTORY_DEFERRED',{username:job.username,jobId:job.id,gap:!!job.gap,reason:'X_NO_ACCOUNT_AVAILABLE',retryAt:job.retryAt});
+      this.persist();this.writeJob(job,now);return;
+    }
+    if(this.poolKnownLocked(now)) {
       job.status='retry';job.reason='X_NO_ACCOUNT_AVAILABLE';job.retryAt=this.state.pool.nextAvailableAt+1000;
-      this.persist();this.writeJob(job);return;
+      this.persist();this.writeJob(job,now);return;
     }
     job.status='working';job.attempts++;this.persist();this.writeJob(job);
     if((!job.gap||job.requestIds.length)&&!job.startedNotified) {
@@ -1107,6 +1159,7 @@ export class XWatcher {
     const running=Object.values(this.state.history).find(j=>['working','importing'].includes(j.status));
     for(const job of Object.values(this.state.history)) if(active(job.status)||job.fetchDone&&!job.reported)this.writeJob(job,now);
     const data={at:now,enabled:true,phase:this.stopping?'stopped':'running',pool:this.state.pool,
+      ...(this.relationshipState?{relationships:this.relationshipState}:{}),
       targets:this.names().map(username=>{const a=this.account(username);const mediaSummary=state=>({baseline:!!state.baseline,versions:Object.keys(state.records||{}).length,pending:Object.values(state.records||{}).filter(record=>!record.archiveDone).length,failures:state.failures||0,currentVersion:state.currentVersion||null,lastCheckedAt:state.lastCheckedAt||0});const fallbackWindow=Math.max(this.interval*3,1800000);const fallbackActive=!!(a.fallback?.at&&now-a.fallback.at<=fallbackWindow);return {username,failures:a.failures,reason:a.reason,pending:Object.keys(a.pending).length,saved:a.coverage?.uniquePosts,lastSuccess:a.lastSuccess,officialCounts:a.officialCounts,coverage:a.coverage,...(a.fallback?{fallback:a.fallback,fallbackActive}:{}),...(a.avatar?{avatar:mediaSummary(a.avatar)}:{}),...(a.header?{header:mediaSummary(a.header)}:{})};}),
       history:running?{username:running.username,status:running.status}:null,
       historyJobs:Object.values(this.state.history).sort((a,b)=>Number(active(b.status)||!!(b.fetchDone&&!b.reported))-Number(active(a.status)||!!(a.fetchDone&&!a.reported))||b.at-a.at).slice(0,50).map(job=>this.historyReport(job,now))};
@@ -1119,27 +1172,76 @@ export class XWatcher {
     if (this.stopping || (this.env.X_HISTORY_ENABLED !== '1' && this.env.X_RELATIONSHIPS_ENABLED !== '1') ||
         now < (this.state.poolNextAt || 0)) return;
     let rescheduled=false;
+    const prevAlertLevel=this.state.poolWarned?(this.state.poolAlertLevel||'empty'):null;
+    const shouldAlert = level => {
+      if (prevAlertLevel === level) return false;
+      const lastLevel = prevAlertLevel || this.state.poolLastAlertLevel || 'ok';
+      return !this.state.poolLastAlertAt || now - this.state.poolLastAlertAt >= this.poolAlertCooldownMs ||
+        poolAlertRank[level] > poolAlertRank[lastLevel];
+    };
     try {
-      // Status reads use a separate handle so cancellation still targets the history job.
-      const output=await this.child([pythonScript('x_history_worker.py'),'status','--accounts-db',this.env.X_ACCOUNTS_DB||'/app/x-accounts/accounts.db'],{capture:true,track:false,timeoutMs:30000});
+      // Only an idle watcher may update accounts.db. Plain status remains read-only.
+      const command = this.env.X_COOKIE_FILE && !this.historyTask && !this.relationshipProcess ? 'sync-status' : 'status';
+      const output=await this.child([pythonScript('x_history_worker.py'),command,'--accounts-db',this.env.X_ACCOUNTS_DB||'/app/x-accounts/accounts.db'],{capture:true,track:false,timeoutMs:30000});
       const pool=JSON.parse(output);
       if(!Number.isInteger(pool.active)||!Number.isInteger(pool.locked)||pool.locked<0||pool.locked>pool.active)throw Error('X_POOL_INVALID');
+      const total=Number.isInteger(pool.total)&&pool.total>=pool.active?pool.total:undefined;
+      const inactive=Number.isInteger(pool.inactive)&&pool.inactive>=0?pool.inactive:(total!==undefined?total-pool.active:undefined);
+      const status=['ready','unavailable','missing'].includes(pool.status)?pool.status:(pool.active>0?'ready':'unavailable');
       const nextAvailableAt=Number.isFinite(pool.nextAvailableAt)&&pool.nextAvailableAt>now?pool.nextAvailableAt:null;
-      this.state.pool={active:pool.active,locked:pool.locked,available:pool.active-pool.locked,nextAvailableAt,checkedAt:now};
+      const available=pool.active-pool.locked;
+      const level=pool.active===0?'empty':pool.active<this.poolMinActive?'low':'ok';
+      this.state.pool={
+        status,
+        ...(total!==undefined?{total}:{}),
+        active:pool.active,
+        ...(inactive!==undefined?{inactive}:{}),
+        locked:pool.locked,
+        available,
+        minActive:this.poolMinActive,
+        degraded:level!=='ok',
+        nextAvailableAt,
+        checkedAt:now,
+      };
       this.state.poolFailures=0;
-      this.state.poolEmptyChecks=pool.active?0:Math.min(3,(this.state.poolEmptyChecks||0)+1);
+      this.state.poolEmptyChecks=level==='ok'?0:Math.min(3,(this.state.poolEmptyChecks||0)+1);
+      if(pool.active===0&&this.relationshipPoolWait)this.relationshipPoolWait.waitingForActive=true;
       for(const job of Object.values(this.state.history)) {
         if(job.status!=='retry'||job.reason!=='X_NO_ACCOUNT_AVAILABLE')continue;
-        const retryAt=this.state.pool.available>0?Math.min(job.retryAt||now,now):nextAvailableAt?nextAvailableAt+1000:job.retryAt;
+        const retryAt=available>0?Math.min(job.retryAt||now,now):nextAvailableAt?nextAvailableAt+1000:job.retryAt;
         if(retryAt!==job.retryAt){job.retryAt=retryAt;rescheduled=true;this.writeJob(job,now);}
       }
-      if(!pool.active&&this.state.poolEmptyChecks>=3&&!this.state.poolWarned){this.notice('X 歷史回補沒有可用登入帳號，請管理員在主機端更新 twscrape 帳號池。',null,'pool-empty:'+now,undefined,{noticeKey:'pool',noticeKind:'error'});this.state.poolWarned=true;}
-      if(pool.active&&this.state.poolWarned){this.notice('X 歷史回補帳號池已恢復可用。',null,'pool-recovery:'+now,undefined,{noticeKey:'pool',noticeKind:'recovery'});this.state.poolWarned=false;}
+      if(level!=='ok'&&this.state.poolEmptyChecks>=3) {
+        if (shouldAlert(level)) {
+          this.notice(this.poolAlertText(level,this.state.pool),null,`pool-${level}:${now}`,undefined,{noticeKey:'pool',noticeKind:'error'});
+          log('X_POOL_DEGRADED',{level,active:pool.active,...(total!==undefined?{total}:{}),...(inactive!==undefined?{inactive}:{}),minActive:this.poolMinActive});
+          this.state.poolWarned=true;
+          this.state.poolAlertLevel=level;
+          this.state.poolLastAlertAt=now;
+          this.state.poolLastAlertLevel=level;
+        }
+      }
+      if(level==='ok'&&this.state.poolWarned) {
+        this.notice(`X twscrape 帳號池已恢復可用（active=${pool.active}），已延後的歷史回補與追蹤關係掃描將自動繼續。`,null,'pool-recovery:'+now,undefined,{noticeKey:'pool',noticeKind:'recovery'});
+        log('X_POOL_RECOVERED',{active:pool.active,...(total!==undefined?{total}:{}),locked:pool.locked,available});
+        this.state.poolWarned=false;
+        this.state.poolAlertLevel=null;
+      }
     } catch(error) {
       if(this.stopping)return;
-      this.state.pool={active:0,locked:0,reason:safeReason(error)};
+      const reason=safeReason(error);
+      this.state.pool={status:'error',active:null,locked:null,available:null,minActive:this.poolMinActive,degraded:true,reason,checkedAt:now};
       this.state.poolEmptyChecks=0;this.state.poolFailures=Math.min(3,(this.state.poolFailures||0)+1);
-      if(this.state.poolFailures>=3&&!this.state.poolWarned){this.notice('X 帳號池狀態讀取失敗，請管理員檢查 accounts.db。',null,'pool-failed:'+now,undefined,{noticeKey:'pool',noticeKind:'error'});this.state.poolWarned=true;}
+      if(this.state.poolFailures>=3) {
+        if (shouldAlert('error')) {
+          this.notice(this.poolAlertText('error',this.state.pool),null,'pool-failed:'+now,undefined,{noticeKey:'pool',noticeKind:'error'});
+          log('X_POOL_DEGRADED',{level:'error',reason});
+          this.state.poolWarned=true;
+          this.state.poolAlertLevel='error';
+          this.state.poolLastAlertAt=now;
+          this.state.poolLastAlertLevel='error';
+        }
+      }
     }
     this.state.poolNextAt=now+30000;
     // Check timestamps are an in-memory cache, also published in health.json.
@@ -1149,6 +1251,9 @@ export class XWatcher {
   pollRelationships(now) {
     // Strictly mutually exclusive with history scraping: never contend for the same X account pool.
     if (this.env.X_RELATIONSHIPS_ENABLED !== '1' || this.relationshipProcess || this.hasRunnableHistory(now) || this.stopping) return;
+    if (this.state.pool.status === 'error') return;
+    // A new account cannot replenish the daily page budget.
+    if (now < this.relationshipPoolRetryAt && this.relationshipState?.reason === 'daily_budget_reached') return;
     const poolRetryAt = at => {
       const until = this.state.pool?.nextAvailableAt;
       return Number.isFinite(until) && until > at ? until + 1000 : null;
@@ -1157,6 +1262,36 @@ export class XWatcher {
       const d = new Date(at);
       return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 1, 0);
     };
+    // A lock expiry alone must never cancel a suspected-ban backoff.
+    if (now < this.relationshipPoolRetryAt && this.relationshipState?.reason === 'X_ACCOUNT_SUSPECTED_BANNED' &&
+        !this.relationshipPoolWait?.waitingForActive) return;
+    const due = name => this.relationshipDue.get(name) ?? 0;
+    const dueNames = this.names().filter(name => now >= due(name)).sort((a, b) => due(a) - due(b));
+    if (this.poolKnownEmpty()) {
+      if (dueNames.length > 0 || this.relationshipPoolWait) {
+        const firstDeferred = this.relationshipState?.status !== 'deferred' || this.relationshipState?.reason !== 'X_NO_ACCOUNT_AVAILABLE';
+        this.relationshipState = {
+          status: 'deferred',
+          reason: 'X_NO_ACCOUNT_AVAILABLE',
+          deferredAt: this.relationshipState?.deferredAt || now,
+          pendingTargets: dueNames.length,
+        };
+        this.relationshipPoolWait = {
+          name: this.relationshipPoolWait?.name || dueNames[0] || null,
+          checkedAt: this.state.pool.checkedAt,
+          knownUnlock: false,
+          waitingForActive: true,
+        };
+        if (firstDeferred) {
+          log('X_RELATIONSHIP_SCAN', {
+            status: 'deferred',
+            reason: 'account_pool_unavailable',
+            pendingTargets: dueNames.length,
+          });
+        }
+      }
+      return;
+    }
     const wait = this.relationshipPoolWait;
     if (wait && this.state.pool?.checkedAt > wait.checkedAt) {
       wait.checkedAt = this.state.pool.checkedAt;
@@ -1164,22 +1299,23 @@ export class XWatcher {
       if (unlock) {
         wait.knownUnlock = true;
         this.relationshipPoolRetryAt = unlock;
-        this.relationshipDue.set(wait.name, unlock);
-      } else if (wait.knownUnlock && this.state.pool.available > 0) {
+        if (wait.name) this.relationshipDue.set(wait.name, unlock);
+      } else if ((wait.knownUnlock || wait.waitingForActive) && this.state.pool.available > 0) {
         this.relationshipPoolRetryAt = now;
-        this.relationshipDue.set(wait.name, now);
+        if (wait.name) this.relationshipDue.set(wait.name, now);
       }
     }
     if (now < this.relationshipPoolRetryAt) return;
     this.relationshipPoolWait = null;
-    const due = name => this.relationshipDue.get(name) ?? 0;
-    const name = this.names().filter(name => now >= due(name)).sort((a, b) => due(a) - due(b))[0];
+    const name = this.names().filter(n => now >= due(n)).sort((a, b) => due(a) - due(b))[0];
     if (!name) return;
     this.relationshipDue.set(name, now + this.relationshipInterval);
+    this.relationshipState = { status: 'running', startedAt: now };
     const child = this.spawnRelationship(name);
     this.relationshipProcess = child;
     child.on('error', () => {
       if (this.relationshipProcess === child) this.relationshipProcess = null;
+      this.relationshipState = { status: 'failed', reason: 'X_RELATIONSHIP_PROCESS_FAILED', at: Date.now() };
       log('X_RELATIONSHIP_PROCESS_FAILED', {});
     });
     child.on('close', code => {
@@ -1193,8 +1329,8 @@ export class XWatcher {
         7: 'account_suspected_banned',
       }[code];
       let retryAt;
+      const finishedAt = Date.now();
       if (reason) {
-        const finishedAt = Date.now();
         if (code === 6) {
           retryAt = Math.max(finishedAt + 3600000, nextUtcMidnight(finishedAt));
           this.relationshipPoolRetryAt = retryAt;
@@ -1203,6 +1339,7 @@ export class XWatcher {
           retryAt = finishedAt + 6 * 3600000;
           this.relationshipPoolRetryAt = retryAt;
           this.setRelationshipDue(name, retryAt, true);
+          this.relationshipPoolWait = { name, checkedAt: this.state.pool?.checkedAt ?? 0, knownUnlock: false, waitingForActive: this.poolKnownEmpty() };
           this.notice(
             'X 追蹤關係掃描偵測到疑似帳號停權或搜尋封鎖（404/AbortReqError），已熔斷暫停 6 小時，請檢查帳號池狀態。',
             null,
@@ -1216,12 +1353,21 @@ export class XWatcher {
           this.relationshipDue.set(name, retryAt);
           if (code === 4) {
             this.relationshipPoolRetryAt = retryAt;
-            this.relationshipPoolWait = { name, checkedAt: this.state.pool?.checkedAt ?? 0, knownUnlock: unlock !== null };
+            this.relationshipPoolWait = { name, checkedAt: this.state.pool?.checkedAt ?? 0, knownUnlock: unlock !== null, waitingForActive: this.poolKnownEmpty() };
             this.state.poolNextAt = 0;
           }
         }
+        this.relationshipState = {
+          status: 'deferred',
+          reason: code === 4 ? 'X_NO_ACCOUNT_AVAILABLE' : code === 7 ? 'X_ACCOUNT_SUSPECTED_BANNED' : reason,
+          deferredAt: finishedAt,
+          retryAt,
+        };
       } else if (code === 0 || code === 2) {
-        this.setRelationshipDue(name, Date.now() + this.relationshipInterval, true);
+        this.setRelationshipDue(name, finishedAt + this.relationshipInterval, true);
+        this.relationshipState = { status: 'idle', lastRunAt: finishedAt, lastStatus: code === 0 ? 'complete' : 'partial' };
+      } else {
+        this.relationshipState = { status: 'failed', at: finishedAt };
       }
       log('X_RELATIONSHIP_SCAN', {
         status: code === 0 ? 'complete' : code === 2 ? 'partial' : reason ? 'deferred' : 'failed',

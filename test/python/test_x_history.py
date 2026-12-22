@@ -227,6 +227,38 @@ class WorkerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "X_ACCOUNTS_DB_INVALID"):
             worker.pool_status(db)
 
+    def test_pool_status_detail_classifies_errors_without_leaking_usernames_or_secrets(self):
+        import x_history_worker as worker
+        db = self.root / "detail.db"
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            conn.execute(
+                "CREATE TABLE accounts(username TEXT, active INTEGER, locks TEXT, cookies TEXT, proxy TEXT, error_msg TEXT, last_used TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO accounts VALUES(?,?,?,?,?,?,?)",
+                [
+                    ("real_handle_1", 0, "{}", '{"auth_token":"SECRET_TOK_1","ct0":"SECRET_CT0_1"}', "http://user:SUPERSECRET@198.51.100.1:8080", "Account suspended (code 64) for real_handle_1", "2026-12-20 10:00:00"),
+                    ("real_handle_2", 0, "{}", '{"auth_token":"SECRET_TOK_2","ct0":"SECRET_CT0_2"}', None, "Login failed error 366 arkose challenge", "2026-12-20 11:00:00"),
+                    ("real_handle_3", 0, "{}", "{}", None, "HTTP 401 unauthorized token expired", None),
+                ],
+            )
+            conn.commit()
+        detail = worker.pool_status(db, detail=True)
+        self.assertEqual(detail["status"], "unavailable")
+        self.assertEqual((detail["total"], detail["active"], detail["inactive"]), (3, 0, 3))
+        self.assertEqual([s["errorCategory"] for s in detail["slots"]], ["suspended_or_locked", "login_challenge_366", "auth_expired"])
+        self.assertEqual([s["hasCookies"] for s in detail["slots"]], [True, True, False])
+        self.assertEqual([s["hasProxy"] for s in detail["slots"]], [True, False, False])
+        serialized = json.dumps(detail)
+        for secret in ("real_handle", "SECRET_TOK", "SECRET_CT0", "SUPERSECRET", "198.51.100.1", "arkose"):
+            self.assertNotIn(secret, serialized)
+        with patch.object(sys, "argv", ["x_history_worker.py", "status", "--accounts-db", str(db), "--detail"]), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(worker.main(), 0)
+        cli_payload = json.loads(out.getvalue())
+        self.assertEqual(len(cli_payload["slots"]), 3)
+        self.assertNotIn("real_handle", out.getvalue())
+
     def test_render_only_does_not_download_and_uses_common_manifest(self):
         import extract_x_archive as extract
         self.assertFalse(hasattr(extract, "download"))

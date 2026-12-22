@@ -9,6 +9,11 @@
 - **平台與維運**：[telegram.md](docs/operations/telegram.md)、[instagram.md](docs/operations/instagram.md)、[x.md](docs/operations/x.md)、[tiktok.md](docs/operations/tiktok.md)、[tiktok-catalog.md](docs/operations/tiktok-catalog.md)、[archive-export.md](docs/operations/archive-export.md)、[nas.md](docs/operations/nas.md)
 - **NAS 效能調校**：[nas-tuning.md](docs/performance/nas-tuning.md)
 
+## X 帳號池
+
+- 僅在沒有歷史或關係作業時執行 `sync-status` 同步已設定的 `X_COOKIE_FILE`。維運命令 `status` 保持唯讀。
+- 讀取失敗時帳號數為 `null`，不得據此解除疑似停權退避。保留每日頁數預算及端點鎖。詳見 [X 維運](docs/operations/x.md)。
+
 ## 常用驗證命令
 
 ```sh

@@ -5,6 +5,11 @@
 - Resolver 偵測持鎖超時，心跳寫入失敗後重試。Viewer 首次回傳未就緒的 503 即納入監控，明確停用的匯出與檢視服務忽略殘留狀態。
 - Telegram 直連備援共用失敗門檻與冷卻期。輪詢間隔上限為 60 秒，補充首次更名的映像建置步驟與回歸測試。
 
+## 2026-12-22｜X 帳號池恢復與維運修正（PR #25）
+
+- 空池可在閒置檢查時同步更新的 Cookie。讀取失敗或一般端點解鎖不會提早解除停權退避，補入帳號也不會重設每日預算。
+- 隔離停用帳號損壞的 locks，節流告警降級，並在匯入中斷時嘗試恢復原先運行的 x-watch。
+
 ## 2026-12-21｜更名並升級 `social-media-stalker-watchdog` 為全服務獨立看門狗並修復自身健康檢查
 
 - **看門狗更名與全服務獨立監控（`src/shared/watchdog-monitor.mjs`、`src/shared/watchdog.mjs`、`docker/compose.health.yml`、`docker/compose.tiktok.yml`、`docker/compose.export.yml`、`tiktok/browser-resolver/resolver.py`、`viewer/status_collector.py`）**：
@@ -14,6 +19,18 @@
 - **修復看門狗自身健康檢查與防告警洗版（`src/shared/watchdog-monitor.mjs`、`src/shared/watchdog.mjs`、`docker/compose.health.yml`、`test/node/watchdog.test.mjs`、`test/python/test_viewer_status.py`）**：
   - 修正原健康檢查因綁定 `(h.activeIssues||0)===0` 與 `h.telegramOk` 導致受監測服務有異常時看門狗自身被誤判長期 `unhealthy` 的缺陷；改以 `node /app/src/shared/watchdog.mjs --healthcheck` 檢查自身心跳新鮮度、`phase` 與 `selfOk`，僅在看門狗本身故障、停滯或退出時才回報不健康。
   - 導入已知降級狀態豁免（如 `x-watch` 於 twscrape 帳號池 `active=0` 時延後關係掃描或啟用 vxTwitter 備援、`tiktok-catalog` 單一串流暫時重試／待補查、`ig-watch` 既有子異常與 `archive-viewer` 快取續服），搭配啟動寬限期、連續失敗門檻、去重冷卻（預設 15 分鐘）與維護靜音清單（`WATCHDOG_MUTED_SERVICES`），防止告警洗版並於恢復時發送恢復／清理事件。
+
+## 2026-12-21｜X twscrape 帳號池全滅（`active=0`）監控告警、優雅降級自動續跑與維運工具（Issue #22）
+
+- **帳號池健康監控、低水位門檻告警、去重冷卻與恢復通知（`src/x/x-watch.mjs`、`docker/compose.x.yml`、`.env.example`、`viewer/status_collector.py`）**：
+  - `refreshPool()` 完整保留並發布 `total`、`active`、`inactive`、`locked`、`available`、`minActive` 與 `degraded` 欄位至 `x/health.json`（啟動時立即重讀 `accounts.db`），新增 `X_POOL_MIN_ACTIVE`（預設 `1`）與 `X_POOL_ALERT_COOLDOWN_SECONDS`（預設 `3600`）環境變數。
+  - 當 `active=0` 或 `active < X_POOL_MIN_ACTIVE` 連續 3 次檢查時透過既定 Telegram 告警路由（`noticeKey: 'pool'`）通知 Bot 擁有者，明確區分日常 FxTwitter／vxTwitter 監控不受影響與歷史／關係任務已延後；支援低水位→耗盡即時升級、同等級去重、震盪冷卻節流，以及 `active >= X_POOL_MIN_ACTIVE` 恢復通知。Archive Viewer `StatusCollector` 同步將 `pool.degraded` 反映於 `x-watch` 服務狀態與去識別化 `pool` 摘要，不誤報容器故障。
+- **歷史回補與追蹤關係顯式優雅降級與自動續跑（`src/x/x-watch.mjs`、`x_worker/x_relationships.py`）**：
+  - 修正已知 `active=0` 時 `startNextHistory()` 與 `pollRelationships()` 仍反覆啟動 Python 子程序撞錯的問題：改為在排程層直接延後（標示 `X_NO_ACCOUNT_AVAILABLE`、不消耗重試次數、不發假「已開始」通知、不洗版等待進度事件、不推移關係到期排程），並於 `x/health.json` 發布 `relationships.status=deferred` 狀態；`x_relationships.py` 入口亦於呼叫 `twscrape` 前先以唯讀檢查 `pool_status`，`active=0` 時先安全重播任何已完成未提交的 pending 觀測再直接回傳 exit code `4`，確保零資料遺失且絕不將不完整快照標記為完整。
+  - 修正先前 `active=0`（`nextAvailableAt=null`）後補入新帳號時因 `knownUnlock=false` 未即時喚醒關係掃描的缺陷：一旦 `refreshPool()` 偵測到 `active >= 1` 且 `available >= 1`，立即喚醒所有延後中的顯式歷史回補、停機缺口補抓與追蹤關係掃描（含先前 exit code `4` 或 `7` 退避後歷經 `active=0` 並補入新帳號的情境）。
+- **去識別化維運工具、瀏覽器 Cookie 陣列匯入與營運文件（`x_worker/x_account_pool.py`、`x_worker/x_history_worker.py`、`scripts/x-pool.sh`、`docs/operations/x.md`）**：
+  - `x_history_worker.py status` 新增 `--detail` 匿名化逐槽位診斷（安全分類 `errorCategory` 如 `suspended_or_locked`／`login_challenge_366`／`auth_expired`，絕不輸出使用者名稱、Cookie、代理帳密或原始錯誤本文），並為 `import-cookie` 補上 `add-cookie` 別名；`parse_cookie_input()` 擴充支援瀏覽器擴充匯出的 JSON 陣列格式（`x.com` 優先於 `twitter.com`）。
+  - 新增主機端輔助腳本 `scripts/x-pool.sh`（支援 `status --detail` 與 `add-cookie`，拒絕命令列傳入 Cookie 與 symlink 檔案並透過 `stdin`／遮蔽提示寫入），並於 `docs/operations/x.md` 補齊 `twscrape` 自動登入 error 366 說明與手動瀏覽器登入＋`add-cookie` 逐步操作手冊，及對應 Node／Python 離線測試。
 
 ## 2026-12-16｜X 日常輪詢與頭像／橫幅補查移除指數退避，改為固定 5 分鐘重試
 

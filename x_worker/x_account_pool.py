@@ -95,23 +95,61 @@ def _validate_account_name(username: str) -> str:
     return username
 
 
+def classify_error_msg(error_msg: object) -> str:
+    """Classify twscrape error_msg into a safe fixed enum without exposing raw text."""
+    if not isinstance(error_msg, str) or not error_msg.strip():
+        return "none"
+    lower = error_msg.lower()
+    if any(tok in lower for tok in ("366", "arkose", "challenge", "captcha", "login_flow", "login failed", "subtask")):
+        return "login_challenge_366"
+    if any(tok in lower for tok in ("suspend", "locked", "bounc", "denied", "code 64", "code 326", "code 141", "(64)", "(326)", "403", "404")):
+        return "suspended_or_locked"
+    if any(tok in lower for tok in ("unauthorized", "auth", "token", "cookie", "expired", "401", "code 32", "(32)")):
+        return "auth_expired"
+    if any(tok in lower for tok in ("429", "rate", "limit", "code 88", "(88)")):
+        return "rate_limited"
+    return "other_error"
+
+
 def parse_cookie_input(raw: str) -> dict[str, str]:
-    """Parse JSON dict, Netscape cookie jar, or Cookie header string safely."""
+    """Parse JSON dict/list, Netscape cookie jar, or Cookie header string safely."""
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("X_COOKIES_INVALID")
     text = raw.strip()
     values: dict[str, str] = {}
 
-    if text.startswith("{"):
+    if text.startswith("{") or text.startswith("["):
         try:
             loaded = json.loads(text)
         except ValueError as error:
             raise ValueError("X_COOKIES_INVALID") from error
-        if not isinstance(loaded, dict):
+        if isinstance(loaded, dict):
+            for key, value in loaded.items():
+                if isinstance(key, str) and isinstance(value, str) and key.strip() and value.strip():
+                    values[key.strip()] = value.strip()
+        elif isinstance(loaded, list):
+            priorities: dict[str, int] = {}
+            for item in loaded:
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("name")
+                value = item.get("value")
+                if not isinstance(name, str) or not isinstance(value, str):
+                    continue
+                name, value = name.strip(), value.strip()
+                if not name or not value:
+                    continue
+                raw_domain = item.get("domain")
+                if isinstance(raw_domain, str) and raw_domain.strip():
+                    domain = raw_domain.strip().lstrip(".").lower()
+                    priority = COOKIE_DOMAIN_PRIORITY.get(domain, 0)
+                else:
+                    priority = 1
+                if priority and priority >= priorities.get(name, 0):
+                    values[name] = value
+                    priorities[name] = priority
+        else:
             raise ValueError("X_COOKIES_INVALID")
-        for key, value in loaded.items():
-            if isinstance(key, str) and isinstance(value, str) and key.strip() and value.strip():
-                values[key.strip()] = value.strip()
     elif "\t" in text or text.startswith("# Netscape HTTP Cookie File") or text.startswith("# HTTP Cookie File"):
         temp_path = None
         try:
