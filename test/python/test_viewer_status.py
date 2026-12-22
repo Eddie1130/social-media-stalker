@@ -74,7 +74,7 @@ class ViewerStatusTests(unittest.TestCase):
         (self.control / "settings.json").write_text("{", encoding="utf-8")
         (self.watch / "catalog-1000.json").unlink()
         response = self.collect()
-        self.assertEqual(self.statuses(response)["ig-watchdog"]["status"], "stale")
+        self.assertEqual(self.statuses(response)["social-media-stalker-watchdog"]["status"], "stale")
         self.assertIn("SETTINGS_UNREADABLE", response["summary"]["readErrors"])
         self.assertIn("IG_CATALOG_UNREADABLE", response["summary"]["readErrors"])
         self.assertEqual(response["platforms"]["ig"]["accounts"][0]["status"], "degraded")
@@ -124,6 +124,13 @@ class ViewerStatusTests(unittest.TestCase):
         self.assertTrue(account["officialCounts"]["approximateFollowers"])
         self.assertTrue(account["streams"]["post"]["stale"])
         self.assertFalse(account["streams"]["like"]["publicLikes"])
+
+    def test_watchdog_self_ok_false_reports_error(self):
+        self.write(self.watchdog, "health.json", {"at": self.now, "phase": "running", "selfOk": False, "telegramOk": True})
+        response = self.collect()
+        wd = self.statuses(response)["social-media-stalker-watchdog"]
+        self.assertEqual(wd["status"], "error")
+        self.assertFalse(wd["flags"]["selfOk"])
 
     def test_database_read_only_and_latest_observation_retained(self):
         file = self.downloads / "relationships" / "instagram.sqlite3"

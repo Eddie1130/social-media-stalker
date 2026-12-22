@@ -2,9 +2,12 @@
 
 import json
 import os
+import signal
 import socket
 import threading
 import time
+import uuid
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -39,7 +42,86 @@ PORT = int(
     )
 )
 
+HEALTH_FILE = os.environ.get(
+    "RESOLVER_HEALTH_FILE",
+    "",
+).strip()
+
+HEALTH_INTERVAL_SECONDS = max(
+    5,
+    int(
+        os.environ.get(
+            "RESOLVER_HEALTH_INTERVAL_SECONDS",
+            "30",
+        )
+    ),
+)
+
 RESOLVE_LOCK = threading.Lock()
+RESOLVE_TIMEOUT_SECONDS = 180
+_resolve_started = None
+
+
+@contextmanager
+def resolve_slot():
+    global _resolve_started
+    with RESOLVE_LOCK:
+        _resolve_started = time.monotonic()
+        try:
+            yield
+        finally:
+            _resolve_started = None
+
+
+def resolver_health():
+    started = _resolve_started
+    stuck = started is not None and time.monotonic() - started >= RESOLVE_TIMEOUT_SECONDS
+    return {
+        "at": int(time.time() * 1000),
+        "phase": "stuck" if stuck else "running",
+        "ok": not stuck,
+        "service": "tiktok-browser-resolver",
+    }
+
+
+def write_health_atomic(health_file, payload):
+    if not health_file:
+        return False
+    target = Path(health_file)
+    tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        return False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, target)
+        return True
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+def start_heartbeat(health_file, stop_event, interval=HEALTH_INTERVAL_SECONDS):
+    if not health_file:
+        return None
+
+    def beat():
+        while not stop_event.is_set():
+            if not write_health_atomic(health_file, resolver_health()):
+                print("[resolver] heartbeat write failed, will retry", flush=True)
+            stop_event.wait(interval)
+
+    thread = threading.Thread(target=beat, name="resolver-heartbeat", daemon=True)
+    thread.start()
+    return thread
 
 
 def load_cookies():
@@ -353,7 +435,7 @@ def resolve_live(user):
         f"@{user}/live"
     )
 
-    with RESOLVE_LOCK:
+    with resolve_slot():
         clear_stale_singletons(PROFILE_DIR)
         with sync_playwright() as p:
             context = (
@@ -617,14 +699,8 @@ class Handler(BaseHTTPRequestHandler):
         )
 
         if parsed.path == "/health":
-            self.send_json(
-                200,
-                {
-                    "ok": True,
-                    "service":
-                        "tiktok-browser-resolver",
-                },
-            )
+            health = resolver_health()
+            self.send_json(200 if health["ok"] else 503, health)
             return
 
         if parsed.path != "/resolve":
@@ -727,6 +803,8 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     clear_stale_singletons(PROFILE_DIR)
+    stop_event = threading.Event()
+    heartbeat = start_heartbeat(HEALTH_FILE, stop_event)
     print(
         f"[resolver] Listening on "
         f"{BIND}:{PORT}",
@@ -738,4 +816,26 @@ if __name__ == "__main__":
         Handler,
     )
 
-    server.serve_forever()
+    def handle_stop(_signum, _frame):
+        stop_event.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+
+    try:
+        server.serve_forever()
+    finally:
+        stop_event.set()
+        if heartbeat is not None:
+            heartbeat.join()
+            write_health_atomic(
+                HEALTH_FILE,
+                {
+                    "at": int(time.time() * 1000),
+                    "phase": "stopped",
+                    "ok": False,
+                    "service": "tiktok-browser-resolver",
+                },
+            )
+        server.server_close()

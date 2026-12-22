@@ -27,7 +27,7 @@
 ## 3. 跨容器單一寫入者與核心架構不變量
 
 - **單一寫入者邊界（違反會在容器內觸發 `EROFS` 或損庫）**：
-  - `data/control/`：**僅 `stalker-telegram` 可寫**（所有 platform workers、`ig-watchdog`、`archive-export` 皆 `:ro`）。
+  - `data/control/`：**僅 `stalker-telegram` 可寫**（所有 platform workers、`social-media-stalker-watchdog`、`archive-export` 皆 `:ro`）。
   - `downloads/`：**僅各平台 workers 可寫**（`stalker-telegram`、`telegram-bot-api`、`archive-export` 皆 `:ro`）。
   - `data/exports/`：**僅 `archive-export` 可寫**（`stalker-telegram` 為 `:ro`）。
   - `catalog.sqlite`：**僅 `tiktok-catalog` 主程序單一寫入**，禁止第二個寫入程序。

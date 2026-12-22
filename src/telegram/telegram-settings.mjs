@@ -110,7 +110,7 @@ export const serviceUnavailableText = '服務暫時無法使用，請稍後再�
 export function isSystemAlert(alert) {
   // Storage/session/service incidents are global even if emitted while processing an account.
   const issueKey = (alert.issueKey || '').replace(/^target:[^:]+:/, '');
-  return !alert.username || /^(?:NAS_(?:ENOSPC|EDQUOT|EIO|EROFS)|SESSION_|HEARTBEAT_|SUPERVISOR_|WORKER_)/.test(alert.reason || '') || /^(?:shared-session|worker-|watchdog-|supervisor|nas-storage)/.test(issueKey);
+  return !alert.username || /^(?:NAS_(?:ENOSPC|EDQUOT|EIO|EROFS)|SESSION_|HEARTBEAT_|SUPERVISOR_|WORKER_|WATCHDOG_|SERVICE_|CONTAINER_)/.test(alert.reason || '') || /^(?:shared-session|worker-|watchdog-|supervisor|nas-storage|service:|telegram-control|outbox-)/.test(issueKey);
 }
 export function alertText(s, id, alert) {
   if (id === s.ownerId || !isSystemAlert(alert)) return alert.text;

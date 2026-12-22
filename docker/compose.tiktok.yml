@@ -44,8 +44,10 @@ services:
       BROWSER_PROFILE_DIR: /data/profile
       RESOLVER_BIND: 127.0.0.1
       RESOLVER_PORT: "8787"
+      RESOLVER_HEALTH_FILE: /app/state/tiktok/resolver/health.json
     volumes:
       - ${IG_DATA_DIR:-./data}/tiktok/cookies.json:/app/cookies.json:ro
+      - ${IG_DATA_DIR:-./data}/watch:/app/state
       - tiktok-browser-profile:/data/profile
     shm_size: 512mb
     restart: unless-stopped
@@ -200,7 +202,7 @@ services:
   ig-watch:
     environment:
       TELEGRAM_BOT_API_URL: http://telegram-bot-api:8081
-  ig-watchdog:
+  social-media-stalker-watchdog:
     environment:
       TELEGRAM_BOT_API_URL: http://telegram-bot-api:8081
 

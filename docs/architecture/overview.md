@@ -13,7 +13,7 @@
 1. **互動與授權層**：所有白名單使用者皆透過同一個 Telegram Bot（經內部 `telegram-bot-api` Local Bot API，單檔上限 2,000 MB）發送指令、切換通知或貼上連結。`stalker-telegram` 是唯一輪詢 Bot 更新並寫入 `data/control/settings.json` 的寫入者。
 2. **跨容器同步與監控層**：各平台 Worker（`ig-watch`、`x-watch`、`tiktok-watch`、`tiktok-catalog`）以**唯讀**方式讀取 `data/control/` 取得目前所有使用者的聯集訂閱清單與待下載連結，各自在專屬網路與執行環境中抓取內容。同一帳號即使多人訂閱也只抓取並封存一次。
 3. **先落地、後事件配送**：各平台 Worker 一律先將媒體與文案寫入 `downloads/`，將追蹤關係快照寫入 `downloads/relationships/*.sqlite3`，再把待配送事件寫入 `data/watch/` 並更新健康檔。即使使用者關閉通知，本機封存仍持續進行。
-4. **IPC 隔離配送與看門狗**：`stalker-telegram` 透過 `DeliveryBroker` 以子程序隔離執行媒體上傳，為每位訂閱者獨立維護傳送收據（`data/control/`），並套用 I/O 背壓與互動回覆優先排程；`ig-watchdog` 獨立監控健康檔，若控制面失效可直接走備援告警通知擁有者。
+4. **IPC 隔離配送與看門狗**：`stalker-telegram` 透過 `DeliveryBroker` 以子程序隔離執行媒體上傳，為每位訂閱者獨立維護傳送收據（`data/control/`），並套用 I/O 背壓與互動回覆優先排程；`social-media-stalker-watchdog` 作為獨立容器監測全套 stalker 服務的健康狀態，支援已知降級豁免、去重冷卻與恢復通知，若控制面失效可直接走備援告警通知擁有者。
 5. **選用對外匯出**：需要打包歷史檔案時，啟用 `archive-export`（唯讀掛載 `downloads/`、`data/watch/`、`data/control/`）與 `archive-tunnel`（`cloudflared`），提供 24 小時單次隨機 token HTTPS 下載連結。
 
 ```mermaid
@@ -24,7 +24,7 @@ flowchart TB
         TGAPI["telegram-bot-api<br/>Local Bot API :8081（單檔上限 2000 MB）"]
         Control["stalker-telegram 主程序<br/>唯一 Poller、權限檢查、選單狀態與背壓發布"]
         Broker["DeliveryBroker IPC 隔離子程序<br/>路徑白名單驗證、FFmpeg 比例探測、相簿分組上傳"]
-        Watchdog["ig-watchdog<br/>獨立健康監測與備援告警"]
+        Watchdog["social-media-stalker-watchdog<br/>獨立全服務健康監測與備援告警"]
         Control <-->|"IPC 隔離邊界"| Broker
         Control <-->|"HTTP :8081"| TGAPI
         Broker -->|"串流／file:// 上傳"| TGAPI
@@ -86,7 +86,7 @@ flowchart TB
     subgraph CoreServices["共用控制面、Bot API 與看門狗"]
         tgapi["telegram-bot-api（aiogram/telegram-bot-api:10.3 | :8081）"]
         tgbot["stalker-telegram（docker/Dockerfile.telegram | Node 22 + FFmpeg）"]
-        watchdog["ig-watchdog（docker/Dockerfile.watchdog | Node 22）"]
+        watchdog["social-media-stalker-watchdog（docker/Dockerfile.watchdog | Node 22）"]
         tgbot <-->|"HTTP :8081"| tgapi
     end
 
@@ -143,6 +143,7 @@ flowchart TB
     watchdog <-->|"讀寫告警"| d_wd
     watchdog -->|"監測健康"| d_watch
     watchdog -->|"唯讀"| d_ctrl
+    watchdog -->|"唯讀"| d_exp
     igwatch & igcheck & iglogin <--> d_prof
     igwatch & igcheck & iglogin --> logs_dir
     xwatch <--> d_x
@@ -161,7 +162,7 @@ flowchart TB
 
 ## 3. Telegram 控制面、IPC 隔離配送與看門狗
 
-`stalker-telegram`（`src/telegram/telegram-control.mjs`）以 `DeliveryBroker`（`src/telegram/telegram-delivery-broker.mjs`）透過 `fork()` 建立獨立配送子程序（`src/telegram/telegram-delivery-worker.mjs`），在 IPC 邊界驗證過濾後的環境變數、收件資格與檔案 `realpath` 白名單，避免背景媒體上傳阻塞選單按鈕回覆。`ig-watchdog`（`src/shared/watchdog.mjs`）則獨立監測健康檔，在控制服務失效時經 `src/telegram/telegram-fallback.mjs` 直接發送備援告警。
+`stalker-telegram`（`src/telegram/telegram-control.mjs`）以 `DeliveryBroker`（`src/telegram/telegram-delivery-broker.mjs`）透過 `fork()` 建立獨立配送子程序（`src/telegram/telegram-delivery-worker.mjs`），在 IPC 邊界驗證過濾後的環境變數、收件資格與檔案 `realpath` 白名單，避免背景媒體上傳阻塞選單按鈕回覆。`social-media-stalker-watchdog`（`src/shared/watchdog.mjs` 與 `src/shared/watchdog-monitor.mjs`）則獨立監測所有 stalker 服務的健康檔與選用 HTTP 健康端點，對已知降級狀態不洗版告警，在控制服務失效時經 `src/telegram/telegram-fallback.mjs` 直接發送備援告警。
 
 ```mermaid
 flowchart LR
@@ -205,8 +206,8 @@ flowchart LR
         mdeliv & xdeliv & ttdeliv --> vattr
     end
 
-    subgraph WatchdogProc["ig-watchdog 容器（src/shared/watchdog.mjs）"]
-        wd["watchdog.mjs（監控 /app/state 與 /app/control）"]
+    subgraph WatchdogProc["social-media-stalker-watchdog 容器（src/shared/watchdog.mjs）"]
+        wd["watchdog.mjs + watchdog-monitor.mjs（監控全套服務健康與告警路由）"]
         wdfb["src/telegram/telegram-fallback.mjs（直接備援告警）"]
         wd --> wdfb
     end

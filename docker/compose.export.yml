@@ -65,3 +65,10 @@ services:
       EXPORT_DIR: /exports
     volumes:
       - ${IG_EXPORT_DIR:-./data/exports}:/exports:ro
+
+  social-media-stalker-watchdog:
+    environment:
+      ARCHIVE_EXPORT_ENABLED: ${ARCHIVE_EXPORT_ENABLED:-0}
+      EXPORT_DIR: /exports
+    volumes:
+      - ${IG_EXPORT_DIR:-./data/exports}:/exports:ro

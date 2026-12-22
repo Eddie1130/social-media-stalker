@@ -1,9 +1,24 @@
 # Changelog
 
+## 2026-12-22｜修正看門狗漏報與重複通知（#26）
+
+- Resolver 偵測持鎖超時，心跳寫入失敗後重試。Viewer 首次回傳未就緒的 503 即納入監控，明確停用的匯出與檢視服務忽略殘留狀態。
+- Telegram 直連備援共用失敗門檻與冷卻期。輪詢間隔上限為 60 秒，補充首次更名的映像建置步驟與回歸測試。
+
 ## 2026-12-22｜X 帳號池恢復與維運修正（PR #25）
 
 - 空池可在閒置檢查時同步更新的 Cookie。讀取失敗或一般端點解鎖不會提早解除停權退避，補入帳號也不會重設每日預算。
 - 隔離停用帳號損壞的 locks，節流告警降級，並在匯入中斷時嘗試恢復原先運行的 x-watch。
+
+## 2026-12-21｜更名並升級 `social-media-stalker-watchdog` 為全服務獨立看門狗並修復自身健康檢查
+
+- **看門狗更名與全服務獨立監控（`src/shared/watchdog-monitor.mjs`、`src/shared/watchdog.mjs`、`docker/compose.health.yml`、`docker/compose.tiktok.yml`、`docker/compose.export.yml`、`tiktok/browser-resolver/resolver.py`、`viewer/status_collector.py`）**：
+  - 將 `ig-watchdog` 全面更名為 `social-media-stalker-watchdog`（含 Compose 服務、跨模組參照、Archive Viewer 狀態頁、`AGENTS.md`、文件與 `.env.example`），沿用既有 `data/watchdog/` 目錄與 `WATCHDOG_STATE_DIR`（向後相容 `IG_WATCHDOG_DIR`）以無痛遷移。
+  - 擴充為不依賴其他 Worker 的獨立容器，同時監測 `ig-watch`、`stalker-telegram`、`x-watch`、`tiktok-watch`、`tiktok-catalog`、`tiktok-browser-resolver`（新增原子心跳檔）、`telegram-bot-api` 與選用的 `archive-export`（`/exports:ro`）、`archive-viewer`（HTTP `/health` 自動發現或強制監控），並支援可選主機端唯讀容器快照（`WATCHDOG_CONTAINER_STATUS_FILE`，Docker socket 維持留在主機端）。
+  - 嚴守單一寫入者邊界：`data/control/` 與 `data/exports/` 維持 `:ro`；服務異常與恢復經既有 Telegram 告警路由（`telegram-events/` 與 `PersonalDelivery` 自動清理）派送，`stalker-telegram` 失聯時維持直連備援告警。
+- **修復看門狗自身健康檢查與防告警洗版（`src/shared/watchdog-monitor.mjs`、`src/shared/watchdog.mjs`、`docker/compose.health.yml`、`test/node/watchdog.test.mjs`、`test/python/test_viewer_status.py`）**：
+  - 修正原健康檢查因綁定 `(h.activeIssues||0)===0` 與 `h.telegramOk` 導致受監測服務有異常時看門狗自身被誤判長期 `unhealthy` 的缺陷；改以 `node /app/src/shared/watchdog.mjs --healthcheck` 檢查自身心跳新鮮度、`phase` 與 `selfOk`，僅在看門狗本身故障、停滯或退出時才回報不健康。
+  - 導入已知降級狀態豁免（如 `x-watch` 於 twscrape 帳號池 `active=0` 時延後關係掃描或啟用 vxTwitter 備援、`tiktok-catalog` 單一串流暫時重試／待補查、`ig-watch` 既有子異常與 `archive-viewer` 快取續服），搭配啟動寬限期、連續失敗門檻、去重冷卻（預設 15 分鐘）與維護靜音清單（`WATCHDOG_MUTED_SERVICES`），防止告警洗版並於恢復時發送恢復／清理事件。
 
 ## 2026-12-21｜X twscrape 帳號池全滅（`active=0`）監控告警、優雅降級自動續跑與維運工具（Issue #22）
 

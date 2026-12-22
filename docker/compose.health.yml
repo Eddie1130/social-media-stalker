@@ -9,7 +9,7 @@ services:
       timeout: 5s
       start_period: 180s
       retries: 2
-  ig-watchdog:
+  social-media-stalker-watchdog:
     build:
       context: .
       dockerfile: docker/Dockerfile.watchdog
@@ -23,6 +23,16 @@ services:
       IG_TARGET_USERNAMES: ${IG_TARGET_USERNAMES:-}
       IG_TARGET_USERNAME: ${IG_TARGET_USERNAME:-}
       IG_TARGET_USER_ID: ${IG_TARGET_USER_ID:-}
+      X_ENABLED: ${X_ENABLED:-1}
+      ARCHIVE_VIEWER_PORT: ${ARCHIVE_VIEWER_PORT:-80}
+      WATCHDOG_ARCHIVE_VIEWER_ENABLED: ${WATCHDOG_ARCHIVE_VIEWER_ENABLED:-}
+      WATCHDOG_ARCHIVE_VIEWER_URL: ${WATCHDOG_ARCHIVE_VIEWER_URL:-}
+      WATCHDOG_POLL_INTERVAL_SECONDS: ${WATCHDOG_POLL_INTERVAL_SECONDS:-30}
+      WATCHDOG_GRACE_SECONDS: ${WATCHDOG_GRACE_SECONDS:-120}
+      WATCHDOG_FAIL_THRESHOLD: ${WATCHDOG_FAIL_THRESHOLD:-2}
+      WATCHDOG_ALERT_COOLDOWN_SECONDS: ${WATCHDOG_ALERT_COOLDOWN_SECONDS:-900}
+      WATCHDOG_MUTED_SERVICES: ${WATCHDOG_MUTED_SERVICES:-}
+      WATCHDOG_CONTAINER_STATUS_FILE: ${WATCHDOG_CONTAINER_STATUS_FILE:-}
     volumes:
       - ./src:/app/src:ro
       - ${IG_DATA_DIR:-./data}/watch:/app/state
@@ -31,11 +41,11 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
     healthcheck:
-      test: ["CMD", "node", "-e", "const h=JSON.parse(require('fs').readFileSync('/app/watchdog-state/health.json'));process.exit(Date.now()-h.at<180000&&h.telegramOk&&(h.activeIssues||0)===0?0:1)"]
+      test: ["CMD", "node", "/app/src/shared/watchdog.mjs", "--healthcheck"]
       interval: 30s
       timeout: 5s
-      start_period: 180s
-      retries: 2
+      start_period: 60s
+      retries: 3
     logging:
       driver: json-file
       options:

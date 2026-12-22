@@ -48,7 +48,7 @@ async function main() {
     peerCheckBusy = true;
     try {
       let peer;
-      try { peer = load(path.join(process.env.IG_WATCHDOG_DIR || '/app/watchdog-state', 'health.json'), null); } catch {}
+      try { peer = load(path.join(process.env.WATCHDOG_STATE_DIR || process.env.IG_WATCHDOG_DIR || '/app/watchdog-state', 'health.json'), null); } catch {}
       if (peer && Number.isFinite(peer.at) && Date.now() - peer.at < 180000) {
         issues.resolve('watchdog-heartbeat'); peerAlerted = false; return;
       }
@@ -59,7 +59,7 @@ async function main() {
         const r = await fetch(`${telegramApiBase()}/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
           method: 'POST', signal: AbortSignal.timeout(20000), headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ chat_id: process.env.TELEGRAM_CHAT_ID,
-            text: `IG watchdog 心跳已中斷：@${target}\n這則備援警報由主監控直接發出。請檢查 ig-watchdog 容器。` }),
+            text: `social-media-stalker-watchdog 心跳已中斷：@${target}\n這則備援警報由主監控直接發出。請檢查 social-media-stalker-watchdog 容器。` }),
         });
         const body = await r.json();
         if (!r.ok || body.ok !== true) throw Error('FALLBACK_SEND_FAILED');
