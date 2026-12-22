@@ -39,7 +39,7 @@ flowchart LR
 | [TikTok 整合](operations/tiktok.md) | 共用 VPN、LIVE 錄影、Catalog 內容與追蹤關係、人工登入、`archive_links.py` 與 `rotate_recording.py` |
 | [TikTok Catalog 可靠性與排障](operations/tiktok-catalog.md) | 匿名／登入雙 Context 隔離、Profile 排他鎖、SQLite 保護、NAS 無中斷套用、關係掃描退避與每日上限、空本文決策樹與備援來源 |
 | [封存匯出](operations/archive-export.md) | ZIP64 打包、24 小時 HTTPS 下載生命週期、Cloudflare Tunnel 安全隔離部署與常見排障 |
-| [NAS 執行環境與維運](operations/nas.md) | 開機自動恢復、快速疊層部署 SOP、Docker named volumes 與 SQLite 備份還原、CPU CFS 與搬遷排障 |
+| [NAS 執行環境與維運](operations/nas.md) | 看門狗遷移與告警門檻、開機自動恢復、快速疊層部署 SOP、Docker named volumes 與 SQLite 備份還原、CPU CFS 與搬遷排障 |
 
 ## 效能與 I/O 調校（`docs/performance/`）
 
