@@ -7,6 +7,7 @@ import threading
 import time
 import types
 import unittest
+from unittest.mock import patch
 
 
 def load_resolver_module():
@@ -33,6 +34,33 @@ def load_resolver_module():
 
 
 class ResolverHeartbeatTests(unittest.TestCase):
+    def test_only_overdue_work_is_unhealthy_and_exception_releases_slot(self):
+        resolver = load_resolver_module()
+        with patch.object(resolver.time, "monotonic", return_value=10) as clock:
+            self.assertTrue(resolver.resolver_health()["ok"])
+            with self.assertRaises(RuntimeError):
+                with resolver.resolve_slot():
+                    self.assertTrue(resolver.resolver_health()["ok"])
+                    clock.return_value += resolver.RESOLVE_TIMEOUT_SECONDS
+                    self.assertFalse(resolver.resolver_health()["ok"])
+                    with patch.object(resolver.Handler, "send_json") as send:
+                        handler = object.__new__(resolver.Handler)
+                        handler.path = "/health"
+                        handler.do_GET()
+                        self.assertEqual(send.call_args.args[0], 503)
+                    raise RuntimeError("browser failed")
+            self.assertTrue(resolver.resolver_health()["ok"])
+            self.assertFalse(resolver.RESOLVE_LOCK.locked())
+
+    def test_transient_directory_and_open_errors_allow_retry(self):
+        resolver = load_resolver_module()
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "health.json"
+            for operation in ("pathlib.Path.mkdir", "os.open"):
+                with patch(operation, side_effect=OSError):
+                    self.assertFalse(resolver.write_health_atomic(target, {}))
+            self.assertTrue(resolver.write_health_atomic(target, {"ok": True}))
+
     def test_write_health_atomic_and_heartbeat_thread(self):
         resolver = load_resolver_module()
         with tempfile.TemporaryDirectory() as folder:
