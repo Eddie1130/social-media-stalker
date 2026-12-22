@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-22｜Epic #24 效能優化第一波：目標口徑、基線工具、X 優先佇列與狀態儲存 COW（#27–#29、#31、#34）
+
+- **效能目標與離線基準測試（`docs/performance/optimization-targets.md`、`bench/`、`package.json`、`scripts/collect-nas-performance.py`、`test/python/test_collect_nas_performance.py`）**：
+  - 統一 Epic #24 的 Committed／Stretch 目標與四層分開報告口徑（Algorithm／Worker／End-to-end／Whole-system），並明列不可壓縮成本。
+  - 擴充 `scripts/collect-nas-performance.py`（`--docker`、`--system`、`--samples`、`--output`）以唯讀匿名方式收集容器資源、記憶體／Swap、磁碟計數與 X／TikTok 串流健康摘要。
+  - 新增 `npm run bench`（`bench/run-bench.mjs`、`bench/compare.mjs`）提供獨立子程序、三次取中位數的離線基準測試套件（涵蓋 X pending 排程、`AtomicStateStore` 與事件目錄掃描）。
+- **X Pending 持續維護優先佇列與歷史索引（`src/x/x-pending-index.mjs`、`src/x/x-watch.mjs`、`docker/compose.x.yml`、`.env.example`、`test/node/x-pending-index.test.mjs`）**：
+  - 新增 `XPendingIndex`（live／quiet／retry 三個 binary min-heap＋lazy deletion＋有界自動壓縮）與 `XHistoryKeyIndex`（增量歷史 key 反向索引），透過 `X_SCHEDULER=legacy|indexed` 開關控制（預設 `legacy` 以便 NAS 24 小時基線收斂後漸進切換與一鍵回滾）。
+  - 經 10,000 次隨機動態操作 differential 測試驗證 `indexed` 與 `legacy` 每輪選取順序完全一致。
+- **AtomicStateStore Copy-On-Write 與預序列化優化（`src/shared/atomic-state-store.mjs`、`test/node/atomic-state-store.test.mjs`）**：
+  - 以輕量 COW draft proxy 取代每輪全樹 `structuredClone`，無變更交易（no-op）零複製、零序列化；`writeSnapshot()` 支援重用已序列化字串消除重複 `JSON.stringify`，並維持錯誤隔離與外部替換物件獨立性。
+
 ## 2026-12-22｜修正看門狗漏報與重複通知（#26）
 
 - Resolver 偵測持鎖超時，心跳寫入失敗後重試。Viewer 首次回傳未就緒的 503 即納入監控，明確停用的匯出與檢視服務忽略殘留狀態。

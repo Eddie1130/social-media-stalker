@@ -20,3 +20,44 @@ test('rejected business mutation does not poison later valid transactions',async
  await assert.rejects(store.transact(()=>{throw Error('EXPORT_INVALID_REPORT')}));
  await store.transact(s=>{s.n=1;});assert.equal(store.current().n,1);
 });
+test('COW draft isolates partial mutations on error, handles nested objects/arrays/deletes, and skips no-ops',async t=>{
+ const file=fixture(t);let writes=0;let preSerializedSeen=0;
+ const store=new AtomicStateStore({
+  file,
+  initial:{nested:{a:1,b:2},list:[10,20]},
+  writeSnapshot:async(_f,s,raw)=>{writes++;if(typeof raw==='string')preSerializedSeen++;fs.writeFileSync(file,raw??JSON.stringify(s));},
+ });
+ await store.transact(s=>{s.nested.a=99;s.list.push(30);delete s.nested.b;});
+ assert.equal(writes,1);assert.equal(preSerializedSeen,1);assert.equal(store.version,1);
+ assert.deepEqual(store.current(),{nested:{a:99},list:[10,20,30]});
+
+ // Mutate nested state then throw: original state must remain completely untouched
+ await assert.rejects(store.transact(s=>{s.nested.a=500;s.list.push(40);throw Error('ABORT');}),/ABORT/);
+ assert.deepEqual(store.current(),{nested:{a:99},list:[10,20,30]});
+ assert.equal(writes,1);assert.equal(store.version,1);
+
+ // No-op transaction must skip writer and version bump
+ await store.transact(s=>{void s.nested.a;});
+ assert.equal(writes,1);assert.equal(store.version,1);
+
+ // External replacement must be cloned so later caller mutations cannot corrupt store
+ const external={nested:{a:7},list:[1]};
+ await store.transact(()=>external);
+ external.nested.a=999;
+ assert.equal(store.current().nested.a,7);
+
+ // Array index-shifting mutations after reading elements must not corrupt indices
+ await store.transact(s=>{s.list=[{x:1},{x:2},{x:3}];});
+ await store.transact(s=>{void s.list[1];s.list.shift();s.list[0].x=20;});
+ assert.deepEqual(store.current().list,[{x:20},{x:3}]);
+
+ // External object assigned into draft must be isolated from later mutations
+ const extObj={k:'v1'};
+ await store.transact(s=>{s.nested.ext=extObj;});
+ extObj.k='mutated';
+ assert.equal(store.current().nested.ext.k,'v1');
+
+ // Returned read-only snapshot is frozen in test environment
+ const snap=await store.transact(()=>{});
+ assert.throws(()=>{snap.nested.a=123;},TypeError);
+});
