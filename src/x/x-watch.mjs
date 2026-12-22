@@ -1044,7 +1044,7 @@ export class XWatcher {
     const job = Object.values(this.state.history).sort((a, b) => a.at - b.at)
       .find(j => ['queued', 'retry'].includes(j.status) && now >= (j.retryAt || 0) && !j.cancelRequested && this.historyAllowed(j));
     if (!job) return false;
-    if (this.poolKnownEmpty() || this.poolKnownLocked(now)) return false;
+    if (this.state.pool.status === 'error' || this.poolKnownEmpty() || this.poolKnownLocked(now)) return false;
     return true;
   }
   startNextHistory(now) {
@@ -1052,6 +1052,7 @@ export class XWatcher {
     const job=Object.values(this.state.history).sort((a,b)=>a.at-b.at).find(j=>['queued','retry'].includes(j.status)&&now>=(j.retryAt||0));
     if(!job)return;
     if(job.cancelRequested||!this.historyAllowed(job)) {job.status='cancelled';this.persist();this.writeJob(job);return;}
+    if (this.state.pool.status === 'error') return;
     if(this.poolKnownEmpty()) {
       const changed = job.status !== 'retry' || job.reason !== 'X_NO_ACCOUNT_AVAILABLE';
       job.status='retry';job.reason='X_NO_ACCOUNT_AVAILABLE';job.retryAt=now+poolDeferralRetryMs;
@@ -1171,11 +1172,17 @@ export class XWatcher {
     if (this.stopping || (this.env.X_HISTORY_ENABLED !== '1' && this.env.X_RELATIONSHIPS_ENABLED !== '1') ||
         now < (this.state.poolNextAt || 0)) return;
     let rescheduled=false;
-    const wasEmpty=this.poolKnownEmpty();
     const prevAlertLevel=this.state.poolWarned?(this.state.poolAlertLevel||'empty'):null;
+    const shouldAlert = level => {
+      if (prevAlertLevel === level) return false;
+      const lastLevel = prevAlertLevel || this.state.poolLastAlertLevel || 'ok';
+      return !this.state.poolLastAlertAt || now - this.state.poolLastAlertAt >= this.poolAlertCooldownMs ||
+        poolAlertRank[level] > poolAlertRank[lastLevel];
+    };
     try {
-      // Status reads use a separate handle so cancellation still targets the history job.
-      const output=await this.child([pythonScript('x_history_worker.py'),'status','--accounts-db',this.env.X_ACCOUNTS_DB||'/app/x-accounts/accounts.db'],{capture:true,track:false,timeoutMs:30000});
+      // Only an idle watcher may update accounts.db. Plain status remains read-only.
+      const command = this.env.X_COOKIE_FILE && !this.historyTask && !this.relationshipProcess ? 'sync-status' : 'status';
+      const output=await this.child([pythonScript('x_history_worker.py'),command,'--accounts-db',this.env.X_ACCOUNTS_DB||'/app/x-accounts/accounts.db'],{capture:true,track:false,timeoutMs:30000});
       const pool=JSON.parse(output);
       if(!Number.isInteger(pool.active)||!Number.isInteger(pool.locked)||pool.locked<0||pool.locked>pool.active)throw Error('X_POOL_INVALID');
       const total=Number.isInteger(pool.total)&&pool.total>=pool.active?pool.total:undefined;
@@ -1204,25 +1211,14 @@ export class XWatcher {
         const retryAt=available>0?Math.min(job.retryAt||now,now):nextAvailableAt?nextAvailableAt+1000:job.retryAt;
         if(retryAt!==job.retryAt){job.retryAt=retryAt;rescheduled=true;this.writeJob(job,now);}
       }
-      if(wasEmpty&&pool.active>0&&available>0&&(this.relationshipPoolWait||this.relationshipState?.status==='deferred')) {
-        this.relationshipPoolRetryAt=Math.min(this.relationshipPoolRetryAt||now,now);
-        if(this.relationshipPoolWait?.name)this.relationshipDue.set(this.relationshipPoolWait.name,now);
-        if(this.relationshipState?.status==='deferred')this.relationshipState=null;
-      }
       if(level!=='ok'&&this.state.poolEmptyChecks>=3) {
-        const shouldAlert=!this.state.poolWarned
-          ? (!this.state.poolLastAlertAt||now-this.state.poolLastAlertAt>=this.poolAlertCooldownMs||poolAlertRank[level]>poolAlertRank[this.state.poolLastAlertLevel||'ok'])
-          : prevAlertLevel!==level;
-        if(shouldAlert) {
+        if (shouldAlert(level)) {
           this.notice(this.poolAlertText(level,this.state.pool),null,`pool-${level}:${now}`,undefined,{noticeKey:'pool',noticeKind:'error'});
           log('X_POOL_DEGRADED',{level,active:pool.active,...(total!==undefined?{total}:{}),...(inactive!==undefined?{inactive}:{}),minActive:this.poolMinActive});
           this.state.poolWarned=true;
           this.state.poolAlertLevel=level;
-          const withinCooldown=this.state.poolLastAlertAt&&now-this.state.poolLastAlertAt<this.poolAlertCooldownMs;
-          if(!withinCooldown||poolAlertRank[level]>poolAlertRank[this.state.poolLastAlertLevel||'ok']) {
-            this.state.poolLastAlertAt=now;
-            this.state.poolLastAlertLevel=level;
-          }
+          this.state.poolLastAlertAt=now;
+          this.state.poolLastAlertLevel=level;
         }
       }
       if(level==='ok'&&this.state.poolWarned) {
@@ -1234,13 +1230,10 @@ export class XWatcher {
     } catch(error) {
       if(this.stopping)return;
       const reason=safeReason(error);
-      this.state.pool={active:0,locked:0,available:0,minActive:this.poolMinActive,degraded:true,reason,checkedAt:now};
+      this.state.pool={status:'error',active:null,locked:null,available:null,minActive:this.poolMinActive,degraded:true,reason,checkedAt:now};
       this.state.poolEmptyChecks=0;this.state.poolFailures=Math.min(3,(this.state.poolFailures||0)+1);
       if(this.state.poolFailures>=3) {
-        const shouldAlert=!this.state.poolWarned
-          ? (!this.state.poolLastAlertAt||now-this.state.poolLastAlertAt>=this.poolAlertCooldownMs||poolAlertRank.error>poolAlertRank[this.state.poolLastAlertLevel||'ok'])
-          : prevAlertLevel!=='error';
-        if(shouldAlert) {
+        if (shouldAlert('error')) {
           this.notice(this.poolAlertText('error',this.state.pool),null,'pool-failed:'+now,undefined,{noticeKey:'pool',noticeKind:'error'});
           log('X_POOL_DEGRADED',{level:'error',reason});
           this.state.poolWarned=true;
@@ -1258,6 +1251,9 @@ export class XWatcher {
   pollRelationships(now) {
     // Strictly mutually exclusive with history scraping: never contend for the same X account pool.
     if (this.env.X_RELATIONSHIPS_ENABLED !== '1' || this.relationshipProcess || this.hasRunnableHistory(now) || this.stopping) return;
+    if (this.state.pool.status === 'error') return;
+    // A new account cannot replenish the daily page budget.
+    if (now < this.relationshipPoolRetryAt && this.relationshipState?.reason === 'daily_budget_reached') return;
     const poolRetryAt = at => {
       const until = this.state.pool?.nextAvailableAt;
       return Number.isFinite(until) && until > at ? until + 1000 : null;
@@ -1266,6 +1262,9 @@ export class XWatcher {
       const d = new Date(at);
       return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 1, 0);
     };
+    // A lock expiry alone must never cancel a suspected-ban backoff.
+    if (now < this.relationshipPoolRetryAt && this.relationshipState?.reason === 'X_ACCOUNT_SUSPECTED_BANNED' &&
+        !this.relationshipPoolWait?.waitingForActive) return;
     const due = name => this.relationshipDue.get(name) ?? 0;
     const dueNames = this.names().filter(name => now >= due(name)).sort((a, b) => due(a) - due(b));
     if (this.poolKnownEmpty()) {
@@ -1278,7 +1277,7 @@ export class XWatcher {
           pendingTargets: dueNames.length,
         };
         this.relationshipPoolWait = {
-          name: dueNames[0] || this.relationshipPoolWait?.name || null,
+          name: this.relationshipPoolWait?.name || dueNames[0] || null,
           checkedAt: this.state.pool.checkedAt,
           knownUnlock: false,
           waitingForActive: true,
@@ -1340,7 +1339,7 @@ export class XWatcher {
           retryAt = finishedAt + 6 * 3600000;
           this.relationshipPoolRetryAt = retryAt;
           this.setRelationshipDue(name, retryAt, true);
-          this.relationshipPoolWait = { name, checkedAt: this.state.pool?.checkedAt ?? 0, knownUnlock: false, waitingForActive: this.state.pool?.active === 0 };
+          this.relationshipPoolWait = { name, checkedAt: this.state.pool?.checkedAt ?? 0, knownUnlock: false, waitingForActive: this.poolKnownEmpty() };
           this.notice(
             'X 追蹤關係掃描偵測到疑似帳號停權或搜尋封鎖（404/AbortReqError），已熔斷暫停 6 小時，請檢查帳號池狀態。',
             null,
@@ -1354,7 +1353,7 @@ export class XWatcher {
           this.relationshipDue.set(name, retryAt);
           if (code === 4) {
             this.relationshipPoolRetryAt = retryAt;
-            this.relationshipPoolWait = { name, checkedAt: this.state.pool?.checkedAt ?? 0, knownUnlock: unlock !== null, waitingForActive: this.state.pool?.active === 0 };
+            this.relationshipPoolWait = { name, checkedAt: this.state.pool?.checkedAt ?? 0, knownUnlock: unlock !== null, waitingForActive: this.poolKnownEmpty() };
             this.state.poolNextAt = 0;
           }
         }
