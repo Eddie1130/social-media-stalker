@@ -584,3 +584,60 @@ test('runWatchdog --once routes multi-service alerts, keeps control read-only, h
   assert.equal(recovered.activeIssues, 0);
   assert.equal(deleted.length, 2);
 });
+
+test('first viewer 503 is discovered and explicit disable overrides stale files and snapshots', async t => {
+  const f = makeFixture(t);
+  const now = Date.now();
+  seedHealthyStack(f, now);
+  const fetchImpl = async () => Response.json({ ready: false, lastRefreshFailed: true }, { status: 503 });
+  const viewer = await evaluateArchiveViewer({}, now, { fetchImpl });
+  assert.equal(viewer.discovered, true);
+  assert.equal(viewer.status, 'unhealthy');
+  assert.equal(viewer.reason, 'ARCHIVE_VIEWER_INDEX_FAILED');
+  writeJson(path.join(f.exportDir, 'health.json'), { at: now - 300000 });
+  const env = { ARCHIVE_EXPORT_ENABLED: '0', WATCHDOG_ARCHIVE_VIEWER_ENABLED: '0' };
+  assert.equal(evaluateArchiveExport(f.exportDir, env, now, { seen: true }).status, 'disabled');
+  writeJson(path.join(f.watchdogDir, 'containers.json'), {
+    at: now, containers: ['archive-export', 'archive-viewer'].map(service => ({ service, state: 'exited' })),
+  });
+  const results = await evaluateAllServices({ ...f, env, now, fetchImpl });
+  assert.equal(results['archive-export'].status, 'disabled');
+  assert.equal(results['archive-viewer'].status, 'disabled');
+});
+
+test('regular polling caps long sleeps and gates direct fallback on threshold and cooldown', async t => {
+  const f = makeFixture(t);
+  let now = Date.now();
+  const env = {
+    IG_STATE_DIR: f.stateDir, IG_CONTROL_DIR: f.controlDir, WATCHDOG_STATE_DIR: f.watchdogDir,
+    EXPORT_DIR: f.exportDir, IG_TELEGRAM_CONTROL: '1', TELEGRAM_CHAT_ID: '100',
+    TELEGRAM_BOT_TOKEN: '123456:TEST_TOKEN_VALUE', WATCHDOG_ARCHIVE_VIEWER_ENABLED: '0',
+    WATCHDOG_FAIL_THRESHOLD: '2', WATCHDOG_GRACE_SECONDS: '0', WATCHDOG_POLL_INTERVAL_SECONDS: '300',
+  };
+  const sends = [], sleeps = [];
+  function seed(pollOk) {
+    seedHealthyStack(f, now);
+    writeJson(path.join(f.controlDir, 'health.json'), { at: now, lastPollAt: now, pollOk, telegramOk: true });
+  }
+  seed(false);
+  const listeners = new Set(process.listeners('SIGTERM'));
+  // Advance only the watchdog sleep, leaving network deadlines and the test runner alone.
+  const original = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (resume, delay, ...args) => {
+    if (delay !== 60000 && delay !== 300000) return original(resume, delay, ...args);
+    sleeps.push(delay);
+    now += delay;
+    seed(sleeps.length === 2);
+    if (sleeps.length === 5) process.listeners('SIGTERM').find(fn => !listeners.has(fn))();
+    queueMicrotask(resume);
+  });
+  await runWatchdog({
+    env, args: [], clock: () => now,
+    fetchImpl: async url => {
+      if (url.endsWith('/sendMessage')) sends.push(sleeps.length + 1);
+      return Response.json({ ok: true, result: { message_id: 1 } });
+    },
+  });
+  assert.deepEqual(sleeps, Array(5).fill(60000));
+  assert.deepEqual(sends, [2, 2]); // Two recipients, no first-poll or flapping notifications.
+});
