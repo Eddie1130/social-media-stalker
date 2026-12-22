@@ -62,14 +62,26 @@ export class PersonalDelivery {
       s.legacyImported = true;
     }
     for(const task of Object.values(s.pending))if(task.inflight){task.uncertain=true;delete task.inflight;}
+    this.dirty = false;
     this.persist();
   }
-  persist() {
+  markDirty() {
+    this.dirty = true;
+  }
+  flushDirty() {
+    if (this.dirty) this.persist({ barrier: true });
+  }
+  persist({ barrier = true } = {}) {
+    if (!barrier) {
+      this.dirty = true;
+      return;
+    }
     const content = JSON.stringify(this.state);
     if (content !== this.persistedContent || !fs.existsSync(this.file)) {
       atomic(this.file, this.state);
       this.persistedContent = content;
     }
+    this.dirty = false;
     if (!fs.existsSync(this.file + '.required')) fs.writeFileSync(this.file + '.required', 'required', { flag: 'wx', mode: 0o600 });
   }
   key(id, sub, name, kind, mediaId) { return `${id}:${sub.generation}:${name}:${kind}:${mediaId}`; }
@@ -180,12 +192,13 @@ export class PersonalDelivery {
     const postTasks=new Map();
     for(const row of tasks){const id=postKey(row[1]);if(id){if(!postTasks.has(id))postTasks.set(id,[]);postTasks.get(id).push(row);}}
     for(const rows of postTasks.values())rows.sort(([,a],[,b])=>a.postOrder-b.postOrder);
+    try {
     for (const row of tasks) {
       const id=postKey(row[1]),[key,task]=id?postTasks.get(id).shift():row;
       if (stopping() || count >= limit) break;
-      if (!this.eligible(task)) { delete this.state.pending[key]; this.persist(); continue; }
+      if (!this.eligible(task)) { delete this.state.pending[key]; this.markDirty(); continue; }
       if (id&&blockedPosts.has(id)) { ok=false;continue; }
-      if(task.uncertain){if(id)blockedPosts.add(id);ok=false;if(!task.uncertaintyReported){task.uncertaintyReported=true;this.persist();this.log('PERSONAL_DELIVERY_UNCERTAIN',{reason:'TELEGRAM_RESULT_UNCERTAIN'});}continue;}
+      if(task.uncertain){if(id)blockedPosts.add(id);ok=false;if(!task.uncertaintyReported){task.uncertaintyReported=true;this.markDirty();this.log('PERSONAL_DELIVERY_UNCERTAIN',{reason:'TELEGRAM_RESULT_UNCERTAIN'});}continue;}
       if (Date.now() < task.retryAt) { if(id)blockedPosts.add(id);ok = false; continue; }
       if (!['sendMessage', 'sendPhoto', 'sendVideo', 'sendMediaGroup'].includes(task.method) || String(task.body?.chat_id) !== task.userId) throw Error('TELEGRAM_PENDING_INVALID');
       let albumMedia;
@@ -234,20 +247,23 @@ export class PersonalDelivery {
       }
       catch (error) {
         if(id)blockedPosts.add(id);
-        if(error.message==='TELEGRAM_DELIVERY_CANCELLED'){delete this.state.pending[key];this.persist();continue;}
+        if(error.message==='TELEGRAM_DELIVERY_CANCELLED'){delete this.state.pending[key];this.markDirty();continue;}
         const rejected=/^(TELEGRAM_RETRY_WAIT|TELEGRAM_STOPPING|TELEGRAM_ERROR_(400|401|403|429))$/.test(error.message);
-        if(task.inflight&&!rejected){task.uncertain=true;delete task.inflight;this.persist();ok=false;continue;}
+        if(task.inflight&&!rejected){task.uncertain=true;delete task.inflight;this.persist({ barrier: true });ok=false;continue;}
         delete task.inflight;
         task.failures++; task.retryAt = Date.now() + Math.min(300, 15 * 2 ** Math.min(task.failures, 5)) * 1000;
         task.error = /^TELEGRAM_[A-Z0-9_]+$/.test(error.message) ? error.message : 'TELEGRAM_SEND_FAILED';
-        this.persist(); this.log('PERSONAL_DELIVERY_RETRY', { userId: task.userId, username: task.username, reason: task.error });
+        this.markDirty(); this.log('PERSONAL_DELIVERY_RETRY', { userId: task.userId, username: task.username, reason: task.error });
         ok = false; continue;
       }
       delete task.inflight;
       this.state.seen[key] = Date.now();
       for(const receiptKey of task.receiptKeys||[])this.state.seen[receiptKey]=Date.now();
-      delete this.state.pending[key]; this.persist();
+      delete this.state.pending[key]; this.persist({ barrier: true });
       this.log('PERSONAL_DELIVERY_SENT', { userId: task.userId, username: task.username, kind: task.kind || task.type });
+    }
+    } finally {
+      this.flushDirty();
     }
     return ok;
   }
