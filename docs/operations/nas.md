@@ -129,10 +129,14 @@ TIKTOK_CATALOG_CPU_LIMIT=0
 ```sh
 ./igctl preflight
 ./igctl config --quiet
+# 首次更名後 Compose 使用新的映像名稱，必須先建置。
+DOCKER_BUILDKIT=0 ./igctl build social-media-stalker-watchdog
 ./igctl up -d --no-build --remove-orphans social-media-stalker-watchdog ig-watch stalker-telegram
 ```
 
-若 `tiktok-browser-resolver` 尚無 `/app/state/tiktok/resolver/health.json` 心跳輸出，請一併以既有映像疊層更新 `tiktok/browser-resolver/resolver.py` 並執行 `./igctl up -d --no-build tiktok-vpn tiktok-browser-resolver`（詳見本文件「快速疊層部署與更新 SOP」）。若需在維護期間暫時靜音個別服務告警，可於 NAS `.env` 設定 `WATCHDOG_MUTED_SERVICES`（逗號分隔服務名稱）。
+看門狗每隔 `WATCHDOG_POLL_INTERVAL_SECONDS` 秒輪詢（預設 30，上限 60），自身及同伴心跳期限為 180 秒。Telegram 直連備援沿用連續失敗門檻與冷卻期。Viewer 首次回應 503 且 `ready=false` 時已納入監控。明確設定 `ARCHIVE_EXPORT_ENABLED=0` 或 `WATCHDOG_ARCHIVE_VIEWER_ENABLED=0` 會忽略對應服務的舊心跳與容器快照。
+
+Resolver 取得解析鎖後若 180 秒仍未完成，HTTP `/health` 回傳 503，心跳檔記錄 `stuck`。閒置及排隊時間不計。即使舊映像已有心跳檔，仍須以既有映像疊層更新 `tiktok/browser-resolver/resolver.py` 並執行 `./igctl up -d --no-build tiktok-vpn tiktok-browser-resolver`（詳見本文件「快速疊層部署與更新 SOP」）。若需在維護期間暫時靜音個別服務告警，可於 NAS `.env` 設定 `WATCHDOG_MUTED_SERVICES`（逗號分隔服務名稱）。
 
 ---
 
