@@ -239,9 +239,9 @@ export async function evaluateTikTokResolver(stateDir, env, now = Date.now(), { 
 
 export function evaluateArchiveExport(exportDir, env, now = Date.now(), { maxAgeMs = DEFAULT_HEARTBEAT_MAX_AGE_MS, seen = false } = {}) {
   const explicitlyEnabled = env.ARCHIVE_EXPORT_ENABLED === '1';
-  const explicitlyDisabled = env.ARCHIVE_EXPORT_ENABLED === '0';
+  if (env.ARCHIVE_EXPORT_ENABLED === '0') return { status: 'disabled', reason: null };
   const res = readJsonFile(path.join(exportDir, 'health.json'));
-  if ((!explicitlyEnabled && !seen && res.missing) || (explicitlyDisabled && res.missing)) {
+  if (!explicitlyEnabled && !seen && res.missing) {
     return { status: 'disabled', reason: null };
   }
   if (res.missing) return { status: 'unhealthy', reason: 'ARCHIVE_EXPORT_HEARTBEAT_MISSING' };
@@ -276,7 +276,6 @@ export async function evaluateArchiveViewer(env, now = Date.now(), { seen = fals
       }
       return { status: 'healthy', reason: null, at: now, discovered: true };
     }
-    if (!explicitlyEnabled && !seen) return { status: 'disabled', reason: null };
     if (response.status === 503 && object(payload) && payload.ready === false) {
       return {
         status: 'unhealthy',
@@ -285,6 +284,7 @@ export async function evaluateArchiveViewer(env, now = Date.now(), { seen = fals
         discovered: true,
       };
     }
+    if (!explicitlyEnabled && !seen) return { status: 'disabled', reason: null };
     return { status: 'unhealthy', reason: `ARCHIVE_VIEWER_HTTP_${response.status}`, at: now, discovered: true };
   } catch {
     if (!explicitlyEnabled && !seen) return { status: 'disabled', reason: null };
@@ -372,6 +372,8 @@ export async function evaluateAllServices({
   const snapshotFile = env.WATCHDOG_CONTAINER_STATUS_FILE || path.join(watchdogDir, 'containers.json');
   const snapshot = evaluateContainerSnapshot(snapshotFile, now);
   for (const [service, snap] of Object.entries(snapshot)) {
+    if (service === 'archive-export' && env.ARCHIVE_EXPORT_ENABLED === '0') continue;
+    if (service === 'archive-viewer' && env.WATCHDOG_ARCHIVE_VIEWER_ENABLED === '0') continue;
     const existing = results[service];
     if (!existing || existing.status === 'disabled') {
       results[service] = snap;
@@ -425,6 +427,11 @@ export class ServiceAlertTracker {
 
   serviceKey(serviceId) {
     return `service:${serviceId}`;
+  }
+
+  canNotify(serviceId) {
+    const issue = this.state[this.serviceKey(serviceId)];
+    return Boolean(issue?.active && issue.alerted && !this.mutedServices.has(serviceId));
   }
 
   label(serviceId) {

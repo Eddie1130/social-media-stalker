@@ -69,7 +69,8 @@ export async function runWatchdog({
   const own = resolveWatchdogDir(env);
   const managed = controlEnabled(env);
   const target = env.IG_TARGET_USERNAMES?.split(',').map(s => s.trim()).filter(Boolean).join(', @') || env.IG_TARGET_USERNAME || env.IG_TARGET_USER_ID || 'all';
-  const pollMs = parsePositiveInt(env.WATCHDOG_POLL_INTERVAL_SECONDS, DEFAULT_POLL_INTERVAL_SECONDS, { min: 1, max: 3600 }) * 1000;
+  // Leave room for probes and Telegram retries before the 180s peer deadline.
+  const pollMs = Math.min(60, parsePositiveInt(env.WATCHDOG_POLL_INTERVAL_SECONDS, DEFAULT_POLL_INTERVAL_SECONDS)) * 1000;
   const graceMs = parsePositiveInt(env.WATCHDOG_GRACE_SECONDS, DEFAULT_GRACE_SECONDS, { min: 0, max: 3600 }) * 1000;
   const failThreshold = parsePositiveInt(env.WATCHDOG_FAIL_THRESHOLD, DEFAULT_FAIL_THRESHOLD, { min: 1, max: 20 });
   const cooldownMs = parsePositiveInt(env.WATCHDOG_ALERT_COOLDOWN_SECONDS, DEFAULT_ALERT_COOLDOWN_SECONDS, { min: 0, max: 86400 }) * 1000;
@@ -199,7 +200,7 @@ export async function runWatchdog({
           if (state.controlFallbackSent || state.controlFallbackMessages) {
             await clearControlFallback({ state, token, signal: abort.signal, persist, fetchImpl });
           }
-        } else if (!mutedServices.has('stalker-telegram') && (once || now - started >= graceMs)) {
+        } else if (tracker.canNotify('stalker-telegram')) {
           // The command service also delivers notifications. An independent direct
           // fallback must remain available when that service itself has stopped.
           state.controlFallbackSent ||= {};
