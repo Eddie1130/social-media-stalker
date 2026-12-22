@@ -78,6 +78,12 @@ cmd_status() {
     fi
 }
 
+restore_watcher() {
+    trap - 0
+    trap '' HUP INT TERM
+    "$REPO_ROOT/igctl" up -d --no-build tiktok-vpn x-watch >/dev/null
+}
+
 cmd_add_cookie() {
     account=""
     cookie_file=""
@@ -129,6 +135,10 @@ cmd_add_cookie() {
     was_running=0
     if [ "$no_restart" = 0 ] && x_watch_running; then
         was_running=1
+        trap 'restore_watcher' 0
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
         "$REPO_ROOT/igctl" stop x-watch >/dev/null
     fi
 
@@ -142,7 +152,8 @@ cmd_add_cookie() {
     fi
 
     if [ "$was_running" = 1 ]; then
-        "$REPO_ROOT/igctl" up -d --no-build tiktok-vpn x-watch >/dev/null
+        restore_watcher
+        trap - HUP INT TERM
     fi
 
     if [ "$status_rc" -ne 0 ]; then
