@@ -11,6 +11,7 @@ import { XDelivery } from '../x/x-delivery.mjs';
 import { TikTokDelivery } from '../tiktok/tiktok-delivery.mjs';
 import { describeUser } from './telegram-control.mjs';
 import { eventDirectory } from './telegram-events.mjs';
+import { TikTokEventDispatcher, resolveDispatcherMode } from './event-dispatcher.mjs';
 import { load, log } from '../shared/error-monitor.mjs';
 
 function safeEventErrorCode(error) {
@@ -113,6 +114,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
 async function run() {
   const options = { dir: config.dir, stateDir: config.stateDir, root: config.root, settings: () => settings, log };
   const personal = new PersonalDelivery(options), manual = new ManualDelivery(options), x = config.xEnabled ? new XDelivery(options) : null, tt = new TikTokDelivery(options);
+  const ttDispatcher = resolveDispatcherMode(process.env) === 'unified'
+    ? new TikTokEventDispatcher(path.join(config.stateDir, 'tiktok/events'), { logFn: log })
+    : null;
   const ok = { personal: true, x: true, notice: true, video: true, content: true, story: true };
   const badEvents = new Map();
   const reportHealth = createHealthReporter(send);
@@ -137,7 +141,7 @@ async function run() {
       return true;
     }),
     ...(x ? [loop('x', () => x.drain(client, { stopping: () => stopping }))] : []),
-    ...['notice', 'video', 'content', 'story'].map(lane => loop(lane, () => tt.drain(client, { stopping: () => stopping, lane }))),
+    ...['notice', 'video', 'content', 'story'].map(lane => loop(lane, () => tt.drain(client, { stopping: () => stopping, lane, dispatcher: ttDispatcher }))),
   ]);
   if (process.connected) process.disconnect();
 }

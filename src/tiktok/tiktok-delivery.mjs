@@ -94,27 +94,40 @@ export class TikTokDelivery extends XDelivery {
     const preference = sub.notifications[event.kind];
     return mediaEnabled(user, event.at) && preference?.enabled && event.at >= sub.joinedAt && event.at >= preference.since;
   }
-  async drain(client, { stopping = () => false, lane = 'all' } = {}) {
+  async drain(client, { stopping = () => false, lane = 'all', dispatcher = null } = {}) {
     const dir = path.join(this.stateDir, 'tiktok/events');
     fs.mkdirSync(dir, { recursive: true });
     let ok = true;
     let processed = 0;
-    const names = fs.readdirSync(dir).filter(n => /^[a-f0-9]{64}\.json$/.test(n)).sort();
-    const present = new Set(names);
-    for (const key of this.badEvents.keys()) if (!present.has(key)) this.badEvents.delete(key);
-    for (const name of names) {
+    let entries;
+    if (dispatcher) {
+      entries = dispatcher.entriesForLane(lane);
+      if (dispatcher.hasBackedOffBadEvents) ok = false;
+    } else {
+      const names = fs.readdirSync(dir).filter(n => /^[a-f0-9]{64}\.json$/.test(n)).sort();
+      const present = new Set(names);
+      for (const key of this.badEvents.keys()) if (!present.has(key)) this.badEvents.delete(key);
+      entries = names.map(name => ({ name, event: null }));
+    }
+    for (const itemEntry of entries) {
+      const name = itemEntry.name;
       if (stopping()) break;
       const now = Date.now();
-      if (now < (this.badEvents.get(name) || 0)) { ok = false; continue; }
+      if (!dispatcher && now < (this.badEvents.get(name) || 0)) { ok = false; continue; }
       let event;
       let parsedValid = false;
       try {
-      event = load(path.join(dir, name), null);
-      if (!event) { this.badEvents.delete(name); continue; }
-      if (!tikTokName(event.username) || !['start','video','notice', ...tikTokContentKinds].includes(event.kind) || !Number.isFinite(event.at) || !Array.isArray(event.recipients) || event.recipients.some(r => !/^[1-9]\d{0,19}$/.test(r?.userId) || typeof r.generation !== 'string') || typeof event.text !== 'string' || event.text.length > 100000 || !Array.isArray(event.files) || event.files.some(f => typeof f !== 'string')) throw Error('TIKTOK_EVENT_INVALID');
-      parsedValid = true;
-      this.badEvents.delete(name);
-      if (lane === 'video' && event.kind !== 'video' || lane === 'notice' && !['notice', 'start'].includes(event.kind) || lane === 'content' && (!tikTokContentKinds.includes(event.kind) || event.kind === 'story') || lane === 'story' && event.kind !== 'story') continue;
+      if (dispatcher) {
+        event = { ...itemEntry.event, recipients: itemEntry.event.recipients.map(r => ({ ...r })) };
+        parsedValid = true;
+      } else {
+        event = load(path.join(dir, name), null);
+        if (!event) { this.badEvents.delete(name); continue; }
+        if (!tikTokName(event.username) || !['start','video','notice', ...tikTokContentKinds].includes(event.kind) || !Number.isFinite(event.at) || !Array.isArray(event.recipients) || event.recipients.some(r => !/^[1-9]\d{0,19}$/.test(r?.userId) || typeof r.generation !== 'string') || typeof event.text !== 'string' || event.text.length > 100000 || !Array.isArray(event.files) || event.files.some(f => typeof f !== 'string')) throw Error('TIKTOK_EVENT_INVALID');
+        parsedValid = true;
+        this.badEvents.delete(name);
+        if (lane === 'video' && event.kind !== 'video' || lane === 'notice' && !['notice', 'start'].includes(event.kind) || lane === 'content' && (!tikTokContentKinds.includes(event.kind) || event.kind === 'story') || lane === 'story' && event.kind !== 'story') continue;
+      }
       if (++processed > 100) break;
       event.recipients = noticeRecipients(this.state, event);
       const content = tikTokContentKinds.includes(event.kind);
@@ -234,10 +247,14 @@ export class TikTokDelivery extends XDelivery {
         }
         try { fs.unlinkSync(path.join(dir, name)); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
         this.badEvents.delete(name);
+        dispatcher?.markRemoved(name);
       }
       } catch {
         ok = false;
-        if (!parsedValid) this.badEvents.set(name, Date.now() + 60000);
+        if (!parsedValid) {
+          this.badEvents.set(name, Date.now() + 60000);
+          dispatcher?.markBad(name, Date.now() + 60000);
+        }
         this.log('TIKTOK_DELIVERY_FAILED', { event: name, reason: 'TIKTOK_EVENT_OR_FILE_UNAVAILABLE' });
       }
     }
