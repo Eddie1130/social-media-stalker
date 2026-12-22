@@ -19,6 +19,11 @@ npm run test:export       # test/runtime/runtime_export.py
 ./igctl config --quiet    # 驗證合併後 Compose 語法
 ```
 
+## Watchdog 維護
+
+- [首次更名部署](docs/operations/nas.md#看門狗服務更名遷移) 先建置新服務映像。輪詢上限 60 秒，自身心跳期限 180 秒。Telegram 備援須沿用已達門檻且允許通知的事件，保留個別收件者重試。
+- Resolver 使用單調時鐘計算持鎖時間，超過 180 秒由 HTTP 與心跳檔同步回報異常。修改後執行 `node --test test/node/watchdog.test.mjs` 和 `python3 -m unittest discover -s test/python -p test_resolver_heartbeat.py`。
+
 ## 不可忘記的 TikTok Catalog 專屬速查
 
 - **NAS 部署**：`ssh nas` 先 `export PATH=/usr/local/bin:/usr/bin:/bin:$PATH`；**禁止 `./igctl up --no-deps tiktok-catalog`**（須納入 `tiktok-vpn`）；僅改程式碼時用既有映像快速疊層，完整建置用 `DOCKER_BUILDKIT=0`。

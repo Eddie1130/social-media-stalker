@@ -343,7 +343,7 @@ docker compose run --rm -e IG_TARGET_USERNAME=alice -e IG_TARGET_USER_ID= -e IG_
 ./igctl exec social-media-stalker-watchdog node /app/src/shared/watchdog.mjs --self-test
 ```
 
-> **從舊版看門狗服務遷移**：原看門狗服務已更名為 `social-media-stalker-watchdog` 並擴充為監測全套 stalker 容器；既有狀態目錄仍沿用 `data/watchdog/`。升級部署時請先以 `./igctl up -d --no-build --remove-orphans social-media-stalker-watchdog` 啟動新服務並清除舊孤兒容器（詳細步驟見 [NAS 執行環境：看門狗服務更名遷移](docs/operations/nas.md#看門狗服務更名遷移)）。
+> **從舊版看門狗服務遷移**：原看門狗服務已更名為 `social-media-stalker-watchdog` 並擴充為監測全套 stalker 容器；既有狀態目錄仍沿用 `data/watchdog/`。升級時先執行 `./igctl preflight`、`./igctl config --quiet` 和 `DOCKER_BUILDKIT=0 ./igctl build social-media-stalker-watchdog` 建置新名稱的映像，再以 `./igctl up -d --no-build --remove-orphans social-media-stalker-watchdog` 啟動新服務並清除舊孤兒容器（詳細步驟見 [NAS 執行環境：看門狗服務更名遷移](docs/operations/nas.md#看門狗服務更名遷移)）。
 
 ## 故障排除
 

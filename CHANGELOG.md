@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-22｜修正看門狗漏報與重複通知（#26）
+
+- Resolver 偵測持鎖超時，心跳寫入失敗後重試。Viewer 首次回傳未就緒的 503 即納入監控，明確停用的匯出與檢視服務忽略殘留狀態。
+- Telegram 直連備援共用失敗門檻與冷卻期。輪詢間隔上限為 60 秒，補充首次更名的映像建置步驟與回歸測試。
+
 ## 2026-12-21｜更名並升級 `social-media-stalker-watchdog` 為全服務獨立看門狗並修復自身健康檢查
 
 - **看門狗更名與全服務獨立監控（`src/shared/watchdog-monitor.mjs`、`src/shared/watchdog.mjs`、`docker/compose.health.yml`、`docker/compose.tiktok.yml`、`docker/compose.export.yml`、`tiktok/browser-resolver/resolver.py`、`viewer/status_collector.py`）**：
