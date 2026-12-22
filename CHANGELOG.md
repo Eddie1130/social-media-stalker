@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-22｜X 帳號池恢復與維運修正（PR #25）
+
+- 空池可在閒置檢查時同步更新的 Cookie。讀取失敗或一般端點解鎖不會提早解除停權退避，補入帳號也不會重設每日預算。
+- 隔離停用帳號損壞的 locks，節流告警降級，並在匯入中斷時嘗試恢復原先運行的 x-watch。
+
 ## 2026-12-21｜X twscrape 帳號池全滅（`active=0`）監控告警、優雅降級自動續跑與維運工具（Issue #22）
 
 - **帳號池健康監控、低水位門檻告警、去重冷卻與恢復通知（`src/x/x-watch.mjs`、`docker/compose.x.yml`、`.env.example`、`viewer/status_collector.py`）**：
