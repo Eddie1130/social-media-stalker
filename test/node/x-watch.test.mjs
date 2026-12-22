@@ -1276,22 +1276,20 @@ test('pool alerting supports low-active threshold, escalation to active=0, recov
   assert.match(poolNotices[1].text, /FxTwitter／vxTwitter 監控不受影響/);
   assert.equal(watcher.state.poolAlertLevel, 'empty');
 
-  // 3) Partial recovery (0 -> 1, still < 2) updates alert back to low
+  // 3) Partial recovery and repeated flapping stay quiet during cooldown
   poolReply = { status: 'ready', total: 4, active: 1, inactive: 3, locked: 0, available: 1, nextAvailableAt: null };
   await watcher.refreshPool(181000);
-  poolNotices = sortedPoolNotices();
-  assert.equal(poolNotices.length, 3);
-  assert.equal(poolNotices[2].noticeKind, 'error');
-  assert.equal(watcher.state.poolAlertLevel, 'low');
+  poolReply = { active: 0, locked: 0 };
+  await watcher.refreshPool(211000);
+  assert.equal(sortedPoolNotices().length, 2);
 
   // 4) Full recovery (active >= 2) emits one recovery notice and clears warned state
   poolReply = { status: 'ready', total: 5, active: 2, inactive: 3, locked: 0, available: 2, nextAvailableAt: null };
-  await watcher.refreshPool(211000);
   await watcher.refreshPool(241000);
   poolNotices = sortedPoolNotices();
-  assert.equal(poolNotices.length, 4);
-  assert.equal(poolNotices[3].noticeKind, 'recovery');
-  assert.match(poolNotices[3].text, /active=2/);
+  assert.equal(poolNotices.length, 3);
+  assert.equal(poolNotices[2].noticeKind, 'recovery');
+  assert.match(poolNotices[2].text, /active=2/);
   assert.equal(watcher.state.poolWarned, false);
   assert.equal(watcher.state.pool.degraded, false);
 
@@ -1300,9 +1298,9 @@ test('pool alerting supports low-active threshold, escalation to active=0, recov
   for (let i = 0; i < 3; i++) {
     await watcher.refreshPool(271000 + i * 30000);
   }
-  assert.equal(events(f).filter(e => e.noticeKey === 'pool').length, 4, 'cooldown suppresses rapid flap re-alert');
+  assert.equal(events(f).filter(e => e.noticeKey === 'pool').length, 3, 'cooldown suppresses rapid flap re-alert');
   await watcher.refreshPool(121000 + 3600000 + 1000);
-  assert.equal(events(f).filter(e => e.noticeKey === 'pool').length, 5, 'alert fires again once cooldown expires');
+  assert.equal(events(f).filter(e => e.noticeKey === 'pool').length, 4, 'alert fires again once cooldown expires');
 });
 
 test('active=0 defers history backfill and relationship scans cleanly without crash loops while daily monitoring continues, then auto-resumes on active>=1', async t => {
@@ -1411,4 +1409,78 @@ test('relationship scans auto-resume immediately when active returns after exit 
   await f.watcher.refreshPool(now + 95000);
   f.watcher.pollRelationships(now + 95000);
   assert.deepEqual(spawns, ['alice', 'alice', 'alice'], 'fresh active account wakes 6h ban backoff');
+});
+
+test('pool read failures and ordinary lock expiries preserve suspected-ban backoff', async t => {
+  const { watcher, env } = fixture(t);
+  env.X_RELATIONSHIPS_ENABLED = '1';
+  const now = Date.now();
+  let starts = 0;
+  watcher.spawnRelationship = () => { starts++; return new EventEmitter(); };
+  watcher.child = async () => JSON.stringify({ active: 1, locked: 0 });
+  await watcher.refreshPool(now);
+  watcher.pollRelationships(now);
+  watcher.relationshipProcess.emit('close', 7);
+  const deadline = watcher.relationshipPoolRetryAt;
+  watcher.child = async () => { throw Error('X_POOL_INVALID'); };
+  await watcher.refreshPool(now + 31000);
+  watcher.pollRelationships(now + 31000);
+  assert.equal(watcher.state.pool.status, 'error');
+  assert.equal(watcher.poolKnownEmpty(), false);
+  for (const [delay, locked] of [[62000, 0], [93000, 1], [124000, 0]]) {
+    watcher.child = async () => JSON.stringify({ active: 1, locked, nextAvailableAt: now + 120000 });
+    await watcher.refreshPool(now + delay);
+    watcher.pollRelationships(now + delay);
+    assert.equal(watcher.relationshipPoolRetryAt, deadline);
+    assert.equal(starts, 1);
+  }
+  watcher.pollRelationships(deadline);
+  assert.equal(starts, 2);
+});
+
+test('idle pool check syncs refreshed cookies before dispatch, busy checks stay read-only', async t => {
+  const { watcher, env, root } = fixture(t);
+  env.X_HISTORY_ENABLED = '1';
+  env.X_ACCOUNTS_DB = path.join(root, 'accounts.db');
+  env.X_COOKIE_FILE = path.join(root, 'cookie.txt');
+  const original = process.env.X_COOKIE_FILE;
+  const account = process.env.X_COOKIE_ACCOUNT;
+  process.env.X_COOKIE_ACCOUNT = 'archive01';
+  t.after(() => {
+    if (account === undefined) delete process.env.X_COOKIE_ACCOUNT;
+    else process.env.X_COOKIE_ACCOUNT = account;
+    if (original === undefined) delete process.env.X_COOKIE_FILE;
+    else process.env.X_COOKIE_FILE = original;
+  });
+  process.env.X_COOKIE_FILE = env.X_COOKIE_FILE;
+  const now = Date.now();
+  watcher.historyTask = Promise.resolve();
+  await watcher.refreshPool(now);
+  assert.equal(watcher.state.pool.status, 'missing');
+  watcher.historyTask = null;
+  const job = watcher.enqueueHistory({ username: 'alice', userId: '100', requestId: '100-1-0' }, now);
+  watcher.startNextHistory(now);
+  assert.equal(job.reason, 'X_NO_ACCOUNT_AVAILABLE');
+  fs.writeFileSync(env.X_COOKIE_FILE, 'auth_token=sample; ct0=example');
+  await watcher.refreshPool(now + 31000);
+  assert.equal(watcher.state.pool.available, 1);
+  assert.equal(watcher.hasRunnableHistory(now + 31000), true);
+});
+
+test('confirmed pool recovery does not reset the daily relationship budget', async t => {
+  const { watcher, env } = fixture(t);
+  env.X_RELATIONSHIPS_ENABLED = '1';
+  const now = Date.now();
+  watcher.spawnRelationship = () => new EventEmitter();
+  watcher.pollRelationships(now);
+  watcher.relationshipProcess.emit('close', 6);
+  const deadline = watcher.relationshipPoolRetryAt;
+  for (const active of [0, 1]) {
+    watcher.child = async () => JSON.stringify({ active, locked: 0 });
+    const at = now + (active + 1) * 31000;
+    await watcher.refreshPool(at);
+    watcher.pollRelationships(at);
+    assert.equal(watcher.relationshipPoolRetryAt, deadline);
+    assert.equal(watcher.relationshipProcess, null);
+  }
 });
