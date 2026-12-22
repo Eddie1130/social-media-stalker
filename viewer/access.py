@@ -1,7 +1,9 @@
 """Authentication at the origin for Cloudflare Access application JWTs."""
 
 import inspect
+import json
 import os
+from pathlib import Path
 import re
 from threading import Lock
 import time
@@ -90,3 +92,47 @@ def access_from_environment(bind, env=None):
     return AccessPolicy(env.get("ARCHIVE_VIEWER_HOST", ""),
                         env.get("ARCHIVE_VIEWER_ACCESS_TEAM_DOMAIN", ""),
                         env.get("ARCHIVE_VIEWER_ACCESS_AUD", ""))
+
+
+class ViewerControlGate:
+    """Fail-closed runtime toggle backed by stalker-telegram's read-only settings.json."""
+
+    def __init__(self, control_root, *, enforce=True):
+        self.settings_path = Path(control_root) / "settings.json"
+        self.enforce = bool(enforce)
+        self._lock = Lock()
+        self._cached_sig = None
+        self._cached_enabled = False
+
+    def is_enabled(self):
+        if not self.enforce:
+            return True
+        with self._lock:
+            try:
+                info = os.stat(self.settings_path)
+            except OSError:
+                self._cached_sig = None
+                self._cached_enabled = False
+                return False
+            sig = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+            if sig == self._cached_sig:
+                return self._cached_enabled
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as stream:
+                    data = json.load(stream)
+            except (OSError, ValueError, TypeError):
+                self._cached_sig = None
+                self._cached_enabled = False
+                return False
+            viewer = data.get("viewer") if isinstance(data, dict) else None
+            enabled = isinstance(viewer, dict) and viewer.get("enabled") is True
+            self._cached_sig = sig
+            self._cached_enabled = enabled
+            return enabled
+
+
+def control_gate_from_environment(control_root, env=None):
+    env = os.environ if env is None else env
+    if env.get("ARCHIVE_VIEWER_DEV_BYPASS") == "1" and env.get("ARCHIVE_VIEWER_CONTROL_GATE") != "1":
+        return ViewerControlGate(control_root, enforce=False)
+    return ViewerControlGate(control_root, enforce=True)

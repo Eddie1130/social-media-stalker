@@ -170,6 +170,42 @@ class ViewerIntegrationTest(unittest.TestCase):
         server.server_close()
         self.assertEqual(events, ["index_exited", "relationships_closed"])
 
+    def test_control_gate_blocks_until_enabled_in_settings(self):
+        env = {**self.env, "ARCHIVE_VIEWER_CONTROL_GATE": "1"}
+        settings_path = os.path.join(env["ARCHIVE_VIEWER_CONTROL_ROOT"], "settings.json")
+        conn = self.start_server(env)
+
+        # Health endpoint stays 200 for Docker healthchecks while reporting viewerEnabled=False.
+        health = self.read_json(conn, "/health")
+        self.assertTrue(health["ready"])
+        self.assertFalse(health["viewerEnabled"])
+
+        # Pages return 503 HTML; API, static assets, and media return 503 VIEWER_DISABLED JSON.
+        reply, html = self.response(conn, "/", status=503)
+        self.assertIn("text/html", reply.getheader("Content-Type"))
+        self.assertEqual(reply.getheader("Cache-Control"), "no-store")
+        self.assertIn("/viewer", html.decode("utf-8"))
+        for path in ("/api/status", "/api/accounts?platform=x", "/app.js", "/media/" + "0" * 64):
+            with self.subTest(disabled_path=path):
+                _, body = self.response(conn, path, status=503)
+                self.assertEqual(json.loads(body), {"error": "VIEWER_DISABLED"})
+
+        # Enabling in settings.json activates the viewer immediately without restart.
+        with open(settings_path, "w", encoding="utf-8") as stream:
+            json.dump({"version": 1, "viewer": {"enabled": True, "updatedAt": 1000}}, stream)
+        self.assertTrue(self.read_json(conn, "/health")["viewerEnabled"])
+        self.response(conn, "/", status=200)
+        self.read_json(conn, "/api/status")
+
+        # Disabling again immediately blocks requests.
+        with open(settings_path + ".tmp", "w", encoding="utf-8") as stream:
+            json.dump({"version": 1, "viewer": {"enabled": False, "updatedAt": 2000}}, stream)
+        os.replace(settings_path + ".tmp", settings_path)
+        self.assertFalse(self.read_json(conn, "/health")["viewerEnabled"])
+        self.response(conn, "/", status=503)
+        _, body = self.response(conn, "/api/status", status=503)
+        self.assertEqual(json.loads(body), {"error": "VIEWER_DISABLED"})
+
 
 if __name__ == "__main__":
     unittest.main()

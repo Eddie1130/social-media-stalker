@@ -57,7 +57,7 @@ python3 shared/relationship_export.py downloads/relationships/x.sqlite3 alice --
 
 | 路徑 | 資料 |
 | --- | --- |
-| `/health` | 無需登入的程序和索引就緒狀態，包含最近成功時間與快取摘要。 |
+| `/health` | 無需登入的程序和索引就緒狀態，包含最近成功時間、快取摘要與 `viewerEnabled` 開關狀態。 |
 | `/api/status` | 各服務的心跳、帳號串流進度、官方計數、歷史回補和直播狀態。缺少來源資料時呈現未知。 |
 | `/api/accounts`、`/api/posts`、`/api/posts/{id}` | 平台與帳號摘要、可篩選的貼文索引與詳情。 |
 | `/media/{hash}` | 封存媒體，支援 HEAD 與 Range。 |
@@ -81,8 +81,8 @@ python3 shared/relationship_export.py downloads/relationships/x.sqlite3 alice --
    ./igctl --profile archive-viewer up -d --no-build archive-viewer
    ```
 
-4. 將 Cloudflare Tunnel 的 Viewer 主機路由指向 `http://archive-viewer:80`（或設定的 `ARCHIVE_VIEWER_PORT`）。此預設值沿用原型的 Tunnel origin。Viewer 不會公開主機連接埠，頁面、API 和媒體都會在 origin 驗證 Access JWT。
-5. 確認 `/health` 索引就緒及刷新時間，從已授權瀏覽器比對監控狀態與 Telegram，抽查三平台媒體 Range 播放、關係快照、頭像與 CSV。
+4. 將 Cloudflare Tunnel 的 Viewer 主機路由指向 `http://archive-viewer:80`（或設定的 `ARCHIVE_VIEWER_PORT`）。此預設值沿用原型的 Tunnel origin。Viewer 不會公開主機連接埠，頁面、API 和媒體都會在 origin 驗證 Access JWT；正式環境預設為關閉（fail-closed），須由擁有者於 Telegram Bot 輸入 `/viewer` 選擇開啟才會開放瀏覽與存取（`/health` 維持運作供容器健康檢查與看門狗監測，關閉時頁面回傳 503 提示頁、API 與媒體回傳 503 `VIEWER_DISABLED`）。
+5. 確認 `/health` 索引就緒、刷新時間與 `viewerEnabled` 狀態；由管理員在 Telegram 輸入 `/viewer` 開啟後，從已授權瀏覽器比對監控狀態與 Telegram，抽查三平台媒體 Range 播放、關係快照、頭像與 CSV，使用完畢可再以 `/viewer` 關閉。
 
 ### 本機離線開發
 

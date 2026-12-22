@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-22｜Archive Viewer 新增管理員 `/viewer` 即時開關控制（Fail-Closed）
+
+- **Telegram 管理員 `/viewer` 控制面板（`src/telegram/telegram-menu.mjs`、`src/telegram/telegram-settings.mjs`、`test/node/telegram-control.test.mjs`）**：
+  - 僅允許擁有者（`ownerId`）輸入 `/viewer` 開啟 Archive Viewer 控制面板並透過按鈕即時切換開啟／關閉，狀態持久化至 `data/control/settings.json` 的 `viewer` 欄位；一般白名單使用者無法開啟面板或觸發 `viewer:*` 回呼。
+- **Archive Viewer 唯讀設定守衛（`viewer/access.py`、`viewer/server.py`、`test/python/test_viewer_access.py`、`test/python/test_viewer_integration.py`）**：
+  - 新增 `ViewerControlGate`，以 `(dev, ino, mtime_ns, size)` 快取讀取唯讀 `/control/settings.json`，正式環境強制 fail-closed（未設定、缺檔或設為關閉時一律停用，切換後免重啟立即生效）。
+  - 關閉時維持 `/health` 正常回傳並附加 `viewerEnabled` 欄位（避免觸發 Docker healthcheck 與看門狗誤報）；通過 Access JWT 驗證後的頁面請求回傳 503 提示頁，API、靜態資源與媒體請求回傳 503 `VIEWER_DISABLED`。
+- **文件同步（`docs/architecture/archive-viewer.md`、`docs/operations/telegram.md`）**：
+  - 補充 `/viewer` 管理員指令、fail-closed 行為與部署驗證說明。
+
 ## 2026-12-22｜修正看門狗漏報與重複通知（#26）
 
 - Resolver 偵測持鎖超時，心跳寫入失敗後重試。Viewer 首次回傳未就緒的 503 即納入監控，明確停用的匯出與檢視服務忽略殘留狀態。

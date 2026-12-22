@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from export_service.server import byte_range
 from export_service.snapshot import safe_open
 
-from .access import access_from_environment
+from .access import access_from_environment, control_gate_from_environment
 from .catalog_index import CatalogIndex, POST_HASH, first_value, validate_platform
 
 WEB_ROOT = Path(__file__).parent / "web"
@@ -33,6 +33,14 @@ ASSET_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; chars
                ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2"}
 ASSET_PATH = re.compile(r"(?:/[A-Za-z0-9_-]+)*/[A-Za-z0-9_-]+\.[A-Za-z0-9]+")
 ERROR_CODE = re.compile(r"INVALID_[A-Z0-9_]+")
+DISABLED_HTML = (
+    "<!doctype html><html lang=\"zh-Hant\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+    "<title>Archive Viewer 已關閉</title></head><body><main>"
+    "<h1>Archive Viewer 目前已關閉</h1>"
+    "<p>請由管理員於 Telegram Bot 輸入 <code>/viewer</code> 開啟後再重新整理。</p>"
+    "</main></body></html>"
+).encode("utf-8")
 
 
 def _etag_matches(header_value, etag):
@@ -94,6 +102,10 @@ class ViewerHandler(BaseHTTPRequestHandler):
         denied = self.server.access.authorize(hosts[0], tokens[0] if tokens else None)
         if denied is not None:
             self._error(denied, "ACCESS_REQUIRED" if denied == 401 else "ACCESS_DENIED", head)
+            return
+
+        if not self.server.is_viewer_enabled():
+            self._serve_disabled(path, head)
             return
 
         if "\\" in path or "\0" in path or any(part in {".", ".."} for part in path.split("/")):
@@ -193,6 +205,21 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 if size:
                     self.close_connection = True
 
+    def _serve_disabled(self, path, head):
+        first_segment = path.split("/")[1] if "/" in path else ""
+        is_non_page = (
+            path == "/api"
+            or path.startswith("/api/")
+            or path == "/media"
+            or path.startswith("/media/")
+            or first_segment in {"lib", "styles", "components", "pages", "assets"}
+            or (path.count("/") == 1 and path != "/index.html" and "." in path)
+        )
+        if is_non_page:
+            self._error(503, "VIEWER_DISABLED", head)
+            return
+        self._respond(503, {"Content-Type": "text/html; charset=utf-8"}, DISABLED_HTML, head)
+
     def _serve_page(self, path, head):
         static_directory = path.split("/")[1] in {"lib", "styles", "components", "pages", "assets"}
         if static_directory or (path.count("/") == 1 and path != "/index.html" and "." in path
@@ -241,9 +268,10 @@ class ViewerServer(ThreadingHTTPServer):
     request_queue_size = 32
     max_workers = 16
 
-    def __init__(self, address, access, index, web_root, interval, status=None, relationships=None):
+    def __init__(self, address, access, index, web_root, interval, status=None, relationships=None, control_gate=None):
         self.access, self.index, self.web_root = access, index, web_root
         self.status, self.relationships = status, relationships
+        self.control_gate = control_gate
         self.interval = interval
         self._stop_index = Event()
         self._index_worker = None
@@ -264,8 +292,12 @@ class ViewerServer(ThreadingHTTPServer):
     def handle_error(self, request, client_address):
         print("VIEWER_HTTP_REQUEST_FAILED", flush=True)
 
+    def is_viewer_enabled(self):
+        return True if self.control_gate is None else self.control_gate.is_enabled()
+
     def health(self):
         health = self.index.health()
+        health["viewerEnabled"] = self.is_viewer_enabled()
         if self.relationships is not None:
             cache = self.relationships.health()
             health["avatarCache"] = {name: cache.get(name) for name in ("files", "bytes", "lastPruneAt")}
@@ -307,6 +339,8 @@ def build_server(env=None, address=None, *, web_root=WEB_ROOT, attach_extensions
     def root(key, default):
         return Path(env.get("ARCHIVE_VIEWER_" + key + "_ROOT") or default).absolute()
 
+    control_root = root("CONTROL", "/control")
+    control_gate = control_gate_from_environment(control_root, env)
     index = CatalogIndex(root("DOWNLOAD", "/downloads"), root("WATCH", "/watch"))
     status = relationships = None
     if attach_extensions:
@@ -314,10 +348,11 @@ def build_server(env=None, address=None, *, web_root=WEB_ROOT, attach_extensions
         from .status_collector import StatusCollector
 
         relationships = RelationshipsAPI(index.root, root("CACHE", "/cache"), index.state, env=env)
-        status = StatusCollector(index.state, root("CONTROL", "/control"), root("WATCHDOG", "/watchdog-state"),
+        status = StatusCollector(index.state, control_root, root("WATCHDOG", "/watchdog-state"),
                                  root("EXPORT", "/exports"), index.root, index.health, relationships.health)
     try:
-        return ViewerServer((bind, port), access, index, Path(web_root).absolute(), interval, status, relationships)
+        return ViewerServer((bind, port), access, index, Path(web_root).absolute(), interval, status, relationships,
+                            control_gate=control_gate)
     except OSError:
         if relationships is not None:
             relationships.close()
