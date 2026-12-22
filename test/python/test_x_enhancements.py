@@ -254,6 +254,47 @@ class AccountPoolCooldownTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_corrupt_inactive_locks_are_isolated_but_active_corruption_fails_closed(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            conn.executescript("""
+                CREATE TABLE accounts(active INTEGER, locks TEXT);
+                INSERT INTO accounts VALUES (1, '{}'), (0, 'broken');
+            """)
+            self.assertEqual(worker.pool_status(self.db)["available"], 1)
+            detail = worker.pool_status(self.db, detail=True)
+            self.assertEqual(detail["inactive"], 1)
+            self.assertTrue(detail["slots"][1]["invalidLocks"])
+            conn.execute("UPDATE accounts SET active=1")
+            conn.commit()
+            with self.assertRaisesRegex(ValueError, "X_ACCOUNTS_DB_INVALID"):
+                worker.pool_status(self.db)
+
+    def test_pool_helper_restores_running_service_once_on_interruption(self):
+        import subprocess
+
+        script = self.root / "scripts" / "x-pool.sh"
+        script.parent.mkdir()
+        script.write_bytes((ROOT / "scripts" / "x-pool.sh").read_bytes())
+        ctl = self.root / "igctl"
+        ctl.write_text("""#!/bin/sh
+echo "$1" >> calls
+case "$1" in
+    ps) echo running ;;
+    run) kill -"$SIGNAL" "$PPID" ;;
+esac
+""", encoding="utf-8")
+        ctl.chmod(0o700)
+        for signal, code in (("HUP", 129), ("INT", 130), ("TERM", 143)):
+            with self.subTest(signal=signal):
+                (self.root / "calls").write_text("")
+                result = subprocess.run(
+                    ["sh", str(script), "add-cookie", "--account", "archive01"],
+                    input="", text=True, cwd=self.root, env={**os.environ, "SIGNAL": signal},
+                    capture_output=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual((self.root / "calls").read_text().splitlines(), ["ps", "stop", "run", "up"])
+
     def test_reimporting_cookies_preserves_existing_endpoint_locks_and_supports_formats(self):
         future = (datetime.now(timezone.utc) + timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
         locks = json.dumps({"SearchTimeline": future, "UserTweetsAndReplies": future})
