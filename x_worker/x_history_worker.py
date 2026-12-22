@@ -39,48 +39,117 @@ def _graceful_sigterm():
         signal.signal(signal.SIGTERM, previous)
 
 
-def pool_status(db_path: Path | str, *, now: datetime | None = None, endpoint: str | None = None) -> dict:
+def _has_required_cookies(raw: object) -> bool:
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and bool(parsed.get("auth_token")) and bool(parsed.get("ct0"))
+
+
+def pool_status(
+    db_path: Path | str,
+    *,
+    now: datetime | None = None,
+    endpoint: str | None = None,
+    detail: bool = False,
+) -> dict:
     """Read counts without opening sessions, returning identities, or creating DBs."""
     path = Path(db_path).expanduser().absolute()
     counts = {"total": 0, "active": 0, "inactive": 0, "locked": 0, "available": 0}
     if path.is_symlink():
         raise ValueError("X_ACCOUNTS_DB_INVALID")
     if not path.exists():
-        return {"status": "missing", **counts}
+        result = {"status": "missing", **counts}
+        if detail:
+            result["slots"] = []
+        return result
     if not path.is_file():
         raise ValueError("X_ACCOUNTS_DB_INVALID")
     try:
         connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
         try:
             connection.execute("PRAGMA busy_timeout=5000")
-            rows = connection.execute("SELECT active, locks FROM accounts").fetchall()
+            if detail:
+                cols = {row[1] for row in connection.execute("PRAGMA table_info(accounts)").fetchall()}
+                select = [
+                    "active",
+                    "locks",
+                    "cookies" if "cookies" in cols else "NULL",
+                    "proxy" if "proxy" in cols else "NULL",
+                    "error_msg" if "error_msg" in cols else "NULL",
+                    "last_used" if "last_used" in cols else "NULL",
+                ]
+                rows = connection.execute(f"SELECT {', '.join(select)} FROM accounts ORDER BY rowid").fetchall()
+            else:
+                rows = connection.execute("SELECT active, locks FROM accounts").fetchall()
         finally:
             connection.close()
         now = now or datetime.now(timezone.utc)
         ready_times = []
-        for active, locks_json in rows:
+        slots = []
+        for idx, row in enumerate(rows, start=1):
+            active, locks_json = row[0], row[1]
             counts["total"] += 1
             if not active:
                 counts["inactive"] += 1
-                continue
-            counts["active"] += 1
-            locks = json.loads(locks_json) if locks_json else {}
-            if not isinstance(locks, dict):
-                raise ValueError("X_ACCOUNTS_DB_INVALID")
+                if not detail:
+                    continue
+            invalid_locks = False
+            try:
+                locks = json.loads(locks_json) if locks_json else {}
+                if not isinstance(locks, dict):
+                    raise ValueError("X_ACCOUNTS_DB_INVALID")
+            except (ValueError, TypeError):
+                if active:
+                    raise
+                locks = {}
+                invalid_locks = True
             locked = False
+            active_lock_count = 0
             ready_at = now
             values = [locks.get(endpoint)] if endpoint is not None else locks.values()
             for value in values:
                 until = x_account_pool._parse_lock_time(value)
                 if until is None:
                     continue
-                locked = locked or until > now
-                ready_at = max(ready_at, until)
-            counts["locked"] += int(locked)
-            ready_times.append(ready_at)
+                if until > now:
+                    locked = True
+                    active_lock_count += 1
+                    ready_at = max(ready_at, until)
+            if active:
+                counts["active"] += 1
+                counts["locked"] += int(locked)
+                ready_times.append(ready_at)
+            if detail:
+                cookies_raw, proxy_raw, error_raw, last_used_raw = row[2], row[3], row[4], row[5]
+                last_used = (
+                    last_used_raw.strip()
+                    if isinstance(last_used_raw, str) and 0 < len(last_used_raw.strip()) <= 64
+                    else None
+                )
+                slots.append(
+                    {
+                        "index": idx,
+                        "active": bool(active),
+                        "locked": bool(locked) if active else False,
+                        "activeLocks": active_lock_count,
+                        **({"invalidLocks": True} if invalid_locks else {}),
+                        "nextUnlockAt": int(ready_at.timestamp() * 1000) if active and locked else None,
+                        "hasCookies": _has_required_cookies(cookies_raw),
+                        "hasProxy": bool(isinstance(proxy_raw, str) and proxy_raw.strip()),
+                        "errorCategory": x_account_pool.classify_error_msg(error_raw),
+                        "lastUsed": last_used,
+                    }
+                )
         counts["available"] = counts["active"] - counts["locked"]
         next_available = int(min(ready_times).timestamp() * 1000) if ready_times and not counts["available"] else None
-        return {"status": "ready" if counts["active"] else "unavailable", **counts, "nextAvailableAt": next_available}
+        result = {"status": "ready" if counts["active"] else "unavailable", **counts, "nextAvailableAt": next_available}
+        if detail:
+            result["slots"] = slots
+        return result
     except (sqlite3.Error, TypeError, ValueError) as error:
         raise ValueError("X_ACCOUNTS_DB_INVALID") from error
 
@@ -88,11 +157,15 @@ def pool_status(db_path: Path | str, *, now: datetime | None = None, endpoint: s
 def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(dest="command", required=True)
+    sync = commands.add_parser("sync-status", help="Sync configured cookie file before reading pool counts")
+    sync.add_argument("--accounts-db", required=True)
     status = commands.add_parser("status", help="Print credential-free account pool counts")
     status.add_argument("--accounts-db", required=True)
     status.add_argument("--endpoint", help="Optional twscrape endpoint name to evaluate per-endpoint lock status")
+    status.add_argument("--detail", action="store_true", help="Include anonymized per-slot diagnostics without usernames or credentials")
     import_cookie = commands.add_parser(
         "import-cookie",
+        aliases=["add-cookie"],
         help="Safely import or refresh account cookies while preserving endpoint cooldown locks",
     )
     import_cookie.add_argument("--accounts-db", required=True)
@@ -120,6 +193,16 @@ def parser() -> argparse.ArgumentParser:
     alt_backfill.add_argument("--force", action="store_true", help="Re-check posts even if ALT or checkpoint already exists (still non-regressive)")
     alt_backfill.add_argument("--dry-run", action="store_true", help="Verify and lookup without writing post manifests")
     return cli
+
+
+def sync_configured_cookie(db_path):
+    cookie_file = os.environ.get("X_COOKIE_FILE")
+    if cookie_file:
+        x_account_pool.sync_cookie_file(
+            db_path,
+            cookie_file,
+            username=os.environ.get("X_COOKIE_ACCOUNT") or None,
+        )
 
 
 def run_import_cookie(args) -> int:
@@ -179,13 +262,7 @@ def run_history(args) -> int:
         cli_args.extend(["--max-consecutive-failures", os.environ["X_HISTORY_MAX_CONSECUTIVE_FAILURES"]])
     archive_args = x_archive.make_parser().parse_args(cli_args)
     try:
-        cookie_file = os.environ.get("X_COOKIE_FILE")
-        if cookie_file:
-            x_account_pool.sync_cookie_file(
-                args.accounts_db,
-                cookie_file,
-                username=os.environ.get("X_COOKIE_ACCOUNT") or None,
-            )
+        sync_configured_cookie(args.accounts_db)
         pool = pool_status(args.accounts_db)
         if not pool["active"]:
             raise ValueError("X_NO_ACCOUNT_AVAILABLE")
@@ -220,13 +297,7 @@ def run_alt_backfill(args) -> int:
     import x_archive
 
     try:
-        cookie_file = os.environ.get("X_COOKIE_FILE")
-        if cookie_file:
-            x_account_pool.sync_cookie_file(
-                args.accounts_db,
-                cookie_file,
-                username=os.environ.get("X_COOKIE_ACCOUNT") or None,
-            )
+        sync_configured_cookie(args.accounts_db)
         pool = pool_status(args.accounts_db)
         if not pool["active"]:
             raise ValueError("X_NO_ACCOUNT_AVAILABLE")
@@ -258,16 +329,24 @@ def main() -> int:
     args = parser().parse_args()
     if args.command == "history":
         return run_history(args)
-    if args.command == "import-cookie":
+    if args.command in ("import-cookie", "add-cookie"):
         return run_import_cookie(args)
     if args.command == "alt-backfill":
         return run_alt_backfill(args)
     try:
+        if args.command == "sync-status":
+            sync_configured_cookie(args.accounts_db)
         endpoint = getattr(args, "endpoint", None)
-        status = pool_status(args.accounts_db, endpoint=endpoint) if endpoint is not None else pool_status(args.accounts_db)
+        detail = bool(getattr(args, "detail", False))
+        kwargs = {}
+        if endpoint is not None:
+            kwargs["endpoint"] = endpoint
+        if detail:
+            kwargs["detail"] = True
+        status = pool_status(args.accounts_db, **kwargs)
         print(json.dumps(status))
         return 0
-    except ValueError:
+    except (ValueError, OSError, sqlite3.Error):
         print(json.dumps({"status": "failed", "reason": "X_ACCOUNTS_DB_INVALID"}))
         return 1
 

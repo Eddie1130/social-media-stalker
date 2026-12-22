@@ -165,7 +165,11 @@ def service(service_id, health, now, threshold=120_000, *, monitor=None):
         status = "degraded"
     elif service_id == "ig-watch" and amount(health.get("failures")):
         status = "error" if amount(health["failures"]) >= 3 else "degraded"
-    elif service_id == "x-watch" and any(amount(t.get("failures")) for t in collect_targets("x", health).values()):
+    elif service_id == "x-watch" and (
+        any(amount(t.get("failures")) for t in collect_targets("x", health).values())
+        or mapping(health.get("pool")).get("degraded") is True
+        or (count(mapping(health.get("pool")).get("checkedAt")) is not None and count(mapping(health.get("pool")).get("active")) == 0)
+    ):
         status = "degraded"
     elif service_id == "tiktok-catalog" and any(
         amount(mapping(target.get(kind)).get("failures"))
@@ -595,6 +599,12 @@ class StatusCollector:
             services["archive-export"]["phase"] = None
         services["ig-watch"].update(values(monitor, ("workerDeadline", "lastCheckAt"), count))
         services["stalker-telegram"].update(values(telegram, ("lastPollAt",), count))
+        x_pool = mapping(x.get("pool"))
+        if x_pool:
+            services["x-watch"]["pool"] = {
+                **values(x_pool, ("total", "active", "inactive", "locked", "available", "minActive", "checkedAt", "nextAvailableAt"), count),
+                **values(x_pool, ("degraded",), boolean),
+            }
         services["archive-viewer"]["index"] = values(viewer, (
             "lastSuccess", "lastRefreshAt", "skippedRecords", "skippedAccounts", "totalPosts", "totalAccounts",
         ), count)
