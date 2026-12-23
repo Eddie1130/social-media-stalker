@@ -28,8 +28,8 @@
 | 非媒體磁碟寫入（Non-media disk writes） | −80% | −99% | Worker / Whole-system | 全盤 25.45h 寫入 407,503 MiB（非媒體拆分 `TBD`） | `TBD` | `TBD` | `TBD` |
 | 重複檔案系統掃描（Redundant FS ops） | −80% | −99% | Worker | `TBD` | `TBD` | `TBD` | `TBD` |
 | Idle CPU 使用率 | −70% | −99% | Whole-system | `TBD`（待純閒置窗口拆分） | `TBD` | `TBD` | `TBD` |
-| 平均 CPU 時間（等價工作負載） | −50% | −90% | Worker / Whole-system | 詳見第 3.2 節（中位數 CPU %） | `TBD` | `TBD` | `TBD` |
-| 平均與峰值 RAM（PSS/RSS） | −30%～−50% | −90%（須搭配 #50） | Whole-system | Chromium 群 med 1,595.7 / peak 2,353.1 MiB；Node 群 med 443.5 MiB | `TBD` | `TBD` | `TBD` |
+| 平均 CPU 時間（等價工作負載） | −50% | −90% | Worker / Whole-system | `TBD`（須量測累積 CPU 時間差，另見第 3.2 節使用率） | `TBD` | `TBD` | `TBD` |
+| 平均與峰值 RAM（PSS/RSS） | −30%～−50% | −90%（須搭配 #50） | Whole-system | `TBD`（第 3.4 節容器記憶體統計無法代替 PSS/RSS） | `TBD` | `TBD` | `TBD` |
 | 內部排程延遲（Event loop p95） | −70% | −95% | Worker | `TBD` | `TBD` | `TBD` | `TBD` |
 | 既有功能、畫質、監控頻率、安全性 | **100% 保留** | **100% 保留** | All | 基準行為 | `TBD` | `TBD` | `TBD` |
 
@@ -41,17 +41,19 @@
 
 > 執行環境：`{bench_host_os_cpu_node}`；每組獨立子程序執行 3 次取中位數（口徑見 [optimization-targets.md](optimization-targets.md) §3.1）。
 
-| 基準情境 | 規模／參數 | Before（wall / CPU / peak RSS） | After（wall / CPU / peak RSS） | 加速倍數／降幅 | 備註／命令 |
+> [基準腳本](../../bench/run-bench.mjs)的 `peakRssMiB` 取自程序當下的 RSS，峰值須另外量測。100k 規模需加參數，腳本的 p95 也無法驗證 #45 的 p99。
+
+| 基準情境 | 規模／參數 | Before（wall / CPU / RSS） | After（wall / CPU / RSS） | 加速倍數／降幅 | 備註／命令 |
 | --- | --- | --- | --- | --- | --- |
 | X Pending Scheduling | `100` pending × 200 輪 | `TBD` | `TBD` | `TBD` | `npm run bench` |
 | X Pending Scheduling | `1,000` pending × 200 輪 | `TBD` | `TBD` | `TBD` | `npm run bench` |
 | X Pending Scheduling | `10,000` pending × 200 輪 | `TBD` | `TBD` | `TBD` | `npm run bench` |
 | X Pending Scheduling | `50,000` pending × 200 輪 | `TBD` | `TBD` | `TBD` | Gate：≥ 50×、RSS −50% |
-| X Pending Scheduling | `100,000` pending × 200 輪 | `TBD` | `TBD` | `TBD` | Event loop p99 < 50 ms（#45） |
-| `AtomicStateStore.transact()` | `64 KiB` / `512 KiB` / `2 MiB` × 200 | `TBD` | `TBD` | `TBD` | 含 write bytes 與 `fsync` 次數 |
-| `x-persist`（狀態落盤＋目錄同步） | 200 輪（#35） | `TBD` | `TBD` | `TBD` | 分開計算 payload／事件／目錄 |
-| Telegram / TikTok 事件目錄掃描 | `100` / `1,000` / `5,000` 事件檔 | `TBD` | `TBD` | `TBD` | 單次掃描 vs 四 lane（#39） |
-| `ingest-personal` 批次匯入 | 標準基準批次 | `TBD` | `TBD` | `TBD` | `bench/run-bench.mjs` |
+| X Pending Scheduling | `100,000` pending × 200 輪 | `TBD` | `TBD` | `TBD` | `npm run bench -- --suite=x-pending --sizes=100000`，另測 p99 < 50 ms（#45） |
+| `AtomicStateStore.transact()` | `64 KiB` / `512 KiB` / `2 MiB` × 200 | `TBD` | `TBD` | `TBD` | 記錄寫入量，測試替身未呼叫 `fsync` |
+| `x-persist`（狀態落盤＋目錄同步） | 1k／10k 各 20 輪（#35） | `TBD` | `TBD` | `TBD` | 僅測狀態與目錄同步，payload／事件另測 |
+| Telegram / TikTok 事件目錄掃描 | `100` / `1,000` 事件檔 | `TBD` | `TBD` | `TBD` | 單次掃描 vs 四 lane（#39） |
+| `ingest-personal` 批次匯入 | 100／500 筆，每批 100 筆 | `TBD` | `TBD` | `TBD` | `bench/run-bench.mjs` |
 | 媒體處理／`ffprobe` 快取與串流（#43） | 大檔＋重複媒體 | `TBD` | `TBD` | `TBD` | 峰值 RSS 不隨檔大成長 |
 
 ---
@@ -108,8 +110,10 @@
 | `SwapUsed` MiB（min / med / max） | 1,584 / 1,705 / 1,956 | `TBD` | `TBD` | 總 Swap 2,047 MiB |
 | Swap 換頁總量（SwapIn / SwapOut） | 379,647 / 620,102 pages（~1.45 / ~2.37 GiB） | `TBD` | `TBD` | 須標準化為每 24h |
 | 實體磁碟寫入（`dm-1` / `md2`） | 407,503 MiB（平均 4,554 KiB/s、238.4 IOPS） | `TBD` | `TBD` | 須標準化為每 24h 並區分媒體／非媒體 |
-| Chromium 容器群合計 RAM（med / peak） | 1,595.7 / 2,353.1 MiB | `TBD` | `TBD` | `tiktok-catalog` + `ig-watch` + `resolver` |
-| Node 常駐服務合計 RAM（med）與 CPU（med） | 443.5 MiB / 2.59% | `TBD` | `TBD` | `stalker-telegram` + `x-watch` + `watchdog` |
+| Chromium 各容器 RAM 中位數之和／最大值之和 | 1,595.7 / 2,353.1 MiB | `TBD` | `TBD` | `tiktok-catalog` + `ig-watch` + `resolver` |
+| Node 常駐服務 RAM／CPU 各容器中位數之和 | 443.5 MiB / 2.59% | `TBD` | `TBD` | `stalker-telegram` + `x-watch` + `watchdog` |
+
+> 上述分組數字由各容器統計值相加。若需整組同時峰值或中位數，先按每筆時間戳加總各容器用量，再計算統計值。
 
 ---
 
@@ -136,9 +140,9 @@
 | 指標／項目 | 目標（Committed / Stretch） | 實際改善幅度 | 剩餘瓶頸 | 理論上限／不可壓縮成本（對照 `optimization-targets.md` §4） | 進一步優化成本與延伸工單 |
 | --- | --- | --- | --- | --- | --- |
 | Whole-system RAM（−90% Stretch） | −30%～−50% / −90% | `TBD` | Chromium 常駐／按需程序群基礎記憶體佔用 | 只要維持瀏覽器擷取路徑，即存在 Chromium 基礎 PSS floor（見 `chromium-profile.md` §4） | 需改為 Browserless-first＋按需瀏覽器（延伸工單 **#50**，高工程與反爬維護成本） |
-| End-to-end 吞吐（100× Stretch） | 視情境 / 100× | `TBD` | 外部平台 API 限速、防封號輪詢間隔與媒體 CDN 下載頻寬 | Hard Constraint 禁止提高平台請求率或降低媒體畫質 | 物理與平台規則上限，無法透過內部排程突破 |
+| End-to-end 吞吐 | 依情境實測，100× 僅適用於 50k 排程 | `TBD` | 外部平台 API 限速、防封號輪詢間隔與媒體 CDN 下載頻寬 | Hard Constraint 禁止提高平台請求率或降低媒體畫質 | 物理與平台規則上限，無法透過內部排程突破 |
 | 非媒體磁碟寫入（−99% Stretch） | −80% / −99% | `TBD` | Write-ahead barrier 耐久性落盤、SQLite／狀態檔提交 | 確保當機零重複通知與零資料遺失之耐久性寫入底線 | 視 **#36** Go/No-Go 決定是否推進 SQLite 狀態後端（#37／#38） |
-| Node 核心重寫評估（CPU／RAM） | — | `TBD` | 基線期 Node 群僅佔 ~16% RAM 與 <3% 中位數 CPU | 非主要瓶頸（Chromium 與磁碟 I/O 為主因） | **#48／#49** 目前判定 No-Go；投入 2–3 個月重寫 Rust 邊際效益過低（視部署後實測複審） |
+| Node 核心重寫評估（CPU／RAM） | — | `TBD` | 基線期 Node 群佔專案容器 RAM 約 16% 與 <3% 中位數 CPU | 非主要瓶頸（Chromium 與磁碟 I/O 為主因） | **#48／#49** 目前判定 No-Go；投入 2–3 個月重寫 Rust 邊際效益過低（視部署後實測複審） |
 | `{其他未達標項}` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
 
 ---
