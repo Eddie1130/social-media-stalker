@@ -49,14 +49,65 @@ test('X admits a new live job immediately despite a full quiet backlog', () => {
   check(now, ['live', 'q4', 'q5', 'q6']);
 });
 
-test('X wakes for the revised retry deadline, ignoring cancelled and superseded jobs', () => {
+test('X activeNames filtering preserves multi-lane interleaving, readiness, and retry deadlines across accounts', () => {
+  const index = new XPendingIndex();
+  const pending = { alice: {}, bob: {}, carol: {} };
+  function add(name, key, live, { at = now, retryAt = 0 } = {}) {
+    const item = { at, recipients: live ? [{ userId: '100' }] : [], retryAt };
+    pending[name][key] = item;
+    index.add(name, key, { ...item });
+  }
+  function check(time, activeNames, expected) {
+    const names = [...activeNames];
+    const legacy = selectPendingLegacy(names, name => pending[name], time, 4);
+    assert.deepEqual(legacy.map(row => `${row.name}:${row.key}`), expected, 'legacy');
+    assert.deepEqual(index.select(time, 4, activeNames).map(row => `${row.name}:${row.key}`), expected, 'indexed');
+  }
+
+  // Inactive account (bob) has earliest ready jobs and earliest retry deadline.
+  add('bob', 'bl1', true, { at: now - 30 });
+  add('bob', 'bq1', false, { at: now - 25 });
+  add('bob', 'br1', true, { at: now - 20, retryAt: now + 100 });
+  add('alice', 'al1', true, { at: now - 10 });
+  add('alice', 'aq1', false, { at: now - 9 });
+  add('carol', 'cl1', true, { at: now - 8 });
+  add('carol', 'cl2', true, { at: now - 7 });
+  add('carol', 'cq1', false, { at: now - 6 });
+  add('alice', 'ar1', true, { at: now - 5, retryAt: now + 500 });
+
+  // Filtering to alice+carol skips bob while keeping 2 live + 1 quiet + 1 live interleaving.
+  check(now, ['alice', 'carol'], ['alice:al1', 'carol:cl1', 'alice:aq1', 'carol:cl2']);
+  assert.equal(index.hasReady(now, new Set(['alice', 'carol'])), true);
+  assert.equal(index.earliestRetryAt(['alice', 'carol']), now + 500);
+
+  // Skipped bob entries must remain intact in both ready and retry heaps.
+  check(now, ['alice', 'bob', 'carol'], ['bob:bl1', 'alice:al1', 'bob:bq1', 'carol:cl1']);
+  assert.equal(index.earliestRetryAt(['alice', 'bob', 'carol']), now + 100);
+
+  // When only inactive bob has ready work and active alice only has a future retry,
+  // readiness and wake delay must reflect activeNames alone.
+  for (const [name, key] of [['alice', 'al1'], ['alice', 'aq1']]) {
+    delete pending[name][key];
+    index.remove(name, key);
+  }
+  assert.equal(index.hasReady(now, ['alice']), false);
+  assert.equal(index.hasReady(now, ['alice', 'bob']), true);
+  assert.equal(computeNextWakeMs({
+    now,
+    hasReadyPending: index.hasReady(now, ['alice']),
+    dueTimestamps: [index.earliestRetryAt(['alice'])],
+  }), 500);
+});
+
+test('X wakes for revised earlier and later retry deadlines, ignoring cancelled and superseded jobs', () => {
   const { index, pending, add, remove, check } = pendingFixture();
   add('cancelled', true, now + 200);
-  add('retry', true);
-  check(now, ['retry']);
+  add('later', true);
+  add('earlier', true, now + 1200);
+  check(now, ['later']);
   for (const delay of [500, 900]) {
-    Object.assign(pending.retry, { lastAttempt: now, retryAt: now + delay });
-    index.markAttempt('alice', 'retry', now, now + delay);
+    Object.assign(pending.later, { lastAttempt: now, retryAt: now + delay });
+    index.markAttempt('alice', 'later', now, now + delay);
   }
   assert.equal(index.earliestRetryAt(), now + 200);
   remove('cancelled');
@@ -64,6 +115,19 @@ test('X wakes for the revised retry deadline, ignoring cancelled and superseded 
     now: time, hasReadyPending: index.hasReady(time), dueTimestamps: [index.earliestRetryAt()],
   });
   assert.equal(wake(now), 900);
+
+  // Pulling a retry deadline earlier must update retryHeap immediately and ignore the stale 1200ms entry.
+  Object.assign(pending.earlier, { lastAttempt: now, retryAt: now + 300 });
+  index.markAttempt('alice', 'earlier', now, now + 300);
+  assert.equal(index.earliestRetryAt(), now + 300);
+  assert.equal(wake(now), 300);
+  check(now + 299, []);
+  assert.equal(index.hasReady(now + 299), false);
+  assert.equal(wake(now + 300), 0);
+  check(now + 300, ['earlier']);
+  remove('earlier');
+  assert.equal(index.earliestRetryAt(), now + 900);
+
   check(now + 500, []);
   add('new', false);
   check(now + 501, ['new']);
@@ -71,8 +135,19 @@ test('X wakes for the revised retry deadline, ignoring cancelled and superseded 
   check(now + 899, []);
   assert.equal(index.hasReady(now + 899), false);
   assert.equal(wake(now + 900), 0);
-  check(now + 900, ['retry']);
+  check(now + 900, ['later']);
   assert.equal(index.earliestRetryAt(), null);
+  remove('later');
+
+  // Clearing a future retryAt to 0 makes the job immediately ready and ignores the superseded retry node.
+  add('promoted', true, now + 2000);
+  assert.equal(index.earliestRetryAt(), now + 2000);
+  assert.equal(index.hasReady(now + 900), false);
+  Object.assign(pending.promoted, { lastAttempt: now + 900, retryAt: 0 });
+  index.markAttempt('alice', 'promoted', now + 900, 0);
+  assert.equal(index.earliestRetryAt(), null);
+  assert.equal(wake(now + 900), 0);
+  check(now + 900, ['promoted']);
 });
 
 test('TikTok lanes and unified dispatch preserve exact order while a video upload is pending', async t => {
@@ -132,32 +207,149 @@ test('TikTok lanes and unified dispatch preserve exact order while a video uploa
     }
     assert.deepEqual(sent, ['story1', 'story6', 'notice2', 'notice4', 'post3', 'post5', 'video0', 'video7'], mode);
     assert.deepEqual(fs.readdirSync(events), []);
-    if (dispatcher) assert.equal(dispatcher.stats.scans, 1);
+    if (dispatcher) {
+      assert.deepEqual(dispatcher.stats, { scans: 1, reads: 8, cacheHits: 0 });
+    }
   }
 });
 
-test('TikTok rescans reflect added and removed events and retry only at the deadline', t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'offline-rescan-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const dispatcher = new TikTokEventDispatcher(dir, { minScanIntervalMs: 100 });
-  function add(id, kind) {
-    const name = id.repeat(64) + '.json';
-    fs.writeFileSync(path.join(dir, name), JSON.stringify({
-      username: 'alice', kind, at: now, text: id, recipients: [], files: [],
+test('TikTokDelivery.drain enforces minScanIntervalMs rescan, cache accounting, and retry deadlines', async t => {
+  let clock = now;
+  t.mock.method(Date, 'now', () => clock);
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'offline-drain-retry-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const stateDir = path.join(base, 'state');
+  const events = path.join(stateDir, 'tiktok/events');
+  const root = path.join(base, 'downloads');
+  fs.mkdirSync(events, { recursive: true });
+  fs.mkdirSync(root, { recursive: true });
+
+  const notifications = Object.fromEntries(['video', 'post', 'story'].map(kind =>
+    [kind, { enabled: true, since: 1 }]));
+  const alice = { generation: 'g1', joinedAt: 1, notifications };
+  const settings = { allowedIds: ['100'], users: { 100: { tiktokTargets: { alice } } } };
+
+  const eventName = digit => digit.repeat(64) + '.json';
+  const writeEvent = (digit, kind, text) => {
+    const name = eventName(digit);
+    fs.writeFileSync(path.join(events, name), JSON.stringify({
+      username: 'alice',
+      kind,
+      at: now,
+      text,
+      recipients: [{ userId: '100', generation: 'g1' }],
+      files: [],
     }));
     return name;
-  }
-  const names = time => dispatcher.entriesForLane('all', time).map(row => row.name);
-  const retry = add('1', 'post');
-  const removed = add('3', 'notice');
-  assert.deepEqual(names(now), [retry, removed]);
-  dispatcher.markBad(retry, now + 200);
-  fs.unlinkSync(path.join(dir, removed));
-  const added = add('2', 'story');
-  assert.deepEqual(names(now + 99), [removed]);
-  assert.deepEqual(names(now + 100), [added]);
+  };
+
+  const retryPost = writeEvent('1', 'post', 'retry-post');
+  const readyNotice = writeEvent('2', 'notice', 'ready-notice');
+  const removedPost = writeEvent('3', 'post', 'removed-before-rescan');
+  const badStory = eventName('4');
+  fs.writeFileSync(path.join(events, badStory), '{invalid-json');
+
+  const delivery = new TikTokDelivery({
+    dir: path.join(stateDir, 'control'),
+    stateDir,
+    root,
+    settings: () => settings,
+    probe: async () => null,
+    log: () => {},
+  });
+  const dispatcher = new TikTokEventDispatcher(events, {
+    minScanIntervalMs: 100,
+    backoffMs: 500,
+    logFn: () => {},
+  });
+
+  let failRetryPost = true;
+  const sent = [];
+  const calls = [];
+  const client = {
+    async call(method, body, { beforeRequest }) {
+      calls.push(body.text);
+      beforeRequest();
+      if (body.text === 'retry-post' && failRetryPost) {
+        throw Error('TELEGRAM_ERROR_429');
+      }
+      sent.push(body.text);
+      return { message_id: sent.length };
+    },
+  };
+  const drain = lane => delivery.drain(client, { lane, dispatcher });
+
+  // Initial scan at t=0: reads all 4 files (3 valid + 1 malformed), delivers notice, backs off malformed event.
+  assert.equal(await drain('notice'), false);
+  assert.deepEqual(sent, ['ready-notice']);
+  assert.equal(fs.existsSync(path.join(events, readyNotice)), false);
   assert.equal(dispatcher.hasBackedOffBadEvents, true);
-  assert.deepEqual(names(now + 199), [added]);
-  assert.deepEqual(names(now + 200), [retry, added]);
+  assert.deepEqual(dispatcher.stats, { scans: 1, reads: 4, cacheHits: 0 });
+
+  // Within minScanIntervalMs (t=50, t=99): disk additions and removals are not observed until rescan.
+  clock = now + 50;
+  fs.unlinkSync(path.join(events, removedPost));
+  const addedStory = writeEvent('5', 'story', 'added-story');
+  assert.equal(await drain('story'), false);
+  assert.deepEqual(sent, ['ready-notice']);
+  assert.deepEqual(dispatcher.stats, { scans: 1, reads: 4, cacheHits: 0 });
+
+  clock = now + 99;
+  assert.equal(await drain('story'), false);
+  assert.deepEqual(dispatcher.entriesForLane('content').map(row => row.name), [retryPost, removedPost]);
+  assert.deepEqual(sent, ['ready-notice']);
+  assert.deepEqual(dispatcher.stats, { scans: 1, reads: 4, cacheHits: 0 });
+
+  // At t=100 (=== minScanIntervalMs), rescan reads addedStory (+1 read), drops unlinked removedPost,
+  // reuses cache for retryPost (+1 cacheHit), and still skips backed-off badStory.
+  clock = now + 100;
+  assert.equal(await drain('story'), false);
+  assert.deepEqual(dispatcher.entriesForLane('content').map(row => row.name), [retryPost]);
+  assert.deepEqual(sent, ['ready-notice', 'added-story']);
+  assert.equal(fs.existsSync(path.join(events, addedStory)), false);
+  assert.equal(dispatcher.hasBackedOffBadEvents, true);
+  assert.deepEqual(dispatcher.stats, { scans: 2, reads: 5, cacheHits: 1 });
+
+  // Content lane at t=150 (within minScanIntervalMs from t=100): no rescan; retryPost fails with 429 -> retryAt = now + 30_150.
+  clock = now + 150;
+  assert.equal(await drain('content'), false);
+  assert.deepEqual(calls, ['ready-notice', 'added-story', 'retry-post']);
+  assert.equal(fs.existsSync(path.join(events, retryPost)), true);
+  assert.deepEqual(dispatcher.stats, { scans: 2, reads: 5, cacheHits: 1 });
+
+  // Repair badStory on disk; before its backoff deadline (t=399 < 500), rescan still skips it (no new read),
+  // while retryPost hits cache again.
+  writeEvent('4', 'story', 'repaired-story');
+  clock = now + 399;
+  assert.equal(await drain('story'), false);
+  assert.deepEqual(sent, ['ready-notice', 'added-story']);
+  assert.equal(dispatcher.hasBackedOffBadEvents, true);
+  assert.deepEqual(dispatcher.stats, { scans: 3, reads: 5, cacheHits: 2 });
+
+  // At t=500 (=== backoffMs, and 101ms since t=399 >= minScanIntervalMs), rescan reads repaired badStory,
+  // clears hasBackedOffBadEvents, and drain delivers and unlinks it.
+  clock = now + 500;
+  assert.equal(await drain('story'), true);
+  assert.deepEqual(sent, ['ready-notice', 'added-story', 'repaired-story']);
+  assert.equal(fs.existsSync(path.join(events, badStory)), false);
   assert.equal(dispatcher.hasBackedOffBadEvents, false);
+  assert.deepEqual(dispatcher.stats, { scans: 4, reads: 6, cacheHits: 3 });
+
+  // Allow retryPost to succeed once its receipt retryAt (now + 30_150) arrives.
+  failRetryPost = false;
+
+  // 1ms before entry.retryAt (t=30_149): rescan hits cache for retryPost, but drain must NOT call Telegram yet.
+  clock = now + 30_149;
+  assert.equal(await drain('content'), false);
+  assert.deepEqual(calls, ['ready-notice', 'added-story', 'retry-post', 'repaired-story']);
+  assert.equal(fs.existsSync(path.join(events, retryPost)), true);
+  assert.deepEqual(dispatcher.stats, { scans: 5, reads: 6, cacheHits: 4 });
+
+  // At exact entry.retryAt (t=30_150): within minScanIntervalMs (no rescan), cached queue delivers retryPost.
+  clock = now + 30_150;
+  assert.equal(await drain('content'), true);
+  assert.deepEqual(calls, ['ready-notice', 'added-story', 'retry-post', 'repaired-story', 'retry-post']);
+  assert.deepEqual(sent, ['ready-notice', 'added-story', 'repaired-story', 'retry-post']);
+  assert.deepEqual(fs.readdirSync(events), []);
+  assert.deepEqual(dispatcher.stats, { scans: 5, reads: 6, cacheHits: 4 });
 });
