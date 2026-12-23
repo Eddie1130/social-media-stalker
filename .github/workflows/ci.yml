@@ -26,6 +26,8 @@ jobs:
           python-version: '3.12'
       - name: Check and test Node modules
         run: npm test
+      - name: Check event loop delay with 100k pending jobs
+        run: node bench/pending-stress.mjs
       - name: Run Python unit tests without live credentials
         run: npm run test:python
       - name: Run archive export tests
