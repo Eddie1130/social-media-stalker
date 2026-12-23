@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-23｜#35 審查後修正配送準備失敗與 X 恢復通知
+
+- 個人、X 及手動配送在收據替換後同步目錄，首次建立 `.required` 時同步標記與目錄。送出準備失敗立即補寫，補寫也失敗時拒絕傳送，重啟仍依磁碟標記保守處理。
+- X 保留週期原始例外，另記寫回失敗。恢復通知隨完整輪詢結果保存為選填的 `pendingRecovery`，可用相同事件 ID 重播。新增雙重故障、重啟及傳送準備相關測試，詳見[復原邊界](docs/performance/persistence-barriers.md)。
+
+## 2026-12-23｜X 與 Telegram 合併寫入復原（#35）
+
+- X 提交失敗保留待寫標記，發布事件前重試，週期內合併 coverage 更新。事件目錄新建時才額外同步上層，失敗會重試。
+- PersonalDelivery 在目錄同步成功後更新快取，送出準備失敗時允許重試，重播事件及相簿時保留結果不明的任務。新增暫存資料故障注入與 SIGKILL 測試，詳見[復原邊界](docs/performance/persistence-barriers.md)。
+
 ## 2026-12-23｜修正 Archive Viewer 唯讀容器建立頭像覆蓋索引時觸發 SQLite `disk I/O error`
 
 - **頭像 SQLite 改用記憶體暫存排序並補齊失敗連線清理（`viewer/avatar_store.py`、`test/python/test_viewer_avatar_store.py`）**：

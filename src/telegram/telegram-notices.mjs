@@ -1,3 +1,5 @@
+import { prepareDelivery } from './delivery-persistence.mjs';
+
 // Durable message identities let a notice evolve in place and disappear on recovery.
 export async function updateNotice(client, state, key, event, persist) {
   state.notices ||= {};
@@ -24,7 +26,7 @@ export async function updateNotice(client, state, key, event, persist) {
     // A crash/network loss after starting a send must not create a second warning on retry.
     if (record.inflight || record.uncertain) { record.uncertain = true; delete record.inflight; persist(); return; }
     try {
-      const result = await client.call('sendMessage', body, { beforeRequest: () => { record.inflight = true; persist(); } });
+      const result = await client.call('sendMessage', body, { beforeRequest: () => prepareDelivery(record, persist) });
       if (Number.isSafeInteger(result?.message_id) && result.message_id > 0) record.messages.push(result.message_id);
       if (!record.messages.length) record.uncertain = true;
       delete record.inflight;

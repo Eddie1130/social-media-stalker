@@ -1,7 +1,8 @@
+import { persistDelivery, prepareDelivery } from '../telegram/delivery-persistence.mjs';
 import { telegramFileLimit } from '../telegram/telegram-endpoint.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { atomic, load } from '../shared/error-monitor.mjs';
+import { load } from '../shared/error-monitor.mjs';
 import { validManualFile } from './manual-files.mjs';
 import { jobFile } from './manual-jobs.mjs';
 import { formatJST } from '../shared/time-jst.mjs';
@@ -9,6 +10,13 @@ import { splitCaption } from '../telegram/telegram-text.mjs';
 import { videoAttributes, videoPreview, imageDimensions, photoFitsTelegram, validMediaDimensions } from '../shared/video-attributes.mjs';
 
 const manualKindLabels = { post: 'Post', story: 'Story', highlight: 'Highlight' };
+
+function definitelyNotSent(entry, error) {
+  // The broker sanitizes local preparation errors. Once authorized, an
+  // ambiguous broker error must still quarantine the in-flight request.
+  if (error.message === 'TELEGRAM_BROKER_REQUEST_INVALID') return !entry.inflight;
+  return /^(TELEGRAM_RETRY_WAIT|TELEGRAM_STOPPING|TELEGRAM_ERROR_(400|401|403|429))$/.test(error.message);
+}
 
 export function manualCaption(result) {
   const kindLabel = manualKindLabels[result?.kind];
@@ -59,8 +67,7 @@ export class ManualDelivery {
     this.persist();
   }
   persist() {
-    atomic(this.file, this.state);
-    if (!fs.existsSync(this.file + '.required')) fs.writeFileSync(this.file + '.required', 'required', { flag: 'wx', mode: 0o600 });
+    persistDelivery(this.file, this.state);
   }
   async drain(client, { stopping = () => false, externalDone = () => false } = {}) {
     let ok = true;
@@ -102,14 +109,17 @@ export class ManualDelivery {
           }
           try {
             const response = await client.call(upload.method, upload.body, { files: upload.files, timeoutMs: client.baseUrl && client.baseUrl !== 'https://api.telegram.org' ? 3600000 : 180000,
-              beforeRequest: () => { if(!this.settings().allowedIds.includes(request.userId))throw Error('TELEGRAM_RETRY_WAIT');entry.inflight = { group: entry.next, at: Date.now() }; this.persist(); } });
+              beforeRequest: () => {
+                if (!this.settings().allowedIds.includes(request.userId)) throw Error('TELEGRAM_RETRY_WAIT');
+                prepareDelivery(entry, () => this.persist(), { group: entry.next, at: Date.now() });
+              } });
             const receipts = Array.isArray(response) ? response : [response];
             if (receipts.length !== group.length || receipts.some(r => !Number.isSafeInteger(r?.message_id))) throw Error('MANUAL_DELIVERY_UNCERTAIN');
             entry.messageIds ||= []; entry.messageIds.push(...receipts.map(r => r.message_id));
             delete entry.inflight; entry.next++; entry.failures = 0; delete entry.documents; this.persist();
           } catch (error) {
             if (error.code || !/^(TELEGRAM_|MANUAL_DELIVERY_UNCERTAIN)/.test(error.message)) throw error;
-            const notSent = /^(TELEGRAM_RETRY_WAIT|TELEGRAM_STOPPING|TELEGRAM_ERROR_(400|401|403|429))$/.test(error.message);
+            const notSent = definitelyNotSent(entry, error);
             if (notSent) {
               delete entry.inflight;
               if (error.message === 'TELEGRAM_ERROR_400' && entry.documents !== entry.next && group.some(f => f.type !== 'document')) { entry.documents = entry.next; this.persist(); continue; }
@@ -129,13 +139,16 @@ export class ManualDelivery {
             if (!this.settings().allowedIds.includes(request.userId)) break;
             try {
               const response = await client.call('sendMessage', { chat_id: request.userId, text: captionSplit.tail[entry.nextTail], link_preview_options: { is_disabled: true } }, {
-                beforeRequest: () => { if (!this.settings().allowedIds.includes(request.userId)) throw Error('TELEGRAM_RETRY_WAIT'); entry.inflight = { tail: entry.nextTail, at: Date.now() }; this.persist(); },
+                beforeRequest: () => {
+                  if (!this.settings().allowedIds.includes(request.userId)) throw Error('TELEGRAM_RETRY_WAIT');
+                  prepareDelivery(entry, () => this.persist(), { tail: entry.nextTail, at: Date.now() });
+                },
               });
               if (!Number.isSafeInteger(response?.message_id)) throw Error('MANUAL_DELIVERY_UNCERTAIN');
               delete entry.inflight; entry.nextTail++; entry.failures = 0; this.persist();
             } catch (error) {
               if (error.code || !/^(TELEGRAM_|MANUAL_DELIVERY_UNCERTAIN)/.test(error.message)) throw error;
-              const notSent = /^(TELEGRAM_RETRY_WAIT|TELEGRAM_STOPPING|TELEGRAM_ERROR_(400|401|403|429))$/.test(error.message);
+              const notSent = definitelyNotSent(entry, error);
               if (notSent) {
                 delete entry.inflight;
                 entry.failures++;

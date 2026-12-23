@@ -512,3 +512,55 @@ test('ManualJobs.due caches terminal jobs and settings stat while invalidating o
   assert.equal(jobs.due()?.id, next.id);
   assert.equal(settingsReads, readsAfterRun + 1);
 });
+
+for (const part of ['group', 'tail']) {
+  test(`manual ${part} retries after broker rejects failed preparation`, async t => {
+    const f = fixture(t);
+    f.result.caption = 'a'.repeat(1500);
+    ready(f, [fileRecord(f)]);
+    const options = { root: f.root, dir: f.controlDir, stateDir: f.stateDir, settings: () => f.settings };
+    const d = new ManualDelivery(options);
+    const sync = fs.fsyncSync;
+    let injected = false;
+    const methods = [];
+    const client = { async call(method, body, opts) {
+      try { opts?.beforeRequest?.(); }
+      catch { throw Error('TELEGRAM_BROKER_REQUEST_INVALID'); }
+      methods.push(method);
+      return { message_id: methods.length };
+    } };
+    t.mock.method(fs, 'fsyncSync', fd => {
+      if (!injected && fs.fstatSync(fd).isDirectory() &&
+          JSON.parse(fs.readFileSync(d.file)).jobs[f.request.id]?.inflight?.[part] === 0) {
+        injected = true;
+        throw Error('SYNC_FAILED');
+      }
+      sync(fd);
+    });
+    await d.drain(client);
+    assert.ok(injected);
+    const resumed = new ManualDelivery(options), entry = resumed.state.jobs[f.request.id];
+    assert.ok(!entry.uncertain && !entry.done && entry.retryAt > 0);
+    entry.retryAt = 0;
+    await resumed.drain(client);
+    assert.deepEqual(methods, ['sendPhoto', 'sendMessage']);
+  });
+}
+
+test('ambiguous broker rejection after successful manual preparation never retries media', async t => {
+  const f = fixture(t);
+  ready(f, [fileRecord(f)]);
+  const options = { root: f.root, dir: f.controlDir, stateDir: f.stateDir, settings: () => f.settings };
+  const d = new ManualDelivery(options), methods = [];
+  const client = { async call(method, body, opts) {
+    opts?.beforeRequest?.();
+    methods.push(method);
+    if (method === 'sendPhoto') throw Error('TELEGRAM_BROKER_REQUEST_INVALID');
+    return { message_id: 1 };
+  } };
+  await d.drain(client);
+  const resumed = new ManualDelivery(options);
+  await resumed.drain(client);
+  assert.equal(resumed.state.jobs[f.request.id].uncertain, true);
+  assert.deepEqual(methods, ['sendPhoto', 'sendMessage']);
+});
