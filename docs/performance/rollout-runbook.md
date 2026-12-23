@@ -15,6 +15,11 @@
      - `npm run test:python`（`test/python/`）
      - `npm run test:export`（`test/runtime/runtime_export.py`）
      - `./igctl preflight` 與 `./igctl config --quiet`
+     - 單獨執行 `node bench/pending-stress.mjs`，避免其他測試干擾計時。
+   - 2026-12-24 本機離線整合結果（Node 22.20.0）
+     - XPendingIndex 合成負載維持 100,000 筆待辦，8,000 批共選取 400,000 次。事件迴圈延遲 p99 為 3.47 ms，最大 111.80 ms，初次重建耗時 110.90 ms。此數據不涵蓋 NAS 或網路配送。
+     - `npm test` 涵蓋 12 項寫入失敗（開檔、部分寫入、同步、替換各注入 ENOSPC／EIO／EROFS），以及 X 恢復通知、X 與 Telegram 個人配送共 8 個檔案替換點前後的 16 項 SIGKILL 測試。重啟時隔離送達結果不明的收據。仍須另驗斷電耐久性及真實送達。
+     - 個人通知以輪詢為對照，正常監看、漏通知及監看失效後降級的順序與去重結果相同。實機 inotify、跨平台配送與後續 SQLite 遷移仍待驗收。
    - 核對 100k pending 的 event loop `p99 < 50 ms`、故障注入（crash／強制終止恢復）及適用的遷移往返測試。
 2. **基線保護與現場狀態盤點**：
    - 等現行基線觀測窗口完整結束後，才開始進入階段部署。

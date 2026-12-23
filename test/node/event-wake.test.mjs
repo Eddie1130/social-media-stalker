@@ -487,3 +487,50 @@ test('disabled watch flag (enabled=false) skips fs.watch and uses pure polling',
 });
 
 
+test('polling, watch, dropped notifications and watcher failure deliver identical ordered alerts', async t => {
+  async function replay(mode) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wake-replay-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const dir = path.join(root, 'control');
+    const stateDir = path.join(root, 'state');
+    const events = path.join(stateDir, 'telegram-events');
+    fs.mkdirSync(dir);
+    fs.mkdirSync(events, { recursive: true });
+    const { watchFn, created } = createFakeWatchFactory();
+    const wake = new DirectoryWakeSource(events, {
+      channel: 'personal', enabled: mode !== 'poll', watchFn, logFn: () => {},
+      fallbackPollMs: 5, reconcileIntervalMs: 15, debounceMs: 0,
+    });
+    t.after(() => wake.close());
+    const personal = new PersonalDelivery({
+      dir, stateDir, root, log: () => {},
+      settings: () => ({ ownerId: '100', allowedIds: ['100'], users: { 100: { targets: {} } } }),
+    });
+    const sent = [];
+    const client = { call: async (method, body, opts) => {
+      await opts?.beforeRequest?.();
+      sent.push([method, body.chat_id, body.text]);
+      return { message_id: sent.length };
+    } };
+    const badEvents = new Map();
+    for (const id of ['one', 'two', 'three', 'three']) {
+      const file = hashName(id);
+      const waiting = wake.wait(wake.epoch);
+      fs.writeFileSync(path.join(events, file), JSON.stringify({
+        version: 1, type: 'alert', id, kind: 'error', text: id, at: 1700000000000,
+      }));
+      if (mode === 'failure' && id === 'two') created[0].emit('error', Error('watch failed'));
+      if (mode !== 'silent') created[0]?.trigger('rename', file);
+      const reason = await waiting;
+      if (mode === 'watch') assert.equal(reason, 'fs');
+      if (mode === 'silent') assert.equal(reason, 'reconcile');
+      if (mode === 'poll' || (mode === 'failure' && id === 'three')) assert.equal(reason, 'poll');
+      ingestPersonalEvents(events, personal, { badEvents, logFn: () => {} });
+      await personal.drain(client);
+    }
+    return sent;
+  }
+  const baseline = await replay('poll');
+  assert.deepEqual(baseline.map(row => row[2]), ['one', 'two', 'three']);
+  for (const mode of ['watch', 'silent', 'failure']) assert.deepEqual(await replay(mode), baseline);
+});

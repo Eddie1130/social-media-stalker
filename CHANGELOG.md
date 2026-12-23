@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-24｜第一階段離線整合與故障復原測試（#30、#40、#45）
+
+- 修復狀態草稿建立巢狀快照及陣列排序時遺失後續寫入的問題，交易結束後拒絕透過保留的元素修改狀態。
+- 修正 TikTok 退避事件占滿批次、配送拋錯造成空轉，以及不確定收據漏記重試期限。X 配送拋錯也會短暫退避。
+- 新增輪詢與目錄監看配送順序比對、12 項寫入故障及 16 項程序中斷測試。CI 增加 10 萬筆 X 待辦壓測。離線結果與限制見[量測手冊](docs/performance/rollout-runbook.md)。
+
 ## 2026-12-24｜複核 #46、#47 量測程序
 
 - 分開採樣窗口，補充健康檔缺樣、PSS 採集與容器重載檢查。依實際基準腳本修正輪數、規模、RSS 和延遲統計口徑。
@@ -13,6 +19,7 @@
 
 - 匿名頁面停放後重新套用登入頁防護，下一次登入查詢先還原 Cookie。切換失敗時關閉瀏覽器，避免沿用未完成初始化的頁面。
 - 頁面與瀏覽器閒置時間從查詢收尾後起算。RSS 達門檻後以 PSS 確認，略過損壞或消失的行程資料。新增模擬身分切換、時鐘與 Linux `/proc` 測試。
+
 ## 2026-12-23｜Telegram 事件目錄 `fs.watch` 喚醒與定期對帳（#40）
 
 - **檔案事件喚醒＋定期對帳＋自動降級輪詢（`src/telegram/event-wake.mjs`、`src/telegram/event-dispatcher.mjs`、`src/telegram/telegram-delivery-worker.mjs`、`src/telegram/telegram-delivery-broker.mjs`、`src/x/x-delivery.mjs`、`src/tiktok/tiktok-delivery.mjs`、`.env.example`、`docker/compose.watch.yml`、`docs/operations/telegram.md`、`test/node/event-wake.test.mjs`）**：
