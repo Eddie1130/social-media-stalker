@@ -377,3 +377,18 @@ class SQLiteRecoveryTests(unittest.TestCase):
             self.assertEqual(f.records()[0]['retryAt'],0)
             self.assertEqual(before['retryAt'],0)
         finally:coordinator.close(f.settings)
+
+    def test_sqlite_uses_truncate_normal_and_readable_nosync_heartbeat(self):
+        import stat
+        from unittest.mock import patch
+        import catalog_worker
+        f = self.f
+        self.assertEqual(f.catalog.db.execute('PRAGMA journal_mode').fetchone()[0].lower(), 'truncate')
+        self.assertEqual(f.catalog.db.execute('PRAGMA synchronous').fetchone()[0], 1)
+        with patch('catalog_worker.atomic', wraps=catalog_worker.atomic) as write:
+            f.catalog.heartbeat()
+        self.assertEqual(len(write.call_args_list), 1)
+        self.assertIs(write.call_args_list[0].kwargs.get('sync'), False)
+        self.assertEqual(write.call_args_list[0].kwargs.get('mode'), 0o644)
+        mode = stat.S_IMODE((f.catalog.folder / 'health.json').stat().st_mode)
+        self.assertEqual(mode, 0o644)

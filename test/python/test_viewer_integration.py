@@ -206,6 +206,31 @@ class ViewerIntegrationTest(unittest.TestCase):
         _, body = self.response(conn, "/api/status", status=503)
         self.assertEqual(json.loads(body), {"error": "VIEWER_DISABLED"})
 
+    def test_refresh_skips_background_scans_while_viewer_disabled(self):
+        env = {**self.env, "ARCHIVE_VIEWER_CONTROL_GATE": "1", "ARCHIVE_VIEWER_INDEX_INTERVAL_SECONDS": "1"}
+        server = build_server(env, ("127.0.0.1", 0))
+        self.addCleanup(server.server_close)
+        calls = []
+        original_refresh = server.index.refresh
+
+        def tracked_refresh():
+            calls.append(1)
+            return original_refresh()
+
+        server.index.refresh = tracked_refresh
+        waits = []
+
+        def fake_wait(timeout):
+            waits.append(timeout)
+            if len(waits) >= 3:
+                server._stop_index.set()
+            return server._stop_index.is_set()
+
+        server._stop_index.wait = fake_wait
+        server._refresh()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(waits), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

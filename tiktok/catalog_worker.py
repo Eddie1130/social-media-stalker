@@ -454,6 +454,9 @@ class Catalog:
             raise RuntimeError("TIKTOK_CATALOG_HISTORY_MISSING")
         self.db = sqlite3.connect(file, timeout=sqlite_timeout)
         self.db.execute(f"PRAGMA busy_timeout={int(sqlite_timeout * 1000)}")
+        self.db.execute("PRAGMA journal_mode=TRUNCATE")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute("PRAGMA temp_store=MEMORY")
         os.chmod(file, 0o600)
         self.db.executescript(
             """
@@ -1354,12 +1357,14 @@ class Catalog:
                     "storageBlocked": getattr(self, "storage_blocked", False),
                     "performance": metrics_snapshot(),
                 },
+                sync=False,
+                mode=0o644,
             )
 
     def mark_stopped(self):
         with self._health_lock:
             self._health_stopped = True
-            atomic(self.folder / "health.json", {"at": self.clock(), "phase": "stopped"})
+            atomic(self.folder / "health.json", {"at": self.clock(), "phase": "stopped"}, sync=False, mode=0o644)
 
     def manual_requests(self, settings):
         from urllib.parse import urlparse, urljoin, parse_qs

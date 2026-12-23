@@ -111,7 +111,8 @@ class ExportTest(unittest.TestCase):
         names = [call.args[0].name for call in write.call_args_list]
         self.assertEqual(names.count("state.json"), 0)
         self.assertEqual(names.count("reports.json"), 0)
-        self.assertEqual(names.count("health.json"), 4)
+        self.assertEqual(names.count("health.json"), 2)
+        self.assertTrue(all(call.kwargs.get("sync") is False for call in write.call_args_list if call.args[0].name == "health.json"))
 
     def test_changed_state_is_durable_immediately_and_reports_are_independent(self):
         with patch("export_service.server.atomic", wraps=atomic) as write:
@@ -143,7 +144,7 @@ class ExportTest(unittest.TestCase):
 
     def test_failed_heartbeat_is_retried_before_next_interval(self):
         self.service.tick()
-        self.now += 15
+        self.now += 30
         with patch("export_service.server.atomic", side_effect=OSError("disk failure")):
             with self.assertRaises(OSError):
                 self.service.tick()

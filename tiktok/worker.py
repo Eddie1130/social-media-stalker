@@ -127,14 +127,15 @@ def needs_attention(error):
     )
 
 
-def atomic(file, value):
+def atomic(file, value, *, sync=True, mode=0o600):
     file.parent.mkdir(parents=True, exist_ok=True)
     tmp = file.with_name(file.name + '.' + str(threading.get_ident()) + '.tmp')
     with tmp.open('w', encoding='utf-8') as out:
-        os.chmod(tmp, 0o600)
+        os.chmod(tmp, mode)
         json.dump(value, out)
         out.flush()
-        os.fsync(out.fileno())
+        if sync:
+            os.fsync(out.fileno())
     tmp.replace(file)
 
 
@@ -648,7 +649,7 @@ def main():
             with STATUS_LOCK:
                 for name in stale:
                     STATUS.pop(name, None)
-                atomic(STATE / 'health.json', {'at': int(time.time() * 1000), 'targets': dict(STATUS), 'active': sum(t.is_alive() for t in active.values())})
+                atomic(STATE / 'health.json', {'at': int(time.time() * 1000), 'targets': dict(STATUS), 'active': sum(t.is_alive() for t in active.values())}, sync=False)
             STOP.wait(5)
     finally:
         STOP.set()
@@ -661,7 +662,7 @@ def main():
         processor.join(timeout=30)
         with STATUS_LOCK:
             snapshot = dict(STATUS)
-        atomic(STATE / 'health.json', {'at': int(time.time() * 1000), 'phase': 'stopped', 'targets': snapshot})
+        atomic(STATE / 'health.json', {'at': int(time.time() * 1000), 'phase': 'stopped', 'targets': snapshot}, sync=False)
 
 
 if __name__ == '__main__':

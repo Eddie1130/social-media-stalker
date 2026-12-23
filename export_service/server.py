@@ -25,7 +25,7 @@ RETENTION = 7 * TTL
 RESERVE = 1024**3
 ACTIVE = {"queued", "building"}
 TERMINAL = {"expired", "cancelled", "failed"}
-HEARTBEAT_INTERVAL = 15
+HEARTBEAT_INTERVAL = 30
 PROGRESS_INTERVAL = 10
 MAX_RANGE_HEADER = 128
 REQUEST_TIMEOUT = 30
@@ -40,14 +40,16 @@ def fsync_dir(directory):
         os.close(fd)
 
 
-def atomic(file, value):
+def atomic(file, value, *, sync=True):
     temporary = file.with_name(file.name + ".tmp")
     with open(temporary, "w", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
         json.dump(value, stream, ensure_ascii=False)
         stream.flush()
-        os.fsync(stream.fileno())
+        if sync:
+            os.fsync(stream.fileno())
     os.replace(temporary, file)
-    fsync_dir(file.parent)
+    if sync:
+        fsync_dir(file.parent)
 
 
 def byte_range(value, size):
@@ -348,7 +350,7 @@ class ExportService:
                     self.worker.start()
         now = self.clock()
         if self._last_heartbeat is None or now < self._last_heartbeat or now - self._last_heartbeat >= HEARTBEAT_INTERVAL:
-            atomic(self.dir / "health.json", {"at": int(now * 1000)})
+            atomic(self.dir / "health.json", {"at": int(now * 1000)}, sync=False)
             self._last_heartbeat = now
 
     def build(self, job):
