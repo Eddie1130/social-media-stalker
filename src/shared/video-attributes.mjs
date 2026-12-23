@@ -27,49 +27,58 @@ function lruSet(cache, key, value, limit) {
 }
 
 async function fileIdentity(resolved) {
-  try {
-    const stat = await fs.promises.stat(resolved, { bigint: true });
-    if (!stat.isFile() || !stat.ino) return null;
-    await fs.promises.access(resolved, fs.constants.R_OK);
-    return [stat.dev, stat.ino, stat.size, stat.mtimeNs].join(':');
-  } catch {
-    return null;
+  await fs.promises.access(resolved, fs.constants.R_OK);
+  const stat = await fs.promises.stat(resolved, { bigint: true });
+  if (!stat.isFile()) throw Object.assign(new Error(), { code: 'INVALID_MEDIA' });
+  return stat.ino ? [stat.dev, stat.ino, stat.size, stat.mtimeNs].join(':') : null;
+}
+
+async function produceMedia(resolved, identity, produce, cache, key, limit) {
+  const result = await produce();
+  if (result.value && key) {
+    // Only the producer can validate the path opened by the external tool.
+    if (await fileIdentity(resolved) !== identity) {
+      return { error: { timedOut: false, reason: 'MEDIA_CHANGED' } };
+    }
+    lruSet(cache, key, result.value, limit);
   }
+  return result;
 }
 
 // Share only matching timeout budgets. Failures are reported to each caller and never cached.
 async function cachedMedia(resolved, variant, timeoutMs, onError, produce) {
   const started = Date.now();
-  const identity = await fileIdentity(resolved);
-  const key = identity && identity + ':' + variant;
-  const flight = key && key + ':' + timeoutMs;
-  const preview = variant !== 'probe';
-  const cache = preview ? previewCache : probeCache;
-  const copy = value => preview ? Buffer.from(value) : { ...value };
-  const cached = key && lruGet(cache, key);
-  if (cached) return copy(cached);
-
-  let task = flight && pending.get(flight);
-  if (!task) {
-    task = produce();
-    if (flight) pending.set(flight, task);
-  }
+  let failure;
   try {
-    const { value, error } = await task;
-    if (value) {
-      // A waiting hard link can be replaced independently of the probed path.
-      if (key && await fileIdentity(resolved) !== identity) {
-        onError?.({ timedOut: false, reason: 'MEDIA_CHANGED', elapsedMs: Date.now() - started });
-        return null;
-      }
-      if (key) lruSet(cache, key, value, preview ? PREVIEW_LIMIT : PROBE_LIMIT);
-      return copy(value);
+    const identity = await fileIdentity(resolved);
+    const key = identity && identity + ':' + variant;
+    const flight = key && key + ':' + timeoutMs;
+    const preview = variant !== 'probe';
+    const cache = preview ? previewCache : probeCache;
+    const copy = value => preview ? Buffer.from(value) : { ...value };
+    const cached = key && lruGet(cache, key);
+    if (cached) return copy(cached);
+
+    let task = flight && pending.get(flight);
+    const waiting = Boolean(task);
+    if (!task) {
+      task = produceMedia(resolved, identity, produce, cache, key, preview ? PREVIEW_LIMIT : PROBE_LIMIT);
+      if (flight) pending.set(flight, task);
     }
-    onError?.({ ...error, elapsedMs: Date.now() - started });
-    return null;
-  } finally {
-    if (flight && pending.get(flight) === task) pending.delete(flight);
+    try {
+      const { value, error } = await task;
+      if (!value) failure = error;
+      else if (waiting && await fileIdentity(resolved) !== identity) {
+        failure = { timedOut: false, reason: 'MEDIA_CHANGED' };
+      } else return copy(value);
+    } finally {
+      if (!waiting && flight) pending.delete(flight);
+    }
+  } catch (error) {
+    failure = mediaToolError(error);
   }
+  onError?.({ ...failure, elapsedMs: Date.now() - started });
+  return null;
 }
 
 function mediaToolError(error) {

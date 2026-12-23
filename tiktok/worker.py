@@ -17,6 +17,7 @@ import time
 import traceback
 from datetime import datetime
 from types import SimpleNamespace
+from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
 STATE = Path(os.getenv('IG_STATE_DIR', '/app/state')) / 'tiktok'
@@ -207,33 +208,43 @@ def cleanup_recording_start(job):
 
 _durations = OrderedDict()
 _duration_lock = threading.Lock()
+_probe_locks = WeakValueDictionary()
 
 
 def _media_identity(file):
+    if not os.access(file, os.R_OK):
+        raise PermissionError('TIKTOK_MEDIA_UNREADABLE')
     info = file.stat()
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
 def video_duration(file):
-    # Both the LIVE processor and catalog splitter already serialize split jobs.
+    key = _media_identity(file)
+    # Only callers probing the same inode version wait for one another.
+    # The weak entry expires when the last caller releases its reference.
     with _duration_lock:
-        key = _media_identity(file)
-        if key in _durations and os.access(file, os.R_OK):
-            _durations.move_to_end(key)
-            return _durations[key]
+        probe_lock = _probe_locks.setdefault(key, threading.Lock())
+    with probe_lock:
+        if _media_identity(file) != key:
+            raise RuntimeError('TIKTOK_MEDIA_CHANGED')
+        with _duration_lock:
+            if key in _durations:
+                _durations.move_to_end(key)
+                return _durations[key]
         duration = float(subprocess.check_output(
             ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
              '-of', 'csv=p=0', str(file)],
             stderr=subprocess.DEVNULL, timeout=60,
         ))
-        if not math.isfinite(duration) or duration < 0:
+        if not math.isfinite(duration) or duration <= 0:
             raise ValueError('TIKTOK_INVALID_DURATION')
         if _media_identity(file) != key:
             raise RuntimeError('TIKTOK_MEDIA_CHANGED')
         if key[1]:
-            _durations[key] = duration
-            if len(_durations) > 256:
-                _durations.popitem(last=False)
+            with _duration_lock:
+                _durations[key] = duration
+                if len(_durations) > 256:
+                    _durations.popitem(last=False)
         return duration
 
 
