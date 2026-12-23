@@ -4,9 +4,11 @@
 
 - **寫前界線與持久化合併提交（`src/x/x-watch.mjs`、`src/telegram/telegram-delivery.mjs`）**：
   - 引入 `markDirty()`／`flushDirty()` 與 `persist({ barrier })`：所有外部可見副作用（發送 Telegram 通知、寫入 `inflight`／`seen`、刪除 pending payload）維持嚴格 write-ahead barrier，將無外部副作用的清理與內部排程時間戳合併至週期尾端單次落盤。
-- **統一 Telegram TikTok 事件分派器（`src/telegram/event-dispatcher.mjs`、`src/tiktok/tiktok-delivery.mjs`、`src/telegram/telegram-delivery-worker.mjs`、`src/telegram/telegram-control.mjs`、`docker/compose.watch.yml`、`.env.example`）**：
+- **統一 Telegram TikTok 事件分派器（`src/telegram/event-dispatcher.mjs`、`src/tiktok/tiktok-delivery.mjs`、`src/telegram/telegram-delivery-worker.mjs`、`src/telegram/telegram-control.mjs`、`docker/compose.watch.yml`、`.env.example`、`docs/operations/telegram.md`）**：
   - 新增 `TikTokEventDispatcher`（由 `TELEGRAM_DISPATCHER=lanes|unified` 控制，預設 `lanes`），以單次目錄掃描與 `(size, mtimeMs)` 快取將事件分派至 4 條獨立 lane 佇列，避免重複讀取與解析，同時維持大檔影片不阻塞 Story／通知與 malformed backoff。
   - `telegram-control.mjs` 改以 `SettingsStore.version` 偵測設定異動，省去每次交易兩次全量 `JSON.stringify`。
+- **NAS 24 小時優化前效能基線報告（`docs/performance/baseline-2026-12.md`、`docs/README.md`）**：
+  - 完成 DS224+ 25.45 小時（1,417 筆）唯讀匿名基線採樣與分析，確認 Chromium 容器群（`tiktok-catalog` + `ig-watch` + `resolver`）佔用 ~1.60 GiB RAM 與主要 CPU／磁碟寫入，據此確立 T14／T15／#50 為最高優先、Rust 重寫（#49）目前維持 No-Go。
 - **X Worker O(n) 排序消除與事件驅動排程（`src/x/x-watch.mjs`、`src/x/x-pending-index.mjs`、`src/x/x-scheduler.mjs`、`docker/compose.x.yml`、`.env.example`、`docs/operations/x.md`）**：
   - 以單趟 `findEarliestHistory()` 與 `topHistoryJobs(50)` 取代 `hasRunnableHistory`、`startNextHistory` 與 `health()` 的全量歷史排序。
   - 新增 `X_EVENT_DRIVEN=0|1`（預設 `0`）事件驅動排程與可中斷睡眠，有待處理任務時立即續跑（仍受 15 秒預算與 `archive-pressure` 並行上限節流，不提高外部 API 頻率），無工作時依最早到期排程睡眠（上限 60 秒）。
