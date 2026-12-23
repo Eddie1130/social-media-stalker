@@ -33,7 +33,10 @@
      ```
    - 按[部署矩陣](../../AGENTS.md)執行 `./igctl preflight` 與 `./igctl config --quiet`，**只套用該階段受影響服務**，並核對容器實際載入的程式版本（bind mount 程式須確認程序已重新載入）。
    - 保留所有既有安全與架構不變量：登入狀態、匿名／登入雙 Context 隔離、IG 唯讀 guard、Telegram 白名單、`DeliveryBroker` 子程序隔離、VPN 與 `.catalog-owner.lock` 鎖。
-   - **`tiktok-catalog` 必須連同 `tiktok-vpn` 管理**，禁止 `./igctl up --no-deps tiktok-catalog`。若 `tiktok-vpn` 需重建，先停止本階段並依矩陣一次處理全部共用服務（`./igctl up -d --no-build tiktok-vpn tiktok-watch tiktok-catalog x-watch`）。
+   - **共享 `tiktok-vpn` network namespace 的服務（`tiktok-browser-resolver`、`tiktok-watch`、`tiktok-catalog`、`x-watch` 與手動 profile `tiktok-login`）皆須連同 `tiktok-vpn` 管理**，禁止對其中任一服務執行 `./igctl up --no-deps`。若 `tiktok-vpn` 需重建，先停止本階段、確認無 LIVE 錄影／上傳與 `tiktok-login` 執行，再依序一併重建全部共享常駐服務（避免 `tiktok-browser-resolver` 殘留於舊 VPN namespace 而失效）：
+     ```bash
+     ./igctl up -d --no-build tiktok-vpn tiktok-browser-resolver tiktok-watch tiktok-catalog x-watch
+     ```
 
 ---
 
@@ -43,12 +46,13 @@
 
 1. **唯讀匿名系統與容器採樣**（詳見 [NAS 效能架構、I/O 調校與量測](nas-tuning.md)）：
    ```bash
-   # 24h 容器與全系統唯讀採樣（每 60 秒一筆，共 1,440 筆）
-   python3 scripts/collect-nas-performance.py --interval 60 --samples 1440 --docker --system --output <after-window-stage-X.jsonl>
+   # 24h 容器與全系統唯讀採樣（於 NAS 專案根目錄執行，須帶 --root "$PWD" 以覆蓋預設 /app；每 60 秒一筆，共 1,440 筆）
+   python3 scripts/collect-nas-performance.py --root "$PWD" --interval 60 --samples 1440 --docker --system --output <after-window-stage-X.jsonl>
 
-   # 必要時補做短時磁碟與程序 I/O 剖析（唯讀，不干擾服務）
-   python3 scripts/measure-nas-io.py --duration <seconds>
+   # 必要時補做短時磁碟與程序 I/O 剖析（唯讀、需 root 讀取 /proc 與 Docker metadata；依 --interval 秒數與 --samples 次數控制時長，預設 10s × 6）
+   sudo python3 scripts/measure-nas-io.py --interval 10 --samples 60
    ```
+   > **權限與路徑備註**：`collect-nas-performance.py` 預設 `--root /app`（容器內路徑），於 NAS 主機執行時必須指定 `--root "$PWD"`（指向含 `data/watch` 與 `data/control` 的專案目錄）；若主機一般帳號讀取健康檔遇 `readError` 且僅需服務健康摘要，可改採 [nas-tuning.md](nas-tuning.md) §4.2 的無網路唯讀容器掛載方式（傳入 `--root /`）。`measure-nas-io.py` 不支援 `--duration`，僅透過 `--interval` 與 `--samples`（均須 `≥ 1`）控制總採樣區間。
 2. **業務健康指標核對（不可只看 Docker `healthy`）**：
    - 各串流 `lastSuccess` 是否按既定排程推進（IG、X、TikTok LIVE／Catalog、Telegram、Export／Viewer）。
    - 錯誤分類與計數（`catalog_errors`、`error-monitor`、無新增未知錯誤或 `parse_contract` 暴增）。
@@ -119,7 +123,7 @@
 1. 核對第 1 節記錄的前版 SHA、映像 ID／digest 與本機回退 tag（`<service-image>:pre-stage-<X>-<YYYYMMDD>`）。
 2. 若涉及映像回退，確認回退 tag 指向正確的 Image ID，並還原該服務的映像參照（例如重新 tag 回部署目標名或以 Compose 指定前版映像）。
 3. 若涉及 bind mount 程式碼（`src/`、`export_service/`），以乾淨安全的方式切換至記錄的相容前版 commit（不破壞未追蹤資料與既有本機設定），確認程式碼與映像版本匹配。
-4. 確認無 LIVE 錄影／上傳，執行 `./igctl preflight && ./igctl config --quiet` 後套用受影響服務（涉及 `tiktok-catalog` 時不可使用 `--no-deps`，詳見第 1 節）。
+4. 確認無 LIVE 錄影／上傳，執行 `./igctl preflight && ./igctl config --quiet` 後套用受影響服務（涉及任一共享 `tiktok-vpn` namespace 之服務皆不可使用 `--no-deps`；若重建 `tiktok-vpn`，須連同 `tiktok-browser-resolver`、`tiktok-watch`、`tiktok-catalog`、`x-watch` 一併重建，詳見第 1 節）。
 5. 核對執行中容器的 Image ID、程式雜湊與生效開關。
 
 ### 5.3 路徑三：SQLite → JSON 狀態匯出與降級（待 #36–#38 提供並驗證工具）

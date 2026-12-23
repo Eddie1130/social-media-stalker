@@ -69,7 +69,9 @@
 | `x-watch-1` | 0.01 / 20.89 / 44.74 | `TBD` | 150.7 / 164.4 / 227.7 | `TBD` | `TBD` | `TBD` |
 | `social-media-stalker-watchdog-1` | 0.00 / 0.58 / 6.33 | `TBD` | 77.4 / 82.5 / 89.6 | `TBD` | `TBD` | `TBD` |
 | `tiktok-watch-1` | 0.01 / 3.41 / 17.62 | `TBD` | 70.1 / 77.2 / 83.3 | `TBD` | `TBD` | `N/A (Python)` |
+| `tiktok-vpn-1` | 0.88 / 5.37 / 13.22 | `TBD` | 46.2 / 48.3 / 61.2 | `TBD` | `TBD` | `N/A (Gluetun)` |
 | `tiktok-browser-resolver-1` | 0.01 / 17.32 / 64.65 | `TBD` | 39.0 / 42.8 / 55.1 | `TBD` | `TBD` | `N/A (Python)` |
+| `archive-tunnel-1` | 0.27 / 0.41 / 2.50 | `TBD` | 20.8 / 23.6 / 26.6 | `TBD` | `TBD` | `N/A (cloudflared)` |
 | `archive-export-1` | 0.06 / 0.80 / 16.71 | `TBD` | 14.8 / 19.7 / 27.4 | `TBD` | `TBD` | `N/A (Python)` |
 | `telegram-bot-api-1` | 1.01 / 1.83 / 2.68 | `TBD` | 9.5 / 15.7 / 22.2 | `TBD` | `TBD` | `N/A (C++)` |
 
