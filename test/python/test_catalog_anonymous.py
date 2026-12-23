@@ -59,6 +59,54 @@ class AnonymousPostsTests(unittest.TestCase):
             self.assertEqual(fetch.call_args.args[0]["cookies"], {"sessionid": "private"})
             self.assertEqual(factory.call_count, 1)
 
+    def test_idle_anonymous_park_prepares_login_before_same_target_story(self):
+        browser = RegularBrowserTransport.__new__(RegularBrowserTransport)
+        browser.anonymous = True
+        browser.authenticated_context = auth = Mock()
+        browser.context = browser.anonymous_context = anon = Mock()
+        auth.pages = []
+        browser.page = Mock()
+        browser.lifecycle = Mock()
+        browser.memory_rss_mb = Mock(return_value=None)
+        events = []
+        browser.guard_workers = Mock(side_effect=lambda: events.append(("guard", browser.context)))
+        browser.restore_cookies = Mock(side_effect=lambda *_: events.append(("restore", browser.context)))
+        browser.navigate = Mock(side_effect=lambda _: events.append(("navigate", browser.context)))
+        with patch.dict(os.environ, {
+            "TIKTOK_CATALOG_PAGE_IDLE_SECONDS": "0",
+            "TIKTOK_CATALOG_EPHEMERAL_ANONYMOUS_CONTEXT": "1",
+            "TIKTOK_CATALOG_ANONYMOUS_POSTS": "1",
+        }), patch("catalog_regular_browser.RegularBrowserTransport", return_value=browser), patch(
+            "catalog_worker.cookies", return_value={"sessionid": "fixture"}
+        ) as source, patch("catalog_provider.fetch_page", return_value={"items": []}):
+            session = SessionProvider()
+            session("alice", "post")
+            session.idle()
+            session.idle()
+            anon.close.assert_called_once()
+            source.assert_not_called()
+            session("alice", "story")
+            session("alice", "story")
+            self.assertEqual(events, [("guard", auth), ("restore", auth), ("navigate", auth)])
+            anon.add_cookies.assert_not_called()
+
+    def test_partial_identity_switch_discards_live_page_before_reuse(self):
+        old, fresh = Mock(), Mock()
+        old.page.is_closed.return_value = False
+        old.select_anonymous.side_effect = RuntimeError("guard failed")
+        with patch("catalog_regular_browser.RegularBrowserTransport", side_effect=[old, fresh]), patch(
+            "catalog_worker.cookies", return_value={}
+        ), patch("catalog_provider.fetch_page", return_value={"items": []}) as fetch:
+            session = SessionProvider()
+            session._query("alice", "post")
+            with self.assertRaisesRegex(RuntimeError, "guard failed"):
+                session._query("alice", "story")
+            old.close.assert_called_once()
+            self.assertIsNone(session.browser)
+            session._query("alice", "story")
+            self.assertEqual(fetch.call_count, 2)
+            self.assertIs(fetch.call_args.args[1], fresh)
+
     def test_opt_out_keeps_authenticated_posts(self):
         session = SessionProvider()
         with patch.dict(os.environ, {"TIKTOK_CATALOG_ANONYMOUS_POSTS": "0"}), patch(

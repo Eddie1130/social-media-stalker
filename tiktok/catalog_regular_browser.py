@@ -185,24 +185,27 @@ class RegularBrowserTransport(BrowserTransport):
             cdp.send("Network.enable")
         cdp.send("Network.setBypassServiceWorker", {"bypass": True})
 
+    def _leave_ephemeral_context(self):
+        old_lifecycle = getattr(self, "lifecycle", None)
+        self.lifecycle = None
+        if old_lifecycle is not None:
+            with suppress(Exception):
+                old_lifecycle.detach()
+        self.page = None
+        self._discard_anonymous_context()
+        self.context = self.authenticated_context
+        self.anonymous = False
+        self.prepare_reader_page()
+        self.lifecycle = self.context.new_cdp_session(self.page)
+        self.guard_workers()
+
     def select_anonymous(self, anonymous):
         """Switch identities without restarting Chromium or copying authentication."""
         if self.anonymous == anonymous:
             return False
         ephemeral = self._ephemeral_anonymous()
         if not anonymous and ephemeral and self.anonymous_context is not None:
-            old_lifecycle = getattr(self, "lifecycle", None)
-            self.lifecycle = None
-            if old_lifecycle is not None:
-                with suppress(Exception):
-                    old_lifecycle.detach()
-            self.page = None
-            self._discard_anonymous_context()
-            self.context = self.authenticated_context
-            self.anonymous = False
-            self.prepare_reader_page()
-            self.lifecycle = self.context.new_cdp_session(self.page)
-            self.guard_workers()
+            self._leave_ephemeral_context()
             return True
         self.park()
         if anonymous and self.anonymous_context is None:
@@ -308,27 +311,21 @@ class RegularBrowserTransport(BrowserTransport):
 
     def park(self):
         """Release the TikTok renderer between scheduler ticks, retaining login."""
-        old_lifecycle = getattr(self, "lifecycle", None)
-        self.lifecycle = None
-        if old_lifecycle is not None:
-            with suppress(Exception):
-                old_lifecycle.detach()
         if (
             getattr(self, "anonymous", False)
             and self._ephemeral_anonymous()
             and getattr(self, "anonymous_context", None) is not None
             and getattr(self, "authenticated_context", None) is not None
         ):
-            self.page = None
-            self._discard_anonymous_context()
-            self.context = self.authenticated_context
-            self.anonymous = False
-            self.prepare_reader_page()
-            self.lifecycle = self.context.new_cdp_session(self.page)
-            self._enable_network_bypass(self.lifecycle)
+            self._leave_ephemeral_context()
             self.profile_url = "about:blank"
             self.navigation = None
             return
+        old_lifecycle = getattr(self, "lifecycle", None)
+        self.lifecycle = None
+        if old_lifecycle is not None:
+            with suppress(Exception):
+                old_lifecycle.detach()
         old_page = self.page
         # Allow exactly this replacement through the popup guard.
         self.page = None
@@ -342,39 +339,63 @@ class RegularBrowserTransport(BrowserTransport):
         self.profile_url = "about:blank"
         self.navigation = None
 
-    def memory_rss_mb(self):
-        """Return total VmRSS (MiB) of Chromium process group and Xvfb on Linux, or None."""
+    def _memory_processes(self, proc_root):
         chrome = getattr(self, "chrome", None)
         if not chrome or chrome.poll() is not None:
-            return None
-        proc_root = Path("/proc")
-        if not proc_root.is_dir():
-            return None
-        target_pgid = chrome.pid
+            return
         display_pid = getattr(getattr(self, "display", None), "pid", None)
+        try:
+            entries = list(proc_root.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            if not entry.name.isdecimal():
+                continue
+            if entry.name == str(display_pid):
+                yield entry
+                continue
+            try:
+                # comm can contain spaces and closing parentheses.
+                _, sep, tail = (entry / "stat").read_bytes().rpartition(b") ")
+                fields = tail.split()
+                if sep and len(fields) >= 3 and int(fields[2]) == chrome.pid:
+                    yield entry
+            except (OSError, ValueError):
+                continue
+
+    def memory_rss_mb(self, proc_root=Path("/proc")):
+        return self._memory_mb(proc_root, "status", b"VmRSS:")
+
+    def memory_pss_mb(self, proc_root=Path("/proc")):
+        # Full smaps on older kernels is expensive. Never cache a positive
+        # decision across queries or fall back to double-counted RSS.
+        now = time.monotonic()
+        if now < getattr(self, "_next_pss_at", 0):
+            return None
+        self._next_pss_at = now + 30
+        return self._memory_mb(proc_root, "smaps_rollup", b"Pss:")
+
+    def _memory_mb(self, proc_root, filename, key):
         total_kb = 0
         matched = False
-        for entry in proc_root.iterdir():
-            if not entry.name.isdigit():
-                continue
-            pid = int(entry.name)
+        for entry in self._memory_processes(proc_root):
             try:
-                if pid != display_pid:
-                    stat_text = (entry / "stat").read_text()
-                    fields = stat_text[stat_text.rfind(")") + 2 :].split()
-                    if int(fields[2]) != target_pgid:
+                try:
+                    stream = (entry / filename).open("rb")
+                except FileNotFoundError:
+                    if filename != "smaps_rollup":
                         continue
-                status_text = (entry / "status").read_text()
-            except OSError:
+                    stream = (entry / "smaps").open("rb")
+                with stream:
+                    for line in stream:
+                        if line.startswith(key):
+                            parts = line.split()
+                            if len(parts) == 3 and parts[1].isdigit() and parts[2] == b"kB":
+                                total_kb += int(parts[1])
+                                matched = True
+            except (OSError, ValueError):
                 continue
-            for line in status_text.splitlines():
-                if line.startswith("VmRSS:"):
-                    parts = line.split()
-                    if len(parts) >= 2 and parts[1].isdigit():
-                        total_kb += int(parts[1])
-                        matched = True
-                    break
-        return round(total_kb / 1024.0, 1) if matched else None
+        return total_kb / 1024 if matched else None
 
     def close(self):
         lifecycle = getattr(self, "lifecycle", None)

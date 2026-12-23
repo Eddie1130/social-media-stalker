@@ -378,7 +378,7 @@ class CatalogTests(unittest.TestCase):
         with patch("catalog_regular_browser.RegularBrowserTransport", side_effect=[old, replacement]) as launch, patch(
             "catalog_worker.cookies", return_value={}
         ), patch("catalog_provider.fetch_page", return_value={"items": []}), patch(
-            "catalog_worker.time.monotonic", side_effect=[10, 20, 3610, 3610]
+            "catalog_worker.time.monotonic", side_effect=[10, 11, 20, 21, 3610, 3610, 3611]
         ), patch.dict("os.environ", {"TIKTOK_CATALOG_BROWSER_MAX_AGE_SECONDS": "3600"}):
             session = SessionProvider()
             session("alice", "post")
@@ -474,9 +474,93 @@ class CatalogTests(unittest.TestCase):
             self.assertIs(session.browser, second)
             session.close()
 
+    def test_long_reused_query_starts_both_idle_windows_after_completion(self):
+        browser = Mock()
+        browser.select_anonymous.return_value = False
+        clock = [0]
+
+        def fetch(*_):
+            clock[0] += 200
+            return {"items": []}
+
+        with patch("catalog_regular_browser.RegularBrowserTransport", return_value=browser), patch(
+            "catalog_worker.cookies", return_value={}
+        ), patch("catalog_provider.fetch_page", side_effect=fetch), patch(
+            "catalog_worker.time.monotonic", side_effect=lambda: clock[0]
+        ), patch.dict("os.environ", {
+            "TIKTOK_CATALOG_PAGE_IDLE_SECONDS": "30", "CHROMIUM_IDLE_RELEASE_SECONDS": "180",
+            "TIKTOK_CATALOG_BROWSER_MAX_AGE_SECONDS": "0",
+        }):
+            session = SessionProvider()
+            for _ in range(2):
+                session("alice", "story")
+                clock[0] += 29
+                session.idle()
+                browser.park.assert_not_called()
+                browser.close.assert_not_called()
+            clock[0] += 1
+            session.idle()
+            browser.park.assert_called_once()
+            clock[0] += 149
+            session.idle()
+            browser.close.assert_not_called()
+            clock[0] += 1
+            session.idle()
+            browser.close.assert_called_once()
+
+    def test_proc_group_rss_and_pss_ignore_partial_and_unrelated_processes(self):
+        browser = RegularBrowserTransport.__new__(RegularBrowserTransport)
+        browser.chrome = Mock(pid=100)
+        browser.chrome.poll.return_value = None
+        browser.display = Mock(pid=200)
+        with tempfile.TemporaryDirectory() as tmp, patch("catalog_regular_browser.time.monotonic") as clock:
+            root = Path(tmp)
+
+            def process(pid, stat, rss):
+                entry = root / str(pid)
+                entry.mkdir()
+                (entry / "stat").write_text(f"{pid} (chrome ) worker) {stat}")
+                (entry / "status").write_text(f"VmRSS: {rss * 1024} kB\n")
+                return entry
+
+            chrome = process(100, "S 1 100 100", 400)
+            renderer = process(101, "R 100 100 100", 400)
+            display = process(200, "S 1 1 1", 32)
+            process(102, "S 1", 500)
+            process(103, "R 1 invalid", 500)
+            process(104, "S 1 999 999", 500)
+            process(105, "S 1 100 100", 500).joinpath("status").unlink()
+            chrome.joinpath("smaps_rollup").write_text("Pss: 204800 kB\nPss_Anon: 102400 kB\n")
+            renderer.joinpath("smaps").write_text("Pss: 51200 kB\nPss: 51200 kB\n")
+            display.joinpath("smaps_rollup").write_text("Pss: 16384 kB\n")
+            self.assertEqual(browser.memory_rss_mb(root), 832)
+            clock.return_value = 10
+            self.assertEqual(browser.memory_pss_mb(root), 316)
+            clock.return_value = 39
+            self.assertIsNone(browser.memory_pss_mb(root))
+            clock.return_value = 40
+            self.assertEqual(browser.memory_pss_mb(root), 316)
+            self.assertIsNone(browser.memory_rss_mb(root / "missing"))
+            browser.chrome.poll.return_value = 0
+            self.assertIsNone(browser.memory_rss_mb(root))
+
+    def test_shared_rss_or_unavailable_pss_does_not_restart_browser(self):
+        session = SessionProvider()
+        session.max_rss_mb = 768
+        browser = session.browser = Mock()
+        browser.memory_rss_mb.side_effect = [767, 832, 832]
+        browser.memory_pss_mb.side_effect = [316, None]
+        session.idle()
+        browser.memory_pss_mb.assert_not_called()
+        session.idle()
+        session.idle()
+        self.assertEqual(browser.memory_pss_mb.call_count, 2)
+        browser.close.assert_not_called()
+
     def test_rss_limit_recycles_browser_at_safe_point(self):
         heavy, fresh = Mock(), Mock()
         heavy.memory_rss_mb.return_value = 900.0
+        heavy.memory_pss_mb.return_value = 768.0
         fresh.memory_rss_mb.return_value = 200.0
         with patch("catalog_regular_browser.RegularBrowserTransport", side_effect=[heavy, fresh]) as launch, patch(
             "catalog_worker.cookies", return_value={}

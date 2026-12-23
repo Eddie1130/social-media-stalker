@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-23｜TikTok Catalog 瀏覽器回收與身分切換（#42）
+
+- 匿名頁面停放後重新套用登入頁防護，下一次登入查詢先還原 Cookie。切換失敗時關閉瀏覽器，避免沿用未完成初始化的頁面。
+- 頁面與瀏覽器閒置時間從查詢收尾後起算。RSS 達門檻後以 PSS 確認，略過損壞或消失的行程資料。新增模擬身分切換、時鐘與 Linux `/proc` 測試。
+
 ## 2026-12-23｜修正 Archive Viewer 唯讀容器建立頭像覆蓋索引時觸發 SQLite `disk I/O error`
 
 - **頭像 SQLite 改用記憶體暫存排序並補齊失敗連線清理（`viewer/avatar_store.py`、`test/python/test_viewer_avatar_store.py`）**：

@@ -59,12 +59,14 @@
    - `catalog_browser_worker.py` 的 `serve(..., idle_seconds=1)` 在無新 job 僅 1 秒後就呼叫 `session.idle()` → `browser.park()` 關閉頁面並清空 `self.name = None`。
    - 4 個目標 ×（`story` 120s + `post` 300s + `repost` 300s + `profile` 1800s）導致頻繁出現 `park()` → 重開 page → 完整 `page.goto("https://www.tiktok.com/@{user}")` → 數百個資源觸發跨進程 Python `guard(route)` IPC → 1 秒後又被 `park()` 殺掉的惡性循環。
    - 解法：引入兩段式閒置控制：查詢後先 `pause()`（凍結 JS，CPU ≈ 0%），在 `TIKTOK_CATALOG_PAGE_IDLE_SECONDS`（預設 `30s`）內保留同目標／同身分頁面免重複導航；超過才 `park()`；超過 `CHROMIUM_IDLE_RELEASE_SECONDS`（預設 `180s`）則完整 `close()` 關閉 Chromium 與 Xvfb 釋放全部記憶體。
+   - #42 修正後，兩個閒置門檻都從查詢結束並暫停或停放頁面後起算。停放不重設瀏覽器閒置時間，瀏覽器年齡另計。
 3. **`anonymous_context` 永不關閉（殘留多個 renderer）**
    - `select_anonymous(True)` 建立 `anonymous_context` 後保留至整支瀏覽器結束（1 小時），切換回登入 context 時僅 `park()` 留著空頁與 `route("**/*")`，造成多餘 renderer 常駐。
    - 解法：啟用按需建立、用完即毀（`TIKTOK_CATALOG_EPHEMERAL_ANONYMOUS_CONTEXT=1`），離開匿名模式或 `park()` 時直接 `anonymous_context.close()`。
+   - 匿名頁面停放時，登入 context 的空白頁會套用完整 worker 防護。等下一次登入查詢才檢查並還原 Cookie，再導覽。身分切換失敗會關閉該瀏覽器。
 4. **無 RSS 上限受控回收**
    - 原僅有時間上限 `TIKTOK_CATALOG_BROWSER_MAX_AGE_SECONDS=3600`（且閒置時不會觸發檢查），未監控實際記憶體膨脹。
-   - 解法：於安全點（非查詢中／非關係掃描中）檢查子程序樹總 RSS，超過 `TIKTOK_CATALOG_BROWSER_MAX_RSS_MB`（預設 `768` MiB）即受控關閉回收。
+   - 解法：在查詢外檢查 Chromium 行程群組與 Xvfb 的 RSS 合計。達到 `TIKTOK_CATALOG_BROWSER_MAX_RSS_MB`（預設 768 MiB）後，須確認同範圍的 PSS 也達門檻才回收，避免重複計入共用頁面。每個瀏覽器最多每 30 秒讀一次 PSS，優先用 `smaps_rollup`，檔案不存在時讀 `smaps`。略過已退出或無法解析的行程，無可用 PSS 時保留年齡與閒置回收。
 5. **非必要資源阻擋缺口**
    - `BrowserTransport.guard()` 僅擋 `("image", "media", "font")`，未擋 `stylesheet`。對非關係對話框的 API 型擷取（`post`／`repost`／`story`／`profile`／`like`），CSS 樣式表非必要且增加 layout／paint CPU。
    - 解法：非 `allow_relationship_assets` 時改為阻擋 `("image", "media", "font", "stylesheet")`；關係對話框掃描維持原策略以確保 `offsetWidth`/`offsetHeight` 量測正常。
@@ -105,7 +107,7 @@
 
 | 容器 | 現況 Floor / 平均 PSS | T15（#42）優化手段 | 預期回收量與目標 |
 | --- | --- | --- | --- |
-| `tiktok-catalog` | 常駐 690–920 MiB（峰值 1,278 MiB）；CPU med 68.3% | 關閉冗餘 CDP 緩衝、匿名 context 用完即毀、閒置 `CHROMIUM_IDLE_RELEASE_SECONDS=180` 釋放整支 Chromium、短暫保頁減少 `page.goto`、RSS 上限 768 MiB 回收、擋 `stylesheet`、快取移出 HDD | **閒置期 PSS 降至 ~20–30 MiB（−95%+）**；長跑 72h PSS 斜率 ≈ 0；工作期平均 PSS 預估下降 **60%–75%**（依監控目標輪詢密度）；CPU 預估顯著下降 |
+| `tiktok-catalog` | 常駐 690–920 MiB（峰值 1,278 MiB）；CPU med 68.3% | 關閉冗餘 CDP 緩衝、匿名 context 用完即毀、閒置 `CHROMIUM_IDLE_RELEASE_SECONDS=180` 釋放整支 Chromium、短暫保頁減少 `page.goto`、RSS 初篩與 PSS 確認 768 MiB 回收、擋 `stylesheet`、快取移出 HDD | **閒置期 PSS 降至 ~20–30 MiB（−95%+）**；長跑 72h PSS 斜率 ≈ 0；工作期平均 PSS 預估下降 **60%–75%**（依監控目標輪詢密度）；CPU 預估顯著下降 |
 | `ig-watch` | 閒置 ~142 MiB（純 Node）；抓取中 ~534 MiB | 補齊精簡 Chromium flags 停用背景更新／metrics、擴充 tmpfs 移出非認證快取 | 降低冷啟動 CPU 與 HDD 非媒體寫入；常駐無洩漏 |
 | `tiktok-browser-resolver` | ~39 MiB（閒置） | 補齊 `/tmp` 與 `Cache`/`Code Cache` tmpfs | 消除 LIVE 解析器快取寫入 HDD |
 
