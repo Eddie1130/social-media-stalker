@@ -149,6 +149,10 @@ export class TikTokEventDispatcher {
     }
   }
 
+  invalidate() {
+    this.lastScanAt = 0;
+  }
+
   markRemoved(name) {
     this.cache.delete(name);
     this.badEvents.delete(name);

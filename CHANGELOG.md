@@ -9,6 +9,12 @@
 
 - 匿名頁面停放後重新套用登入頁防護，下一次登入查詢先還原 Cookie。切換失敗時關閉瀏覽器，避免沿用未完成初始化的頁面。
 - 頁面與瀏覽器閒置時間從查詢收尾後起算。RSS 達門檻後以 PSS 確認，略過損壞或消失的行程資料。新增模擬身分切換、時鐘與 Linux `/proc` 測試。
+## 2026-12-23｜Telegram 事件目錄 `fs.watch` 喚醒與定期對帳（#40）
+
+- **檔案事件喚醒＋定期對帳＋自動降級輪詢（`src/telegram/event-wake.mjs`、`src/telegram/event-dispatcher.mjs`、`src/telegram/telegram-delivery-worker.mjs`、`src/telegram/telegram-delivery-broker.mjs`、`src/x/x-delivery.mjs`、`src/tiktok/tiktok-delivery.mjs`、`.env.example`、`docker/compose.watch.yml`、`docs/operations/telegram.md`、`test/node/event-wake.test.mjs`）**：
+  - 新增 `DirectoryWakeSource`，以 `fs.watch` 作為 IG 個人事件（`telegram-events`）、手動下載任務（`manual/jobs`）、X 事件（`x/events`）與 TikTok 事件（`tiktok/events`）目錄的低延遲喚醒訊號，不作為唯一投遞來源。
+  - 保留定期全量對帳（`TELEGRAM_RECONCILE_INTERVAL_MS`，預設 `30000` ms）以防遺漏事件，並在 `fs.watch` 同步拋錯或非同步錯誤事件時立即關閉 watcher 並自動降級為 `1000` ms 純輪詢（可透過 `TELEGRAM_EVENT_WATCH=0` 一鍵回滾）。
+  - 以單調 `epoch` 防遺失喚醒、於設定變更與 X／TikTok 手動完成時即時喚醒對應迴圈、為 `TikTokEventDispatcher` 補上 `invalidate()` 避免節流吞掉新喚醒，並針對 `PersonalDelivery` 被 `blockedPosts` 阻擋的任務避免忙迴圈；維持原有持久化收據、復原邊界與白名單／Broker 隔離。
 
 ## 2026-12-23｜#35 審查後修正配送準備失敗與 X 恢復通知
 

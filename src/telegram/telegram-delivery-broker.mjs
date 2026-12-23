@@ -29,7 +29,7 @@ export async function validateBrokerFiles(body,roots){
 }
 export const validAttachmentName=name=>typeof name==='string'&&/^(?:thumbnail|photo|video|document|media[0-9]|thumb[0-9]|cover[0-9])$/.test(name);
 export function deliveryWorkerEnv(env,baseUrl){
- const result=Object.fromEntries(['PATH','TZ','ARCHIVE_PRESSURE_ENABLED','IG_CONTROL_DIR','IG_STATE_DIR','IG_ARCHIVE_DIR','WATCHDOG_STATE_DIR','IG_WATCHDOG_DIR','X_ENABLED'].filter(k=>env[k]!==undefined).map(k=>[k,env[k]]));
+ const result=Object.fromEntries(['PATH','TZ','ARCHIVE_PRESSURE_ENABLED','IG_CONTROL_DIR','IG_STATE_DIR','IG_ARCHIVE_DIR','WATCHDOG_STATE_DIR','IG_WATCHDOG_DIR','X_ENABLED','TELEGRAM_DISPATCHER','TELEGRAM_EVENT_WATCH','TELEGRAM_RECONCILE_INTERVAL_MS'].filter(k=>env[k]!==undefined).map(k=>[k,env[k]]));
  if(baseUrl)result.TELEGRAM_BOT_API_URL=baseUrl;
  return result;
 }
