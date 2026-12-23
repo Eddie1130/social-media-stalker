@@ -73,10 +73,17 @@ test('XWatcher topHistoryJobs, findEarliestHistory, nextWakeDelayMs, and flushDi
 
   const top50 = watcher.topHistoryJobs(50);
   assert.equal(top50.length, 50);
+  assert.deepEqual(watcher.topHistoryJobs(0), []);
   // First 8 items must be the 8 active (queued) jobs ordered by at desc
   assert.equal(top50.slice(0, 8).every(j => j.status === 'queued'), true);
   assert.equal(top50[0].at, 1700);
   assert.equal(top50[7].at, 1000);
+
+  // Inactive account expired retryAt must not force 100ms wakeups
+  watcher.addPending('bob', 'post:99', { at: 1000, retryAt: 2000, recipients: [] });
+  watcher.account('alice').nextAt = 500_000;
+  watcher.state.poolNextAt = 500_000;
+  assert.equal(watcher.nextWakeDelayMs(5000), 60_000);
 
   // Ready pending -> nextWakeDelayMs returns 0
   watcher.addPending('alice', 'post:1', { at: 5000, retryAt: 0, recipients: [] });

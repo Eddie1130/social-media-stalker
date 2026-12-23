@@ -96,15 +96,25 @@ test('TikTokDelivery with unified dispatcher delivers notice/story independently
     },
   };
 
-  const nNotice = hashName('notice-ev');
+  const nNotice1 = hashName('notice-ev-1');
+  const nNotice2 = hashName('notice-ev-2');
   const nVideo = hashName('video-ev');
-  fs.writeFileSync(path.join(eventsDir, nNotice), JSON.stringify({
+  fs.writeFileSync(path.join(eventsDir, nNotice1), JSON.stringify({
     username: 'alice',
     kind: 'notice',
-    noticeKey: 'live-monitor:alice',
+    noticeKey: 'live-monitor:alice:1',
     at: 1000,
     recipients: [{ userId: '100', generation: 'g1' }],
-    text: 'hello notice',
+    text: 'hello notice 1',
+    files: [],
+  }));
+  fs.writeFileSync(path.join(eventsDir, nNotice2), JSON.stringify({
+    username: 'alice',
+    kind: 'notice',
+    noticeKey: 'live-monitor:alice:2',
+    at: 1001,
+    recipients: [{ userId: '100', generation: 'g1' }],
+    text: 'hello notice 2',
     files: [],
   }));
   fs.writeFileSync(path.join(eventsDir, nVideo), JSON.stringify({
@@ -126,10 +136,12 @@ test('TikTokDelivery with unified dispatcher delivers notice/story independently
   const delivery = new TikTokDelivery({ dir, stateDir, root, settings: () => settings, log: () => {} });
   const dispatcher = new TikTokEventDispatcher(eventsDir, { logFn: () => {} });
 
+  // Both notice events in the same lane must be delivered in a single drain (no splice-skip bug)
   const noticeOk = await delivery.drain(client, { lane: 'notice', dispatcher });
   assert.equal(noticeOk, true);
-  assert.equal(sent.length, 1);
-  assert.equal(fs.existsSync(path.join(eventsDir, nNotice)), false);
+  assert.equal(sent.length, 2);
+  assert.equal(fs.existsSync(path.join(eventsDir, nNotice1)), false);
+  assert.equal(fs.existsSync(path.join(eventsDir, nNotice2)), false);
   // Video event untouched until video lane drains it
   assert.equal(fs.existsSync(path.join(eventsDir, nVideo)), true);
 
@@ -173,4 +185,28 @@ test('PersonalDelivery coalesces ineligible task cleanup while keeping write-ahe
   assert.equal(Object.keys(delivery.state.pending).length, 0);
   // All 5 ineligible removals coalesced into a single flush at drain exit
   assert.equal(persistCalls, 1);
+
+  // Clearing a persisted inflight marker after a rejected error (e.g., 429) must durably barrier
+  delivery.state.pending['k_retry'] = {
+    userId: '100',
+    type: 'alert',
+    scope: { id: 'a1', text: 'err', at: 1000 },
+    at: 1000,
+    method: 'sendMessage',
+    body: { chat_id: '100', text: 'err' },
+    failures: 0,
+    retryAt: 0,
+  };
+  persistCalls = 0;
+  await delivery.drain({
+    call: async (_method, _body, opts) => {
+      await opts?.beforeRequest?.();
+      throw Error('TELEGRAM_ERROR_429');
+    },
+  });
+  // 1 barrier for inflight=true + 1 barrier for clearing inflight on rejected error
+  assert.equal(persistCalls, 2);
+  const onDisk = JSON.parse(fs.readFileSync(delivery.file, 'utf8'));
+  assert.equal(onDisk.pending.k_retry.inflight, undefined);
+  assert.equal(onDisk.pending.k_retry.uncertain, undefined);
 });

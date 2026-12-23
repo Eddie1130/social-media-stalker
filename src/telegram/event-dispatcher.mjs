@@ -139,21 +139,26 @@ export class TikTokEventDispatcher {
         ...this.queues.video,
       ].sort((a, b) => a.name.localeCompare(b.name));
     }
-    return this.queues[lane] || [];
+    return [...(this.queues[lane] || [])];
   }
 
-  markRemoved(name) {
-    this.cache.delete(name);
-    this.badEvents.delete(name);
+  _removeFromQueues(name) {
     for (const list of Object.values(this.queues)) {
       const idx = list.findIndex(item => item.name === name);
       if (idx !== -1) list.splice(idx, 1);
     }
   }
 
+  markRemoved(name) {
+    this.cache.delete(name);
+    this.badEvents.delete(name);
+    this._removeFromQueues(name);
+  }
+
   markBad(name, retryAt) {
     this.cache.delete(name);
     this.badEvents.set(name, retryAt);
     this.hasBackedOffBadEvents = true;
+    this._removeFromQueues(name);
   }
 }

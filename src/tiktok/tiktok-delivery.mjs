@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { load } from '../shared/error-monitor.mjs';
 import { XDelivery } from '../x/x-delivery.mjs';
 import { tikTokName } from './tiktok-settings.mjs';
+import { classifyTikTokLane, validateTikTokEvent } from '../telegram/event-dispatcher.mjs';
 
 function asDocuments(method, body) {
   if (method === 'sendPhoto' || method === 'sendVideo') {
@@ -123,10 +124,10 @@ export class TikTokDelivery extends XDelivery {
       } else {
         event = load(path.join(dir, name), null);
         if (!event) { this.badEvents.delete(name); continue; }
-        if (!tikTokName(event.username) || !['start','video','notice', ...tikTokContentKinds].includes(event.kind) || !Number.isFinite(event.at) || !Array.isArray(event.recipients) || event.recipients.some(r => !/^[1-9]\d{0,19}$/.test(r?.userId) || typeof r.generation !== 'string') || typeof event.text !== 'string' || event.text.length > 100000 || !Array.isArray(event.files) || event.files.some(f => typeof f !== 'string')) throw Error('TIKTOK_EVENT_INVALID');
+        validateTikTokEvent(event);
         parsedValid = true;
         this.badEvents.delete(name);
-        if (lane === 'video' && event.kind !== 'video' || lane === 'notice' && !['notice', 'start'].includes(event.kind) || lane === 'content' && (!tikTokContentKinds.includes(event.kind) || event.kind === 'story') || lane === 'story' && event.kind !== 'story') continue;
+        if (lane !== 'all' && classifyTikTokLane(event.kind) !== lane) continue;
       }
       if (++processed > 100) break;
       event.recipients = noticeRecipients(this.state, event);
@@ -251,10 +252,7 @@ export class TikTokDelivery extends XDelivery {
       }
       } catch {
         ok = false;
-        if (!parsedValid) {
-          this.badEvents.set(name, Date.now() + 60000);
-          dispatcher?.markBad(name, Date.now() + 60000);
-        }
+        if (!parsedValid) this.badEvents.set(name, Date.now() + 60000);
         this.log('TIKTOK_DELIVERY_FAILED', { event: name, reason: 'TIKTOK_EVENT_OR_FILE_UNAVAILABLE' });
       }
     }

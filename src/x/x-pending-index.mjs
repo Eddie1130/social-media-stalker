@@ -260,13 +260,28 @@ export class XPendingIndex {
       this._peekTop(this.quietHeap, 1, activeSet).length > 0;
   }
 
-  earliestRetryAt() {
+  earliestRetryAt(activeNames = null) {
+    const activeSet = activeNames ? (activeNames instanceof Set ? activeNames : new Set(activeNames)) : null;
+    const skipped = [];
+    let found = null;
     while (this.retryHeap.size > 0) {
       const top = this.retryHeap.peek();
-      if (this._isCurrent(top)) return top.retryAt;
-      this.retryHeap.pop();
+      if (!this._isCurrent(top)) {
+        this.retryHeap.pop();
+        continue;
+      }
+      const entry = this.entries.get(top.id);
+      if (activeSet && !activeSet.has(entry.name)) {
+        skipped.push(this.retryHeap.pop());
+        continue;
+      }
+      found = top.retryAt;
+      break;
     }
-    return null;
+    for (let i = 0; i < skipped.length; i++) {
+      this.retryHeap.push(skipped[i]);
+    }
+    return found;
   }
 }
 

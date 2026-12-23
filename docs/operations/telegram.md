@@ -53,6 +53,7 @@ flowchart LR
 | `TELEGRAM_OWNER_USER_ID` | 擁有者的**數字使用者 ID**（若舊 `TELEGRAM_CHAT_ID` 為負數群組 ID 時必填） |
 | `TELEGRAM_ALLOWED_USER_IDS` | 其他核准使用者的數字 ID（逗號分隔）；修改後須重建 `stalker-telegram` |
 | `IG_TELEGRAM_CONTROL` | 位於 `.env`，Compose 預設 `1`。設為 `0` 會切回舊版單一目的地模式，此時 X 與 TikTok 控制停用，且選單設定不會回寫 `.env` |
+| `TELEGRAM_DISPATCHER` | 位於 `.env`，Compose 預設 `lanes`（四條 TikTok lane 各自掃描）。設為 `unified` 啟用單次掃描＋`(size, mtimeMs)` 快取的統一事件分派器（Epic #24 T12） |
 
 ### 多使用者與通知開關行為
 

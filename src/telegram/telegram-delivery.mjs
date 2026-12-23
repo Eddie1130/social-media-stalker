@@ -247,13 +247,18 @@ export class PersonalDelivery {
       }
       catch (error) {
         if(id)blockedPosts.add(id);
-        if(error.message==='TELEGRAM_DELIVERY_CANCELLED'){delete this.state.pending[key];this.markDirty();continue;}
+        const wasInflight = Boolean(task.inflight);
+        if(error.message==='TELEGRAM_DELIVERY_CANCELLED'){delete this.state.pending[key];if(wasInflight)this.persist({ barrier: true });else this.markDirty();continue;}
         const rejected=/^(TELEGRAM_RETRY_WAIT|TELEGRAM_STOPPING|TELEGRAM_ERROR_(400|401|403|429))$/.test(error.message);
-        if(task.inflight&&!rejected){task.uncertain=true;delete task.inflight;this.persist({ barrier: true });ok=false;continue;}
+        if(wasInflight&&!rejected){task.uncertain=true;delete task.inflight;this.persist({ barrier: true });ok=false;continue;}
         delete task.inflight;
         task.failures++; task.retryAt = Date.now() + Math.min(300, 15 * 2 ** Math.min(task.failures, 5)) * 1000;
         task.error = /^TELEGRAM_[A-Z0-9_]+$/.test(error.message) ? error.message : 'TELEGRAM_SEND_FAILED';
-        this.markDirty(); this.log('PERSONAL_DELIVERY_RETRY', { userId: task.userId, username: task.username, reason: task.error });
+        // Clearing an already-persisted inflight marker requires a durable barrier so a crash
+        // before flushDirty() cannot misclassify a safely rejected task as uncertain on restart.
+        if (wasInflight) this.persist({ barrier: true });
+        else this.markDirty();
+        this.log('PERSONAL_DELIVERY_RETRY', { userId: task.userId, username: task.username, reason: task.error });
         ok = false; continue;
       }
       delete task.inflight;

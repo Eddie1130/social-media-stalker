@@ -1084,20 +1084,21 @@ export class XWatcher {
     return best;
   }
   topHistoryJobs(limit = 50) {
+    if (limit <= 0) return [];
     const rank = j => (active(j.status) || !!(j.fetchDone && !j.reported)) ? 1 : 0;
     const better = (a, b) => rank(a) > rank(b) || (rank(a) === rank(b) && a.at > b.at);
     const top = [];
     for (const job of Object.values(this.state.history)) {
+      let idx = -1;
       if (top.length < limit) {
         top.push(job);
-        for (let i = top.length - 1; i > 0 && better(top[i], top[i - 1]); i--) {
-          const tmp = top[i - 1]; top[i - 1] = top[i]; top[i] = tmp;
-        }
+        idx = top.length - 1;
       } else if (better(job, top[limit - 1])) {
         top[limit - 1] = job;
-        for (let i = limit - 1; i > 0 && better(top[i], top[i - 1]); i--) {
-          const tmp = top[i - 1]; top[i - 1] = top[i]; top[i] = tmp;
-        }
+        idx = limit - 1;
+      }
+      for (let i = idx; i > 0 && better(top[i], top[i - 1]); i--) {
+        const tmp = top[i - 1]; top[i - 1] = top[i]; top[i] = tmp;
       }
     }
     return top;
@@ -1469,7 +1470,7 @@ export class XWatcher {
     const dueTimestamps = [];
     if (this.schedulerMode === 'indexed') {
       hasReadyPending = this.pendingIndex.hasReady(now, names);
-      const retryAt = this.pendingIndex.earliestRetryAt();
+      const retryAt = this.pendingIndex.earliestRetryAt(names);
       if (retryAt) dueTimestamps.push(retryAt);
     } else {
       for (const name of names) {
@@ -1482,13 +1483,46 @@ export class XWatcher {
         if (hasReadyPending) break;
       }
     }
+    // Check pending avatar/header archive records and manual requests
+    if (!hasReadyPending) {
+      const s = this.settings();
+      for (const r of Object.values(s.xRequests || {})) {
+        const task = this.state.requests[r.id];
+        if (r.type === 'manual' && (!task || (['queued', 'retry'].includes(task.status) && now >= (task.retryAt || 0)))) {
+          hasReadyPending = true; break;
+        }
+        if (task?.retryAt && task.retryAt > now) dueTimestamps.push(task.retryAt);
+      }
+    }
     for (const name of names) {
       const a = this.account(name);
       if (a.nextAt) dueTimestamps.push(a.nextAt);
       if (this.avatarEnabled && a.avatar?.nextAt) dueTimestamps.push(a.avatar.nextAt);
       if (this.headerEnabled && a.header?.nextAt) dueTimestamps.push(a.header.nextAt);
+      if (!hasReadyPending && a.avatar?.records && Object.values(a.avatar.records).some(rec => !rec.archiveDone && now >= (rec.retryAt || 0))) {
+        hasReadyPending = true;
+      }
+      if (!hasReadyPending && a.header?.records && Object.values(a.header.records).some(rec => !rec.archiveDone && now >= (rec.retryAt || 0))) {
+        hasReadyPending = true;
+      }
       const relDue = this.relationshipDue.get(name);
       if (this.env.X_RELATIONSHIPS_ENABLED === '1' && relDue) dueTimestamps.push(relDue);
+    }
+    // Account for queued/retry/running history jobs
+    if (this.historyTask) {
+      dueTimestamps.push(now + 1000);
+    } else if (this.env.X_HISTORY_ENABLED === '1') {
+      for (const job of Object.values(this.state.history)) {
+        if (job.reported || job.cancelRequested) continue;
+        if (['queued', 'retry'].includes(job.status)) {
+          const retryAt = job.retryAt || 0;
+          if (now >= retryAt && !this.poolKnownEmpty() && !this.poolKnownLocked(now) && this.state.pool.status !== 'error') {
+            hasReadyPending = true;
+          } else if (retryAt > now) {
+            dueTimestamps.push(retryAt);
+          }
+        }
+      }
     }
     if (this.state.poolNextAt) dueTimestamps.push(this.state.poolNextAt);
     if (this.relationshipPoolRetryAt) dueTimestamps.push(this.relationshipPoolRetryAt);
