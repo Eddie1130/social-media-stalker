@@ -241,6 +241,21 @@ class TikTokWorkerTests(unittest.TestCase):
         self.assertTrue(recovered.is_file())
         self.assertEqual(json.loads(recovered.read_text())['dest'], str(dest))
 
+    def test_video_duration_reuses_links_and_retries_invalid_probes(self):
+        file = self.root / 'clip.mp4'
+        alias = self.root / 'alias.mp4'
+        file.write_bytes(b'clip')
+        alias.hardlink_to(file)
+        with patch.object(w.subprocess, 'check_output', side_effect=[b'nan', b'3.25', b'4.5']) as probe:
+            with self.assertRaises(ValueError):
+                w.video_duration(file)
+            self.assertEqual(w.video_duration(file), 3.25)
+            self.assertEqual(w.video_duration(alias), 3.25)
+            self.assertEqual(probe.call_count, 2)
+            file.write_bytes(b'longer')
+            self.assertEqual(w.video_duration(alias), 4.5)
+            self.assertEqual(probe.call_count, 3)
+
     def test_finalize_accepts_valid_short_tail_segment_without_infinite_resplit(self):
         folder = w.ROOT / 'tiktok/alice/live'
         folder.mkdir(parents=True)

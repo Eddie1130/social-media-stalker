@@ -3,6 +3,8 @@
 import subprocess
 import os,signal,threading,time
 
+from worker import video_duration
+
 
 _split_slot=threading.Semaphore(1)
 def delivery_parts(file,limit=1_900_000_000,stop=None):
@@ -17,22 +19,7 @@ def delivery_parts(file,limit=1_900_000_000,stop=None):
 def _delivery_parts(file, limit, stop=None):
     if file.suffix != ".mp4" or file.stat().st_size <= limit:
         return [file]
-    duration = float(
-        subprocess.check_output(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "csv=p=0",
-                str(file),
-            ],
-            stderr=subprocess.DEVNULL,
-            timeout=60,
-        )
-    )
+    duration = video_duration(file)
     seconds = max(1, int(duration * limit / file.stat().st_size * 0.8))
     folder = file.parent / (file.stem + "_parts")
     folder.mkdir(exist_ok=True)

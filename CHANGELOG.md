@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-23｜媒體探測與縮圖重用（#43）
+
+- Node 合併同檔並行探測與縮圖工作，縮圖快取上限由 256 張降至 32 張。TikTok LIVE 與 Catalog 分段各自在程序內重用影片時長。詳見[驗證範圍](docs/performance/media-reuse.md)。
+
 ## 2026-12-23｜修正 Archive Viewer 唯讀容器建立頭像覆蓋索引時觸發 SQLite `disk I/O error`
 
 - **頭像 SQLite 改用記憶體暫存排序並補齊失敗連線清理（`viewer/avatar_store.py`、`test/python/test_viewer_avatar_store.py`）**：

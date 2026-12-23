@@ -6,7 +6,9 @@ import path from 'node:path';
 const run = promisify(execFile);
 export const DEFAULT_PROBE_TIMEOUT_MS = 30000;
 export const DEFAULT_PREVIEW_TIMEOUT_MS = 60000;
-const MEDIA_CACHE_LIMIT = 256;
+const pending = new Map();
+const PROBE_LIMIT = 256;
+const PREVIEW_LIMIT = 32; // Each JPEG is below 200 KB.
 const probeCache = new Map();
 const previewCache = new Map();
 
@@ -18,18 +20,55 @@ function lruGet(cache, key) {
   return value;
 }
 
-function lruSet(cache, key, value) {
+function lruSet(cache, key, value, limit) {
   cache.delete(key);
   cache.set(key, value);
-  if (cache.size > MEDIA_CACHE_LIMIT) cache.delete(cache.keys().next().value);
+  if (cache.size > limit) cache.delete(cache.keys().next().value);
 }
 
-async function fileCacheTuple(resolved) {
+async function fileIdentity(resolved) {
   try {
-    const stat = await fs.promises.stat(resolved);
-    return stat.isFile() ? [resolved, stat.mtimeMs, stat.size] : null;
+    const stat = await fs.promises.stat(resolved, { bigint: true });
+    if (!stat.isFile() || !stat.ino) return null;
+    await fs.promises.access(resolved, fs.constants.R_OK);
+    return [stat.dev, stat.ino, stat.size, stat.mtimeNs].join(':');
   } catch {
     return null;
+  }
+}
+
+// Share only matching timeout budgets. Failures are reported to each caller and never cached.
+async function cachedMedia(resolved, variant, timeoutMs, onError, produce) {
+  const started = Date.now();
+  const identity = await fileIdentity(resolved);
+  const key = identity && identity + ':' + variant;
+  const flight = key && key + ':' + timeoutMs;
+  const preview = variant !== 'probe';
+  const cache = preview ? previewCache : probeCache;
+  const copy = value => preview ? Buffer.from(value) : { ...value };
+  const cached = key && lruGet(cache, key);
+  if (cached) return copy(cached);
+
+  let task = flight && pending.get(flight);
+  if (!task) {
+    task = produce();
+    if (flight) pending.set(flight, task);
+  }
+  try {
+    const { value, error } = await task;
+    if (value) {
+      // A waiting hard link can be replaced independently of the probed path.
+      if (key && await fileIdentity(resolved) !== identity) {
+        onError?.({ timedOut: false, reason: 'MEDIA_CHANGED', elapsedMs: Date.now() - started });
+        return null;
+      }
+      if (key) lruSet(cache, key, value, preview ? PREVIEW_LIMIT : PROBE_LIMIT);
+      return copy(value);
+    }
+    onError?.({ ...error, elapsedMs: Date.now() - started });
+    return null;
+  } finally {
+    if (flight && pending.get(flight) === task) pending.delete(flight);
   }
 }
 
@@ -165,14 +204,11 @@ export function displayAttributes(data) {
 }
 
 export async function videoAttributes(filename, { timeoutMs = DEFAULT_PROBE_TIMEOUT_MS, onError } = {}) {
-  const started = Date.now();
   const resolved = path.resolve(filename);
-  const tuple = await fileCacheTuple(resolved);
-  const cacheKey = tuple ? JSON.stringify(tuple) : null;
-  if (cacheKey) {
-    const cached = lruGet(probeCache, cacheKey);
-    if (cached) return { ...cached };
-  }
+  return cachedMedia(resolved, 'probe', timeoutMs, onError, () => probeVideo(resolved, timeoutMs));
+}
+
+async function probeVideo(resolved, timeoutMs) {
   try {
     const { stdout } = await run('ffprobe', [
       '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov',
@@ -181,12 +217,9 @@ export async function videoAttributes(filename, { timeoutMs = DEFAULT_PROBE_TIME
       '-of', 'json', resolved,
     ], { timeout: timeoutMs, maxBuffer: 256 * 1024, encoding: 'utf8' });
     const attributes = displayAttributes(JSON.parse(stdout));
-    if (!attributes) onError?.({ timedOut: false, reason: 'INVALID_ATTRIBUTES', elapsedMs: Date.now() - started });
-    else if (cacheKey) lruSet(probeCache, cacheKey, { ...attributes });
-    return attributes;
+    return attributes ? { value: attributes } : { error: { timedOut: false, reason: 'INVALID_ATTRIBUTES' } };
   } catch (error) {
-    onError?.({ ...mediaToolError(error), elapsedMs: Date.now() - started });
-    return null;
+    return { error: mediaToolError(error) };
   }
 }
 
@@ -201,16 +234,14 @@ function validJpegPreview(buffer) {
 
 // Render an upright JPEG with square pixels; never crop or alter the video.
 export async function videoPreview(filename, attributes, { timeoutMs = DEFAULT_PREVIEW_TIMEOUT_MS, onError } = {}) {
-  const started = Date.now();
   const size = previewSize(attributes);
   const resolved = path.resolve(filename);
   const useOffset = Number.isFinite(attributes?.duration) && attributes.duration >= 2;
-  const tuple = await fileCacheTuple(resolved);
-  const cacheKey = tuple ? JSON.stringify([...tuple, size.width, size.height, useOffset]) : null;
-  if (cacheKey) {
-    const cached = lruGet(previewCache, cacheKey);
-    if (cached) return cached;
-  }
+  const variant = [size.width, size.height, useOffset].join(':');
+  return cachedMedia(resolved, variant, timeoutMs, onError, () => renderPreview(resolved, size, useOffset, timeoutMs));
+}
+
+async function renderPreview(resolved, size, useOffset, timeoutMs) {
   const offsets = useOffset ? ['1', null] : [null];
   let lastError = { timedOut: false, reason: 'INVALID_PREVIEW' };
   for (const offset of offsets) {
@@ -223,16 +254,12 @@ export async function videoPreview(filename, attributes, { timeoutMs = DEFAULT_P
         '-threads', '1', '-c:v', 'mjpeg', '-q:v', '3', '-f', 'image2pipe', 'pipe:1',
       ];
       const { stdout } = await run('ffmpeg', args, { timeout: timeoutMs, maxBuffer: 256 * 1024, encoding: 'buffer' });
-      if (validJpegPreview(stdout)) {
-        if (cacheKey) lruSet(previewCache, cacheKey, stdout);
-        return stdout;
-      }
+      if (validJpegPreview(stdout)) return { value: stdout };
       lastError = { timedOut: false, reason: 'INVALID_PREVIEW' };
     } catch (error) {
       lastError = mediaToolError(error);
       if (lastError.timedOut) break;
     }
   }
-  onError?.({ ...lastError, elapsedMs: Date.now() - started });
-  return null;
+  return { error: lastError };
 }

@@ -100,3 +100,74 @@ test('image dimension parser handles PNG, JPEG with EXIF orientation and WebP ra
   assert.deepEqual(parseImageDimensions(webp), { width: 720, height: 1280 });
   assert.equal(photoFitsTelegram(500_000, { width: 100, height: 2500 }), false);
 });
+
+test('media tools coalesce hard links, isolate results and invalidate replaced files', async t => {
+  const root = fs.mkdtempSync(path.resolve('.media-test-'));
+  const previous = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  process.env.PATH = root + path.delimiter + previous;
+  const file = path.join(root, 'clip.mp4'), alias = path.join(root, 'alias.mp4');
+  const calls = tool => fs.readFileSync(path.join(root, tool + '.calls'), 'utf8').trim().split('\n').length;
+  const stub = (tool, command) => fs.writeFileSync(path.join(root, tool),
+    `#!/bin/sh\necho run >> "$0.calls"\nsleep 0.05\n${command}\n`, { mode: 0o700 });
+  stub('ffprobe', `echo '${JSON.stringify(metadata({ duration: '3' }))}'`);
+  stub('ffmpeg', "printf '\\377\\330\\377\\331'");
+  fs.writeFileSync(file, 'aaaa');
+  fs.utimesSync(file, 100, 100);
+  fs.linkSync(file, alias);
+  const [a, b] = await Promise.all([videoAttributes(file), videoAttributes(alias)]);
+  assert.equal(calls('ffprobe'), 1);
+  a.width = 1;
+  assert.equal(b.width, 720);
+  const [first, second] = await Promise.all([videoPreview(file, b), videoPreview(alias, b)]);
+  first.fill(0);
+  assert.deepEqual(second, Buffer.from([255, 216, 255, 217]));
+  assert.deepEqual(await videoPreview(file, b), second);
+  assert.equal(calls('ffmpeg'), 1);
+  await videoPreview(file, { ...b, duration: 1 });
+  assert.equal(calls('ffmpeg'), 2);
+  fs.unlinkSync(file);
+  fs.writeFileSync(file, 'bbbb');
+  fs.utimesSync(file, 100, 100);
+  stub('ffprobe', 'exit 1');
+  const errors = [];
+  const probe = () => videoAttributes(file, { onError: error => errors.push(error.reason) });
+  assert.deepEqual(await Promise.all([probe(), probe()]), [null, null]);
+  assert.deepEqual(errors, ['EXIT_1', 'EXIT_1']);
+  stub('ffprobe', `echo '${JSON.stringify(metadata({ width: 800 }))}'`);
+  assert.equal((await probe()).width, 800);
+  assert.equal((await videoAttributes(alias)).width, 720);
+  assert.equal(calls('ffprobe'), 3);
+  fs.utimesSync(file, 101, 101);
+  await probe();
+  assert.equal(calls('ffprobe'), 4);
+});
+
+test('preview retention is bounded and changed media cannot populate the probe cache', async t => {
+  const root = fs.mkdtempSync(path.resolve('.media-test-'));
+  const previous = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  process.env.PATH = root + path.delimiter + previous;
+  const file = path.join(root, 'clip.mp4');
+  fs.writeFileSync(file, 'clip');
+  fs.writeFileSync(path.join(root, 'ffprobe'), `#!/bin/sh
+for last do :; done
+echo changed >> "$last"
+echo '${JSON.stringify(metadata())}'
+`, { mode: 0o700 });
+  const errors = [];
+  assert.equal(await videoAttributes(file, { onError: error => errors.push(error.reason) }), null);
+  assert.deepEqual(errors, ['MEDIA_CHANGED']);
+  fs.writeFileSync(path.join(root, 'ffmpeg'), "#!/bin/sh\nprintf '\\377\\330\\377\\331'\n", { mode: 0o700 });
+  const preview = width => videoPreview(file, { width, height: 32 });
+  for (let width = 1; width <= 33; width++) assert.ok(await preview(width));
+  fs.writeFileSync(path.join(root, 'ffmpeg'), '#!/bin/sh\nexit 1\n');
+  assert.ok(await preview(33));
+  assert.equal(await preview(1), null);
+});
