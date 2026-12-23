@@ -141,8 +141,10 @@ test('duplicate events do not rewrite identical receipts; failed changed writes 
   f.delivery.state.summaries['100']='2026-11-16';
   fs.fsyncSync=()=>{throw Error('DISK_FAILURE');};
   assert.throws(()=>f.delivery.persist(),/DISK_FAILURE/);
-  fs.fsyncSync=(...args)=>{writes++;return sync(...args);};f.delivery.persist();
-  assert.equal(writes,1);
+  const synced = [];
+  fs.fsyncSync = fd => { synced.push(fs.fstatSync(fd).isDirectory() ? 'dir' : 'file'); return sync(fd); };
+  f.delivery.flushDirty();
+  assert.deepEqual(synced, ['file', 'dir']);
   assert.equal(JSON.parse(fs.readFileSync(f.delivery.file,'utf8')).summaries['100'],'2026-11-16');
  }finally{fs.fsyncSync=sync;}
 });
@@ -165,4 +167,18 @@ test('personal delivery preserves video dimensions and sends captionTail after a
   assert.equal(calls[0].body.media[1].height, 1280);
   assert.equal(calls[1].body.text, 'tail part 1');
   assert.equal(calls[2].body.text, 'tail part 2');
+});
+
+test('album replay preserves an uncertain single and sends only the other member', async t => {
+  const f = fixture(t), event = album();
+  f.delivery.ingest({ ...event, id: event.ids[0], ids: undefined, method: 'sendPhoto', body: { photo: event.body.media[0].media } });
+  const [key] = Object.keys(f.delivery.state.pending);
+  f.delivery.state.pending[key].inflight = true;
+  f.delivery.persist();
+  const resumed = new PersonalDelivery(f.args);
+  resumed.ingest(event);
+  const calls = [];
+  await resumed.drain({ async call(method, body, opts) { await opts.beforeRequest(); calls.push(method); } });
+  assert.deepEqual(calls, ['sendVideo']);
+  assert.equal(resumed.state.pending[key].uncertain, true);
 });

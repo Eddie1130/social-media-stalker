@@ -8,10 +8,10 @@ import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { atomic, load, log } from '../shared/error-monitor.mjs';
+import { atomic, load, log, syncDirectory } from '../shared/error-monitor.mjs';
 import { readSettings, settingsFile } from '../telegram/telegram-settings.mjs';
 import { XArchive } from './x-archive.mjs';
-import { XPendingStore, syncDirectory } from './x-pending-store.mjs';
+import { XPendingStore } from './x-pending-store.mjs';
 import { XPendingIndex, XHistoryKeyIndex, selectPendingLegacy } from './x-pending-index.mjs';
 import { WakeCounter, computeNextWakeMs, resolveEventDriven, waitInterruptible, watchSettingsWake, xSettingsFingerprint } from './x-scheduler.mjs';
 import { extractFxAvatar, extractFxHeader, fxOfficialCounts, normalizeFxPost, normalizeFxProfileAvatar, normalizeFxProfileHeader, normalizeFxTimeline, normalizeHistory, normalizeVxPost, normalizeVxProfileAvatar, parseXLink, quotedPost, validXAvatarUrl, validXHeaderUrl, validXUsername, xArchiveCategory, xAvatarIdOK, xHeaderIdOK } from './x-model.mjs';
@@ -155,6 +155,7 @@ export class XWatcher {
   }
   addPending(name, key, record) {
     this.account(name).pending[key] = record;
+    this.markDirty();
     if (this.schedulerMode === 'indexed') this.pendingIndex.add(name, key, record);
   }
   pendingRecord(name,key,event,metadata) {
@@ -167,10 +168,9 @@ export class XWatcher {
     if (this.stateDirty) this.persist({ barrier: true });
   }
   persist({ barrier = true } = {}) {
-    if (!barrier) {
-      this.stateDirty = true;
-      return;
-    }
+    // Keep failed barriers retryable, including a failed directory sync after rename.
+    this.markDirty();
+    if (!barrier) return;
     this.pendingStore?.flush();
     atomic(this.file,this.state);
     syncDirectory(this.dir);
@@ -529,7 +529,7 @@ export class XWatcher {
     adjust(category, 1);
     state.entries.set(id, category);
   }
-  async refreshArchiveCoverage(now = Date.now()) {
+  async refreshArchiveCoverage(now = Date.now(), { barrier = true } = {}) {
     if (typeof this.archive.coverageEntries !== 'function') return;
     const names = this.names();
     for (const [name, state] of this.archiveCoverage) {
@@ -566,13 +566,19 @@ export class XWatcher {
       state.ready = true;
       state.scan = null;
       this.account(name).coverage = { ...state.counts };
-      this.persist();
+      this.persist({ barrier });
     }
   }
   emit(event,identity) {
+    this.flushDirty();
     const id=hash(identity),dir=path.join(this.dir,'events');
+    if (!fs.existsSync(dir)) this.eventsParentDirty = true;
     atomic(path.join(dir,id+'.json'),{version:1,id,...event});
-    syncDirectory(dir);syncDirectory(this.dir);
+    syncDirectory(dir);
+    if (this.eventsParentDirty) {
+      syncDirectory(this.dir);
+      this.eventsParentDirty = false;
+    }
   }
   notice(text,name,identity=randomUUID(),userIds,metadata={}) {
     const ids=userIds || (name ? this.subscriptions(name).map(s=>s.userId) : [this.settings().ownerId]);
@@ -1056,7 +1062,7 @@ export class XWatcher {
     this.state.relationshipDue ||= {};
     if (this.state.relationshipDue[name] !== dueAt) {
       this.state.relationshipDue[name] = dueAt;
-      if (persist) this.persist({ barrier: true });
+      this.persist({ barrier: persist });
     }
   }
   poolKnownEmpty() {
@@ -1447,6 +1453,7 @@ export class XWatcher {
   }
   async cycle(now=Date.now()) {
     try {
+      this.flushDirty();
       this.cancelRevokedHistories();
       this.syncRequests(now);
       await this.hydrateArchiveProgress();
@@ -1456,7 +1463,7 @@ export class XWatcher {
       await this.archiveAvatars(now);
       await this.archiveHeaders(now);
       await this.archivePending(now);
-      await this.refreshArchiveCoverage(now);
+      await this.refreshArchiveCoverage(now, { barrier: false });
       await this.finishHistories();
       await this.refreshPool(now);
       this.startNextHistory(now);

@@ -14,6 +14,11 @@ export function isRelationshipAlertKey(key) {
   const event = /^(?:target:[^:]+:)?event:(.+)$/.exec(key || '')?.[1];
   return relationshipAlertEvents.has(event);
 }
+export function syncDirectory(dir) {
+  const fd=fs.openSync(dir,'r');
+  try {fs.fsyncSync(fd);} finally {fs.closeSync(fd);}
+}
+
 export function atomic(file,value) {
  const started=performance.now();let outcome='error';let tmp=null;let renamed=false;
  try {

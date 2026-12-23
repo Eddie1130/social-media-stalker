@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-23｜X 與 Telegram 合併寫入復原（#35）
+
+- X 提交失敗保留待寫標記，發布事件前重試，週期內合併 coverage 更新。事件目錄新建時才額外同步上層，失敗會重試。
+- PersonalDelivery 在目錄同步成功後更新快取，送出準備失敗時允許重試，重播事件及相簿時保留結果不明的任務。新增暫存資料故障注入與 SIGKILL 測試，詳見[復原邊界](docs/performance/persistence-barriers.md)。
+
 ## 2026-12-23｜修正 Archive Viewer 唯讀容器建立頭像覆蓋索引時觸發 SQLite `disk I/O error`
 
 - **頭像 SQLite 改用記憶體暫存排序並補齊失敗連線清理（`viewer/avatar_store.py`、`test/python/test_viewer_avatar_store.py`）**：
