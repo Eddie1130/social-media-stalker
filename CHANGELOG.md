@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-23｜補齊 Epic #24 分階段量測回滾手冊與四層效能報告範本（#46、#47，離線文件準備）
+
+- **分階段量測與回滾手冊（`docs/performance/rollout-runbook.md`）**：
+  - 補齊 Stage A–G（#34/#35 → #31/#32 → #33 → #39/#40 → #37/#38 → #42 → #43/#44）的離線前置 Gate、24h／72h 唯讀匿名量測步驟、業務健康與零重複／零遺失對帳口徑、停損條件、三條獨立回滾路徑（Feature Flag、映像回退 tag 與 bind mount、待 #36–#38 驗證之 SQLite → JSON 匯出）及階段執行紀錄佔位符範本。
+- **最終效能對照報告範本與文件索引（`docs/performance/report-issue-24.md`、`docs/README.md`）**：
+  - 建立四層分開對照（Algorithm／Worker／End-to-end／Whole-system）、Stage A–G 彙總、未達標項與不可壓縮成本分析及回歸檢核範本（所有優化後欄位皆以 `TBD`／佔位符標示，尚待 #45 與 #46 實測完成後填入，不宣稱驗收或結案）。
+
 ## 2026-12-23｜修正 Archive Viewer 唯讀容器建立頭像覆蓋索引時觸發 SQLite `disk I/O error`
 
 - **頭像 SQLite 改用記憶體暫存排序並補齊失敗連線清理（`viewer/avatar_store.py`、`test/python/test_viewer_avatar_store.py`）**：
