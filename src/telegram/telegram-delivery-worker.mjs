@@ -104,7 +104,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     } else if (m.type === 'result') {
       const job = pending.get(m.requestId); if (!job) return;
       client.rate.retryAt = Math.max(client.rate.retryAt, m.retryAt || 0);
-      if (m.error) job.reject(Object.assign(Error(m.error), { messageUnavailable: m.messageUnavailable })); else job.resolve(m.result);
+      if (m.error) job.reject(Object.assign(Error(m.error), { messageUnavailable: m.messageUnavailable, chatUnavailable: m.chatUnavailable })); else job.resolve(m.result);
     } else if (m.type === 'stop') { stopping = true; }
   });
   process.on('disconnect', () => { stopping = true; for (const job of pending.values()) job.reject(Error('TELEGRAM_NETWORK_OR_RESPONSE_ERROR')); });

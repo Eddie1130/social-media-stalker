@@ -86,11 +86,13 @@ test('Telegram no-op edit and already deleted notice are acknowledged without hi
   description = "Bad Request: message can't be deleted for everyone";
   assert.equal(await client.call('deleteMessage', {}), true);
   description = 'Bad Request: chat not found';
-  await assert.rejects(client.call('deleteMessage', {}), e => e.message === 'TELEGRAM_ERROR_400');
+  await assert.rejects(client.call('deleteMessage', {}), e => e.message === 'TELEGRAM_ERROR_400' && e.chatUnavailable === true);
   description = 'Bad Request: message to edit not found';
-  await assert.rejects(client.call('editMessageText', {}), e => e.messageUnavailable === true);
+  await assert.rejects(client.call('editMessageText', {}), e => e.messageUnavailable === true && !e.chatUnavailable);
   description = 'Bad Request: chat not found';
-  await assert.rejects(client.call('editMessageText', {}), e => !e.messageUnavailable);
+  await assert.rejects(client.call('editMessageText', {}), e => !e.messageUnavailable && e.chatUnavailable === true);
+  const blocked = new TelegramClient({ token: '1:abc', dir, sleep: async () => {}, fetchImpl: async () => ({ ok: false, status: 403, json: async () => ({ ok: false, error_code: 403, description: 'Forbidden: bot was blocked by the user' }) }) });
+  await assert.rejects(blocked.call('sendMessage', {}), e => e.message === 'TELEGRAM_ERROR_403' && e.chatUnavailable === true);
 });
 
 test('global switch preserves account preferences, is personal, and never backfills disabled periods', t => {
@@ -328,4 +330,43 @@ test('stale worker snapshots never show a calculated backfill completion estimat
     archive: { unit: 'post', done: 50, total: 100 }, archiveStartedAt: now - 60000, archiveStartedDone: 40, progressUpdatedAt: now }] });
   const overview = platformStatus(user, 'x', dir, load, now);
   assert.match(overview.backfills.alice, /預計完成：暫時無法估算 · 狀態未更新/);
+});
+
+test('unreachable chat drops ephemeral alerts without poisoning telegramOk while preserving media retries', async t => {
+  const { settings, dir } = fixture(t);
+  const logs = [];
+  const delivery = new PersonalDelivery({ dir, stateDir: dir, settings: () => settings, log: (event, details) => logs.push({ event, details }) });
+  const now = Date.now();
+  delivery.ingest({
+    version: 1, type: 'alert', id: 'alert-chat-400', at: now,
+    kind: 'error', issueKey: 'svc:down', text: 'service degraded',
+  });
+  delivery.ingest({
+    version: 1, type: 'media', username: 'alice', target: '123', at: now, publishedAt: now, id: 'm1', kind: 'post',
+    method: 'sendPhoto', body: { photo: 'https://s.cdninstagram.com/a.jpg', caption: 'post' },
+  });
+  const unavailable = Object.assign(Error('TELEGRAM_ERROR_400'), { chatUnavailable: true });
+  const client = {
+    rate: { retryAt: 0 },
+    async call(_method, body) {
+      if (String(body.chat_id) === '100') throw unavailable;
+      return { message_id: 1 };
+    },
+  };
+  const ok = await delivery.drain(client);
+  // Media task for user 100 is preserved for retry (so ok=false), while the alert is dropped cleanly.
+  assert.equal(ok, false);
+  const remaining = Object.values(delivery.state.pending);
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].type, 'media');
+  assert.ok(logs.some(entry => entry.event === 'PERSONAL_DELIVERY_DROPPED' && entry.details.reason === 'TELEGRAM_CHAT_UNAVAILABLE'));
+
+  // With only an unreachable alert pending, drain succeeds and keeps telegramOk=true.
+  delivery.state.pending = {};
+  delivery.ingest({
+    version: 1, type: 'alert', id: 'alert-chat-400-only', at: now + 1,
+    kind: 'error', issueKey: 'svc:down2', text: 'service degraded',
+  });
+  assert.equal(await delivery.drain(client), true);
+  assert.equal(Object.keys(delivery.state.pending).length, 0);
 });

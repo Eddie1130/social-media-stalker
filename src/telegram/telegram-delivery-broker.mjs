@@ -86,7 +86,7 @@ export class DeliveryBroker {
    this.send({type:'result',requestId:m.requestId,result});
   }catch(error){
    const message=/^(?:TELEGRAM_(?:ERROR_\d+|NETWORK_OR_RESPONSE_ERROR|RETRY_WAIT|STOPPING|DELIVERY_CANCELLED)|X_DELIVERY_CANCELLED)$/.test(error.message)?error.message:'TELEGRAM_BROKER_REQUEST_INVALID';
-   this.send({type:'result',requestId:m.requestId,error:message,retryAt:this.client.rate?.retryAt||0,messageUnavailable:!!error.messageUnavailable});
+   this.send({type:'result',requestId:m.requestId,error:message,retryAt:this.client.rate?.retryAt||0,messageUnavailable:!!error.messageUnavailable,chatUnavailable:!!error.chatUnavailable});
   }finally{this.requests.delete(m.requestId);}
  }
  async stop(){

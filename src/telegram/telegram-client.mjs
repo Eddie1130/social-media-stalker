@@ -141,6 +141,10 @@ export class TelegramClient {
       }
       const error = Error(`TELEGRAM_ERROR_${errorCode}`);
       if (data.error_code === 400 && /message to edit not found|message can't be edited/.test(data.description || '')) error.messageUnavailable = true;
+      if ((data.error_code === 400 && /chat not found|user is deactivated/i.test(data.description || '')) ||
+          (data.error_code === 403 && /bot was blocked by the user|user is deactivated|bot can't initiate conversation/i.test(data.description || ''))) {
+        error.chatUnavailable = true;
+      }
       if (method === 'deleteMessage' && data.error_code === 400 && /message to delete not found|message can't be deleted/.test(data.description || '')) return true;
       throw error;
     }

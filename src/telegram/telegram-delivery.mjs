@@ -8,6 +8,7 @@ import { mediaRequest, validMediaUrl } from '../instagram/story-media.mjs';
 import { validMediaDimensions } from '../shared/video-attributes.mjs';
 
 const object = v => v && typeof v === 'object' && !Array.isArray(v);
+const MAX_EPHEMERAL_CLIENT_FAILURES = 5;
 // Validate every album member at the event boundary; never forward arbitrary URLs.
 function catalogMedia(method, body) {
   const items=method==='sendMediaGroup'?body?.media:[{type:method==='sendPhoto'?'photo':method==='sendVideo'?'video':'',media:body?.photo||body?.video,...(body?.width!==undefined||body?.height!==undefined?{width:body.width,height:body.height}:{}),...(body?.caption!==undefined?{caption:body.caption}:{})}];
@@ -252,6 +253,20 @@ export class PersonalDelivery {
         const rejected=/^(TELEGRAM_RETRY_WAIT|TELEGRAM_STOPPING|TELEGRAM_ERROR_(400|401|403|429))$/.test(error.message);
         if(wasInflight&&!rejected){task.uncertain=true;delete task.inflight;this.persist({ barrier: true });ok=false;continue;}
         delete task.inflight;
+        const isEphemeralNotice = task.type === 'alert' || task.type === 'summary';
+        const clientRejected = /^TELEGRAM_ERROR_(400|403)$/.test(error.message);
+        if (isEphemeralNotice && (error.chatUnavailable || (clientRejected && (task.failures || 0) + 1 >= MAX_EPHEMERAL_CLIENT_FAILURES))) {
+          this.state.seen[key] = Date.now();
+          delete this.state.pending[key];
+          if (wasInflight) this.persist({ barrier: true });
+          else this.markDirty();
+          this.log('PERSONAL_DELIVERY_DROPPED', {
+            userId: task.userId,
+            kind: task.type,
+            reason: error.chatUnavailable ? 'TELEGRAM_CHAT_UNAVAILABLE' : error.message,
+          });
+          continue;
+        }
         task.failures++; task.retryAt = Date.now() + Math.min(300, 15 * 2 ** Math.min(task.failures, 5)) * 1000;
         task.error = /^TELEGRAM_[A-Z0-9_]+$/.test(error.message) ? error.message : 'TELEGRAM_SEND_FAILED';
         // Clearing an already-persisted inflight marker requires a durable barrier so a crash

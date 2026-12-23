@@ -7,6 +7,9 @@
   - `tiktok/worker.py` 的 `atomic()` 支援 `sync` 與 `mode` 參數；`tiktok-watch` 與 `tiktok-catalog` 的易失性心跳檔 `health.json` 改以 `sync=False` 寫出（持久狀態與事件檔維持 `fsync`），且 `tiktok/catalog/health.json` 設為 `0644` 供唯讀匿名基線採樣腳本讀取。
 - **Archive Export 空轉心跳降寫入（`export_service/server.py`、`test/runtime/runtime_export.py`）**：
   - `export_service` 的 `HEARTBEAT_INTERVAL` 調整為 `30` 秒（Docker healthcheck 門檻 `120` 秒），且 `health.json` 心跳改為 `sync=False`（不再每 15 秒觸發檔案＋目錄雙 `fsync`），持久檔 `state.json`／`reports.json` 維持嚴格雙 `fsync`。
+- **Telegram 無效聊天室告警防呆（`src/telegram/telegram-client.mjs`、`src/telegram/telegram-delivery-broker.mjs`、`src/telegram/telegram-delivery-worker.mjs`、`src/telegram/telegram-delivery.mjs`、`test/node/telegram-experience.test.mjs`）**：
+  - `TelegramClient` 辨識 `chat not found`、`user is deactivated` 與 `bot was blocked by the user` 並透傳 `chatUnavailable` 旗標。
+  - `PersonalDelivery` 對無法送達的系統告警／每日摘要（`alert`／`summary`）在遇 `chatUnavailable` 或 400／403 失敗達 5 次時記錄 `PERSONAL_DELIVERY_DROPPED` 並移出待送佇列，避免單一無效白名單帳號將全站 `telegramOk` 永遠拉黑（媒體通知仍維持嚴格重試）。
 - **Archive Viewer 降低背景全量掃描讀盤（`viewer/server.py`、`docker/compose.viewer.yml`、`.env.example`、`test/python/test_viewer_integration.py`）**：
   - `ARCHIVE_VIEWER_INDEX_INTERVAL_SECONDS` 預設值由 `300` 秒調整為 `900` 秒（與 `viewer/server.py` 一致）。
   - 當管理員透過 `/viewer` 關閉檢視器且首次索引已完成時，背景執行緒跳過全量磁碟掃描並每 30 秒檢查開關狀態，啟用後立即恢復刷新。
