@@ -1,4 +1,4 @@
-import { record } from './performance-metrics.mjs';
+import { record, recordStateWrite } from './performance-metrics.mjs';
 import { formatJST } from './time-jst.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,20 +14,39 @@ export function isRelationshipAlertKey(key) {
   const event = /^(?:target:[^:]+:)?event:(.+)$/.exec(key || '')?.[1];
   return relationshipAlertEvents.has(event);
 }
-export function atomic(file,value) {
- const started=performance.now();let outcome='error';let tmp=null;let renamed=false;
- try {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  tmp = file + '.' + randomUUID() + '.tmp';
-  const fd = fs.openSync(tmp, 'wx', 0o600);
-  try { fs.writeFileSync(fd, JSON.stringify(value)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-  fs.renameSync(tmp, file);
-  renamed = true;
-  outcome='ok';
- } finally {
-  if (tmp && !renamed) { try { fs.unlinkSync(tmp); } catch {} }
-  record('settings_commit',performance.now()-started,{outcome});
- }
+export function atomic(file, value) {
+  const started = performance.now();
+  let outcome = 'error';
+  let bytes = 0;
+  let stringifyMs = 0;
+  let fsyncMs = 0;
+  let tmp = null;
+  let renamed = false;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const stringifyStarted = performance.now();
+    const payload = JSON.stringify(value);
+    stringifyMs = performance.now() - stringifyStarted;
+    bytes = Buffer.byteLength(payload, 'utf8');
+    tmp = file + '.' + randomUUID() + '.tmp';
+    const fd = fs.openSync(tmp, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, payload);
+      const syncStarted = performance.now();
+      fs.fsyncSync(fd);
+      fsyncMs = performance.now() - syncStarted;
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, file);
+    renamed = true;
+    outcome = 'ok';
+  } finally {
+    if (tmp && !renamed) { try { fs.unlinkSync(tmp); } catch {} }
+    const totalMs = performance.now() - started;
+    record('settings_commit', totalMs, { outcome });
+    recordStateWrite({ file, mode: 'atomic', bytes, stringifyMs, fsyncMs, totalMs, outcome });
+  }
 }
 export function load(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); }

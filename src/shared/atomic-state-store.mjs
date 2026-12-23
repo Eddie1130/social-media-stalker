@@ -2,22 +2,50 @@ import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { recordStateWrite } from './performance-metrics.mjs';
 
-export async function writeSnapshot(file, value, preSerialized) {
-  if (!(await fs.stat(path.dirname(file))).isDirectory()) throw Error('STATE_DIRECTORY_MISSING');
-  const tmp = `${file}.${randomUUID()}.tmp`;
+export async function writeSnapshot(file, value, preSerialized, meta = null) {
+  const started = performance.now();
+  let outcome = 'error';
+  let bytes = 0;
+  let stringifyMs = Number.isFinite(meta?.stringifyMs) ? Math.max(0, meta.stringifyMs) : 0;
+  let fsyncMs = 0;
+  let tmp = null;
   let handle;
   let renamed = false;
   try {
+    if (!(await fs.stat(path.dirname(file))).isDirectory()) throw Error('STATE_DIRECTORY_MISSING');
+    let payload;
+    if (preSerialized !== undefined) {
+      payload = preSerialized;
+    } else {
+      const stringifyStarted = performance.now();
+      payload = JSON.stringify(value);
+      stringifyMs = performance.now() - stringifyStarted;
+    }
+    bytes = Buffer.byteLength(payload, 'utf8');
+    tmp = `${file}.${randomUUID()}.tmp`;
     handle = await fs.open(tmp, 'wx', 0o600);
-    await handle.writeFile(preSerialized !== undefined ? preSerialized : JSON.stringify(value));
+    await handle.writeFile(payload);
+    const syncStarted = performance.now();
     await handle.sync();
+    fsyncMs = performance.now() - syncStarted;
     await handle.close(); handle = null;
     await fs.rename(tmp, file);
     renamed = true;
+    outcome = 'ok';
   } finally {
     if (handle) await handle.close();
-    if (!renamed) await fs.rm(tmp, { force: true });
+    if (tmp && !renamed) await fs.rm(tmp, { force: true });
+    recordStateWrite({
+      file,
+      mode: 'snapshot',
+      bytes,
+      stringifyMs,
+      fsyncMs,
+      totalMs: performance.now() - started,
+      outcome,
+    });
   }
 }
 
@@ -75,7 +103,12 @@ function createCowDraft(root) {
   if (!isCopyable(root)) {
     return { draft: root, isDirty: () => false, finalize: () => root };
   }
+  const owner = Symbol('cowDraftOwner');
   let anyDirty = false;
+
+  const isOwnedProxy = val => val !== null && typeof val === 'object' && RAW_NODE in val && val[RAW_NODE].owner === owner;
+  const prepareValue = val => (isOwnedProxy(val) ? val : deepCloneUnwrap(val));
+  const unwrapIfProxy = val => (val !== null && typeof val === 'object' && RAW_NODE in val ? val[RAW_NODE].materialize() : val);
 
   function makeNode(base, onDirty) {
     const isArr = Array.isArray(base);
@@ -91,10 +124,11 @@ function createCowDraft(root) {
     const ensureCopy = () => {
       if (copy) return copy;
       if (isArr) {
-        // Materialize array eagerly on any write so index shifts never desync child drafts.
+        // Materialize array eagerly on any write so index shifts never desync child drafts,
+        // while keeping existing child proxies live in-place so prior references stay connected.
         copy = base.map((item, idx) => {
           const child = children.get(String(idx));
-          return child ? child.materialize() : deepCloneUnwrap(item);
+          return child ? child.proxy : deepCloneUnwrap(item);
         });
         children.clear();
         arrayMaterialized = true;
@@ -106,7 +140,9 @@ function createCowDraft(root) {
     };
 
     const materialize = () => {
-      if (arrayMaterialized) return copy;
+      if (arrayMaterialized) {
+        return copy.map(unwrapIfProxy);
+      }
       if (!copy && children.size === 0) return base;
       let dirtyChild = false;
       for (const child of children.values()) {
@@ -114,6 +150,13 @@ function createCowDraft(root) {
       }
       if (!copy && !dirtyChild) return base;
       const out = copy || (isArr ? base.slice() : Object.assign(Object.getPrototypeOf(base) === null ? Object.create(null) : {}, base));
+      if (copy) {
+        if (isArr) {
+          for (let i = 0; i < out.length; i++) out[i] = unwrapIfProxy(out[i]);
+        } else {
+          for (const k of Object.keys(out)) out[k] = unwrapIfProxy(out[k]);
+        }
+      }
       for (const [k, child] of children.entries()) {
         if (child.isDirty()) out[k] = child.materialize();
       }
@@ -121,6 +164,7 @@ function createCowDraft(root) {
     };
 
     const node = {
+      owner,
       isDirty: () => {
         if (copy) return true;
         for (const child of children.values()) {
@@ -157,7 +201,7 @@ function createCowDraft(root) {
       set(_orig, key, value) {
         const target = ensureCopy();
         if (!arrayMaterialized && typeof key === 'string') children.delete(key);
-        return Reflect.set(target, key, deepCloneUnwrap(value), target);
+        return Reflect.set(target, key, prepareValue(value), target);
       },
       deleteProperty(_orig, key) {
         const cur = copy ?? base;
@@ -169,7 +213,7 @@ function createCowDraft(root) {
       defineProperty(_orig, key, descriptor) {
         const target = ensureCopy();
         if (!arrayMaterialized && typeof key === 'string') children.delete(key);
-        const nextDesc = 'value' in descriptor ? { ...descriptor, value: deepCloneUnwrap(descriptor.value) } : descriptor;
+        const nextDesc = 'value' in descriptor ? { ...descriptor, value: prepareValue(descriptor.value) } : descriptor;
         return Reflect.defineProperty(target, key, nextDesc);
       },
       has(_orig, key) {
@@ -229,13 +273,15 @@ export class AtomicStateStore {
         }
       }
       const next = usedDraft ? finalize() : deepCloneUnwrap(replacement);
+      const stringifyStarted = performance.now();
       const nextSerialized = JSON.stringify(next);
+      const stringifyMs = performance.now() - stringifyStarted;
       try {
         if (this.persisted && nextSerialized === this.serialized) {
           await fs.stat(this.file);
           return cloneResult ? this.current() : this.value;
         }
-        await this.writer(this.file, next, nextSerialized);
+        await this.writer(this.file, next, nextSerialized, { stringifyMs });
         this.value = deepFreeze(next);
         this.serialized = nextSerialized;
         this.persisted = true;

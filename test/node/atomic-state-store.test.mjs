@@ -61,3 +61,44 @@ test('COW draft isolates partial mutations on error, handles nested objects/arra
  const snap=await store.transact(()=>{});
  assert.throws(()=>{snap.nested.a=123;},TypeError);
 });
+
+test('COW draft preserves mutations made through previously retrieved array child proxies after parent array mutation',async t=>{
+ const file=fixture(t);
+ const store=new AtomicStateStore({
+  file,
+  initial:{list:[{id:'a',v:1,nested:{k:1}},{id:'b',v:2,nested:{k:2}}]},
+ });
+
+ // push after retrieving child proxy and nested grandchild proxy
+ await store.transact(draft=>{
+  const b=draft.list[1];
+  const nested=b.nested;
+  draft.list.push({id:'c',v:3,nested:{k:3}});
+  b.v=999;
+  nested.k=99;
+  assert.equal(draft.list[1],b);
+ });
+ assert.deepEqual(store.current(),{
+  list:[
+   {id:'a',v:1,nested:{k:1}},
+   {id:'b',v:999,nested:{k:99}},
+   {id:'c',v:3,nested:{k:3}},
+  ],
+ });
+
+ // shift after retrieving child proxy moves the live proxy to its new index
+ await store.transact(draft=>{
+  const removed=draft.list[0];
+  const moved=draft.list[1];
+  draft.list.shift();
+  removed.v=-1; // removed element mutation must not corrupt shifted list
+  moved.v=888;
+  assert.equal(draft.list[0],moved);
+ });
+ assert.deepEqual(store.current(),{
+  list:[
+   {id:'b',v:888,nested:{k:99}},
+   {id:'c',v:3,nested:{k:3}},
+  ],
+ });
+});
