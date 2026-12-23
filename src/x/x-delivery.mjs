@@ -1,10 +1,11 @@
+import { persistDelivery, prepareDelivery } from '../telegram/delivery-persistence.mjs';
 import { updateNotice, noticeRecipients, validateNotices } from '../telegram/telegram-notices.mjs';
 import { mediaEnabled } from '../telegram/telegram-settings.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
-import { atomic, load } from '../shared/error-monitor.mjs';
+import { load } from '../shared/error-monitor.mjs';
 import { albumPlan, ManualDelivery } from '../instagram/manual-delivery.mjs';
 import { videoAttributes, videoPreview } from '../shared/video-attributes.mjs';
 import { xFile } from './x-archive.mjs';
@@ -116,8 +117,7 @@ export class XDelivery {
     this.persist();
   }
   persist() {
-    atomic(this.file, this.state);
-    if (!fs.existsSync(this.file + '.required')) fs.writeFileSync(this.file + '.required', 'required', { flag: 'wx', mode: 0o600 });
+    persistDelivery(this.file, this.state);
   }
   eligible(event, recipient) {
     const settings = this.settings();
@@ -158,7 +158,7 @@ export class XDelivery {
       const response = await client.call(method, body, { files, timeoutMs: this.uploadTimeoutMs || (files?.length ? client.baseUrl && client.baseUrl !== 'https://api.telegram.org' ? 3600000 : 180000 : undefined),
         beforeRequest: () => {
           if (!eligible()) throw Error('X_DELIVERY_CANCELLED');
-          entry.inflight = { at: Date.now() }; this.persist();
+          prepareDelivery(entry, () => this.persist(), { at: Date.now() });
         } });
       const receipts = Array.isArray(response) ? response : [response];
       if (receipts.length !== expectedCount || receipts.some(r => !Number.isSafeInteger(r?.message_id) || r.message_id < 1)) throw Error('X_DELIVERY_UNCERTAIN');

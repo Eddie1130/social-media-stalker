@@ -1,12 +1,4 @@
-// A failed preparation never authorizes the broker to send.
-export function prepareDelivery(record, persist) {
-  record.inflight = true;
-  try { persist(); }
-  catch (error) {
-    delete record.inflight;
-    throw error;
-  }
-}
+import { prepareDelivery } from './delivery-persistence.mjs';
 
 // Durable message identities let a notice evolve in place and disappear on recovery.
 export async function updateNotice(client, state, key, event, persist) {

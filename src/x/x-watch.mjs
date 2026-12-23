@@ -125,6 +125,10 @@ export class XWatcher {
     for (const [name,a] of Object.entries(this.state.accounts)) {
       if (!validXUsername(name) || !a || typeof a.baseline!=='boolean' || !a.seen || !a.pending || !a.generations ||
           [a.seen,a.pending,a.generations].some(v=>typeof v!=='object'||Array.isArray(v))) throw Error('X_WORKER_HISTORY_INVALID');
+      const recovery = a.pendingRecovery;
+      if (recovery !== undefined && (!Number.isFinite(recovery?.since) || !Number.isFinite(recovery.at) ||
+          typeof recovery.covered !== 'boolean' || !Array.isArray(recovery.userIds) ||
+          !recovery.userIds.every(id => typeof id === 'string' && /^[1-9]\d{0,19}$/.test(id)))) throw Error('X_WORKER_HISTORY_INVALID');
       if (a.avatar !== undefined && !validProfileMediaState(a.avatar)) throw Error('X_WORKER_HISTORY_INVALID');
       if (a.header !== undefined && !validProfileMediaState(a.header)) throw Error('X_WORKER_HISTORY_INVALID');
     }
@@ -692,8 +696,22 @@ export class XWatcher {
     }
     if(changed)this.persist();
   }
+  publishRecovery(name, account) {
+    const recovery = account.pendingRecovery;
+    if (!recovery) return;
+    const recipients = this.subscriptions(name).filter(({ userId }) => recovery.userIds.includes(userId))
+      .map(({ userId }) => ({ userId }));
+    if (recipients.length) {
+      const text = `X @${name} 監控已恢復；${recovery.covered ? '近期清單已涵蓋中斷期間' : '仍可能有缺漏，已排入監控缺口補抓'}，不逐篇補發通知。`;
+      this.emit({ type: 'notice', at: recovery.at, username: name, text, recipients,
+        noticeKey: `monitor:${name}`, noticeKind: 'recovery' }, `${name}:recovery:${recovery.since}`);
+    }
+    delete account.pendingRecovery;
+    this.markDirty();
+  }
   async pollAccount(name,now) {
     const a=this.account(name);
+    this.publishRecovery(name, a);
     if(a.failures>0&&a.nextAt>now+this.interval){a.nextAt=now+this.interval;this.markDirty();}
     if(now<a.nextAt)return;
     // A stopped container cannot record fetch errors. Infer a gap from its checkpoint.
@@ -774,7 +792,11 @@ export class XWatcher {
           }
           job.userIds=[...new Set([...job.userIds,...subscribers.map(s=>s.userId)])];
         }
-        if(a.failures>0)this.notice(`X @${name} 監控已恢復；${covered?'近期清單已涵蓋中斷期間':'仍可能有缺漏，已排入監控缺口補抓'}，不逐篇補發通知。`,name,`${name}:recovery:${a.gapStart}`,undefined,{noticeKey:`monitor:${name}`,noticeKind:'recovery'});
+        if (a.failures > 0) {
+          const at = Math.max(Date.now(), (this.state.lastNoticeAt || 0) + 1);
+          this.state.lastNoticeAt = at;
+          a.pendingRecovery = { at, since: a.gapStart, covered, userIds: subscribers.map(s => s.userId) };
+        }
         delete a.gapStart;
       }
       const queuedGaps=Object.values(this.state.history).filter(j=>j.username===name&&j.gap&&!j.requestIds.length&&
@@ -797,7 +819,6 @@ export class XWatcher {
         .sort((left,right)=>right.publishedAt-left.publishedAt|| (BigInt(left.statusId)>BigInt(right.statusId)?-1:1))[0];
       a.timelineAnchor=latest?eventKey(latest):null;
       a.baseline=true;a.lastSuccess=now;a.nextAt=now+this.interval;a.failures=0;a.consecutive404=0;a.consecutiveTransient=0;delete a.reason;delete a.fallback;
-      this.persist();
     } catch(error) {
       if(error.code)throw error;
       const fetchReason=safeReason(error);
@@ -815,7 +836,11 @@ export class XWatcher {
       else delete a.fallback;
       if(a.failures===1)this.notice(`X @${name} 監控異常：${a.reason}。將定時重試。`,name,`${name}:fetch:${now}`,undefined,{noticeKey:`monitor:${name}`,noticeKind:'error'});
       this.persist();
+      return;
     }
+    // Commit the complete timeline and replayable recovery intent together.
+    this.persist();
+    this.publishRecovery(name, a);
   }
   async archivePending(now) {
     // Prioritize live notifications; reserve capacity for quiet backfill.
@@ -1452,8 +1477,8 @@ export class XWatcher {
       this.env.X_ACCOUNTS_DB || '/app/x-accounts/accounts.db', this.dir], { stdio: 'ignore' });
   }
   async cycle(now=Date.now()) {
+    this.flushDirty();
     try {
-      this.flushDirty();
       this.cancelRevokedHistories();
       this.syncRequests(now);
       await this.hydrateArchiveProgress();
@@ -1468,9 +1493,12 @@ export class XWatcher {
       await this.refreshPool(now);
       this.startNextHistory(now);
       this.pollRelationships(now);
-    } finally {
-      this.flushDirty();
+    } catch (error) {
+      try { this.flushDirty(); }
+      catch (secondary) { log('X_CHECKPOINT_FAILED', { reason: safeReason(secondary) }); }
+      throw error;
     }
+    this.flushDirty();
     this.health();
   }
   nextWakeDelayMs(now = Date.now()) {
@@ -1571,6 +1599,7 @@ export async function run({env=process.env,args=process.argv}={}) {
       onWake: () => wake('settings'),
     })
     : null;
+  let failed = false;
   try {
     do {
       watcher.wakeCounter.record(nextWakeReason, Date.now());
@@ -1584,6 +1613,19 @@ export async function run({env=process.env,args=process.argv}={}) {
         sleepController = null;
       }
     } while(!stopping&&!args.includes('--once'));
-  } finally {settingsWatcher?.close();clearInterval(heartbeat);await watcher.stop();for(const signal of ['SIGINT','SIGTERM'])process.off(signal,stop);}
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    settingsWatcher?.close();
+    clearInterval(heartbeat);
+    try { await watcher.stop(); }
+    catch (error) {
+      if (!failed) throw error;
+      log('X_STOP_FAILED', { reason: safeReason(error) });
+    } finally {
+      for (const signal of ['SIGINT', 'SIGTERM']) process.off(signal, stop);
+    }
+  }
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)run().catch(error=>{log('X_WATCH_FATAL',{reason:safeReason(error)});process.exitCode=1;});

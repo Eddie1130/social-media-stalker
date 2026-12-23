@@ -1,8 +1,9 @@
-import { prepareDelivery, updateNotice, validateNotices } from './telegram-notices.mjs';
+import { persistDelivery, prepareDelivery } from './delivery-persistence.mjs';
+import { updateNotice, validateNotices } from './telegram-notices.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { atomic, isRelationshipAlertKey, load, syncDirectory } from '../shared/error-monitor.mjs';
+import { isRelationshipAlertKey, load } from '../shared/error-monitor.mjs';
 import { userTarget, subscribed, alertRecipients, alertText, validUsername, mediaEnabled } from './telegram-settings.mjs';
 import { mediaRequest, validMediaUrl } from '../instagram/story-media.mjs';
 import { validMediaDimensions } from '../shared/video-attributes.mjs';
@@ -77,14 +78,12 @@ export class PersonalDelivery {
     this.markDirty();
     if (!barrier) return;
     const content = JSON.stringify(this.state);
-    if (content !== this.persistedContent || !fs.existsSync(this.file)) {
+    if (content !== this.persistedContent || !fs.existsSync(this.file) || !fs.existsSync(this.file + '.required')) {
       // A failed directory sync may already have replaced the previous snapshot.
       this.persistedContent = undefined;
-      atomic(this.file, this.state);
-      syncDirectory(this.dir);
+      persistDelivery(this.file, this.state);
       this.persistedContent = content;
     }
-    if (!fs.existsSync(this.file + '.required')) fs.writeFileSync(this.file + '.required', 'required', { flag: 'wx', mode: 0o600 });
     this.dirty = false;
   }
   key(id, sub, name, kind, mediaId) { return `${id}:${sub.generation}:${name}:${kind}:${mediaId}`; }

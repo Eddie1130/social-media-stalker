@@ -187,3 +187,102 @@ test('failed notice preparation remains retryable after a broker error', async t
   assert.ok(!notice.inflight && !notice.uncertain);
   assert.ok(state.pending[key].retryAt > 0);
 });
+
+test('post-rename EIO is compensated before returning control to the broker', async t => {
+  const options = temporary(t), d = new PersonalDelivery(options);
+  d.ingest(event);
+  const sync = fs.fsyncSync;
+  let injected = false, prepared, sends = 0;
+  t.mock.method(fs, 'fsyncSync', fd => {
+    if (!injected && fs.fstatSync(fd).isDirectory()) {
+      injected = true;
+      assert.equal(read(d.file).pending[key].inflight, true);
+      throw Object.assign(Error('SYNC_FAILED'), { code: 'EIO' });
+    }
+    sync(fd);
+  });
+  await assert.rejects(d.drain({ async call(method, body, opts) {
+    try { await opts.beforeRequest(); }
+    catch {
+      prepared = read(d.file).pending[key];
+      t.mock.method(fs, 'renameSync', () => { throw Error('LATER_FAILURE'); });
+      throw Error('TELEGRAM_BROKER_REQUEST_INVALID');
+    }
+    sends++;
+  } }), /LATER_FAILURE/);
+  assert.equal(sends, 0);
+  assert.ok(injected && !prepared.inflight);
+  t.mock.restoreAll();
+  const resumed = new PersonalDelivery(options);
+  assert.ok(!resumed.state.pending[key].uncertain);
+  await resumed.drain({ async call(method, body, opts) { await opts.beforeRequest(); sends++; } });
+  assert.equal(sends, 1);
+});
+
+test('first delivery marker must be followed by directory sync before startup succeeds', t => {
+  const options = temporary(t);
+  const marker = path.join(options.dir, 'delivery.json.required');
+  const sync = fs.fsyncSync;
+  const mock = t.mock.method(fs, 'fsyncSync', fd => {
+    if (fs.fstatSync(fd).isDirectory() && fs.existsSync(marker)) throw Error('MARKER_SYNC_FAILED');
+    sync(fd);
+  });
+  assert.throws(() => new PersonalDelivery(options), /MARKER_SYNC_FAILED/);
+  mock.mock.restore();
+  const d = new PersonalDelivery(options);
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'required');
+  assert.equal(read(d.file).version, 1);
+});
+
+test('X cycle retains primary exception when its final checkpoint also fails', async t => {
+  const x = new XWatcher(temporary(t));
+  const primary = Error('PRIMARY_FAILURE');
+  x.syncRequests = () => { x.markDirty(); throw primary; };
+  const rename = t.mock.method(fs, 'renameSync', () => { throw Error('CHECKPOINT_FAILED'); });
+  await assert.rejects(x.cycle(), error => error === primary);
+  assert.equal(rename.mock.callCount(), 1);
+  assert.ok(x.stateDirty);
+  await assert.rejects(x.cycle(), /CHECKPOINT_FAILED/);
+  assert.equal(rename.mock.callCount(), 2);
+  rename.mock.restore();
+  x.flushDirty();
+  assert.ok(!x.stateDirty);
+});
+
+test('SIGKILL after both directory sync and compensation fail keeps ambiguous disk state quarantined', async t => {
+  const options = temporary(t), d = new PersonalDelivery(options);
+  d.ingest(event);
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs';
+    import { PersonalDelivery } from '${new URL('../../src/telegram/telegram-delivery.mjs', import.meta.url)}';
+    const dir = process.argv[1];
+    const delivery = new PersonalDelivery({ dir, stateDir: dir, settings: ${settings.toString()} });
+    const sync = fs.fsyncSync;
+    fs.fsyncSync = fd => {
+      if (fs.fstatSync(fd).isDirectory()) {
+        fs.renameSync = () => { throw Error('ROLLBACK_FAILED'); };
+        throw Error('DIRECTORY_FAILED');
+      }
+      sync(fd);
+    };
+    await delivery.drain({ async call(method, body, opts) {
+      try { await opts.beforeRequest(); }
+      catch (error) {
+        if (error.cause?.message === 'DIRECTORY_FAILED' && error.errors?.[1]?.message === 'ROLLBACK_FAILED') {
+          process.kill(process.pid, 'SIGKILL');
+        }
+        throw error;
+      }
+      fs.writeFileSync(dir + '/sent', '1');
+    } });
+  `, options.dir], { timeout: 5000 });
+  assert.equal(child.signal, 'SIGKILL', child.stderr.toString());
+  assert.ok(!fs.existsSync(path.join(options.dir, 'sent')));
+  assert.equal(read(d.file).pending[key].inflight, true);
+  const resumed = new PersonalDelivery(options);
+  resumed.ingest(event);
+  let calls = 0;
+  await resumed.drain({ async call() { calls++; } });
+  assert.equal(calls, 0);
+  assert.equal(read(d.file).pending[key].uncertain, true);
+});
