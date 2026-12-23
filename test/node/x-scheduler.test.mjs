@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { computeNextWakeMs, resolveEventDriven, waitInterruptible } from '../../src/x/x-scheduler.mjs';
+import { computeNextWakeMs, resolveEventDriven, waitInterruptible, watchSettingsWake, xSettingsFingerprint } from '../../src/x/x-scheduler.mjs';
 import { XWatcher } from '../../src/x/x-watch.mjs';
 
 test('computeNextWakeMs wakes immediately for ready pending and caps idle sleep without busy waiting', () => {
@@ -102,4 +102,48 @@ test('XWatcher topHistoryJobs, findEarliestHistory, nextWakeDelayMs, and flushDi
   assert.equal(writes, 1);
   watcher.flushDirty();
   assert.equal(writes, 1);
+});
+
+test('watchSettingsWake wakes only on X-relevant settings changes and ignores unrelated files or offset updates', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'x-settings-watch-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'settings.json');
+  const writeAtomic = obj => {
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(obj));
+    fs.renameSync(tmp, file);
+  };
+  writeAtomic({ offset: 1, allowedIds: ['100'], users: { 100: { xTargets: {} } }, xRequests: {} });
+
+  let wakes = 0;
+  const handle = watchSettingsWake({
+    file,
+    debounceMs: 30,
+    readFingerprint: () => xSettingsFingerprint(JSON.parse(fs.readFileSync(file, 'utf8'))),
+    onWake: () => { wakes++; },
+  });
+  t.after(() => handle.close());
+
+  // 1. Unrelated file in same directory -> no wake
+  fs.writeFileSync(path.join(dir, 'health.json'), '{}');
+  await new Promise(r => setTimeout(r, 100));
+  assert.equal(wakes, 0);
+
+  // 2. settings.json offset-only change -> no wake
+  writeAtomic({ offset: 2, allowedIds: ['100'], users: { 100: { xTargets: {} } }, xRequests: {} });
+  await new Promise(r => setTimeout(r, 100));
+  assert.equal(wakes, 0);
+
+  // 3. Adding an X manual request -> wakes immediately
+  writeAtomic({
+    offset: 3,
+    allowedIds: ['100'],
+    users: { 100: { xTargets: {} } },
+    xRequests: { r1: { id: 'r1', type: 'manual', userId: '100', url: 'https://x.com/alice/status/1', at: 1000 } },
+  });
+  const deadline = Date.now() + 1500;
+  while (wakes === 0 && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.equal(wakes, 1);
 });

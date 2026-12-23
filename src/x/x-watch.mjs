@@ -13,7 +13,7 @@ import { readSettings, settingsFile } from '../telegram/telegram-settings.mjs';
 import { XArchive } from './x-archive.mjs';
 import { XPendingStore, syncDirectory } from './x-pending-store.mjs';
 import { XPendingIndex, XHistoryKeyIndex, selectPendingLegacy } from './x-pending-index.mjs';
-import { computeNextWakeMs, resolveEventDriven, waitInterruptible } from './x-scheduler.mjs';
+import { computeNextWakeMs, resolveEventDriven, waitInterruptible, watchSettingsWake, xSettingsFingerprint } from './x-scheduler.mjs';
 import { extractFxAvatar, extractFxHeader, fxOfficialCounts, normalizeFxPost, normalizeFxProfileAvatar, normalizeFxProfileHeader, normalizeFxTimeline, normalizeHistory, normalizeVxPost, normalizeVxProfileAvatar, parseXLink, quotedPost, validXAvatarUrl, validXHeaderUrl, validXUsername, xArchiveCategory, xAvatarIdOK, xHeaderIdOK } from './x-model.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -1549,18 +1549,29 @@ export async function run({env=process.env,args=process.argv}={}) {
   const watcher=new XWatcher({stateDir,root,env,settings:()=>readSettings(settingsFile(env))});
   log('X_WATCH_STARTED',{intervalSeconds:watcher.interval/1000,avatarEnabled:watcher.avatarEnabled,avatarIntervalSeconds:watcher.avatarInterval/1000,headerEnabled:watcher.headerEnabled,headerIntervalSeconds:watcher.headerInterval/1000,historyEnabled:env.X_HISTORY_ENABLED==='1',scheduler:watcher.schedulerMode,eventDriven:watcher.eventDriven});
   let stopping=false;
-  const stopController = new AbortController();
-  const stop=()=>{stopping=true;watcher.stopping=true;stopController.abort();watcher.childProcess?.kill('SIGTERM');watcher.poolProcess?.kill('SIGTERM');watcher.relationshipProcess?.kill('SIGTERM');};
+  let sleepController = null;
+  const wake = () => { sleepController?.abort(); };
+  const stop=()=>{stopping=true;watcher.stopping=true;wake();watcher.childProcess?.kill('SIGTERM');watcher.poolProcess?.kill('SIGTERM');watcher.relationshipProcess?.kill('SIGTERM');};
   for(const signal of ['SIGINT','SIGTERM'])process.on(signal,stop);
   const heartbeat=setInterval(()=>{try{watcher.health();}catch{stop();}},15000);
+  const settingsWatcher = watcher.eventDriven && !args.includes('--once')
+    ? watchSettingsWake({
+      file: settingsFile(env),
+      readFingerprint: () => xSettingsFingerprint(readSettings(settingsFile(env))),
+      onWake: wake,
+    })
+    : null;
   try {
     do {
       await watcher.cycle();
+      settingsWatcher?.sync();
       if(!args.includes('--once')&&!stopping) {
         const delay = watcher.eventDriven ? watcher.nextWakeDelayMs(Date.now()) : watcher.workInterval;
-        await waitInterruptible(delay, stopController.signal);
+        sleepController = new AbortController();
+        await waitInterruptible(delay, sleepController.signal);
+        sleepController = null;
       }
     } while(!stopping&&!args.includes('--once'));
-  } finally {clearInterval(heartbeat);await watcher.stop();for(const signal of ['SIGINT','SIGTERM'])process.off(signal,stop);}
+  } finally {settingsWatcher?.close();clearInterval(heartbeat);await watcher.stop();for(const signal of ['SIGINT','SIGTERM'])process.off(signal,stop);}
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)run().catch(error=>{log('X_WATCH_FATAL',{reason:safeReason(error)});process.exitCode=1;});

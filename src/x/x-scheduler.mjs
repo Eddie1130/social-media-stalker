@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
 /**
  * Event-driven wake scheduler for XWatcher (Epic #24, T06 / #33).
  *
@@ -48,4 +51,79 @@ export function waitInterruptible(ms, signal) {
     }, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+export function xSettingsFingerprint(settings) {
+  if (!settings || typeof settings !== 'object') return null;
+  const allowedIds = Array.isArray(settings.allowedIds) ? settings.allowedIds : [];
+  const xTargetsByUser = {};
+  for (const id of allowedIds) {
+    const targets = settings.users?.[id]?.xTargets;
+    if (targets && Object.keys(targets).length) xTargetsByUser[id] = targets;
+  }
+  return JSON.stringify({
+    allowedIds,
+    xTargets: xTargetsByUser,
+    xRequests: settings.xRequests || {},
+  });
+}
+
+/**
+ * Watch settings.json via kernel inotify (fs.watch) and wake the scheduler only
+ * when X-relevant fields (xRequests / xTargets / allowedIds) actually change.
+ * Silently degrades to the 60s safety-net timer if fs.watch is unavailable or errors.
+ */
+export function watchSettingsWake({ file, readFingerprint, onWake, debounceMs = 80 }) {
+  const dir = path.dirname(file);
+  const base = path.basename(file);
+  const safeRead = () => {
+    try {
+      return readFingerprint();
+    } catch {
+      return null;
+    }
+  };
+  let lastFingerprint = safeRead();
+  let timer = null;
+  let watcher = null;
+  let closed = false;
+
+  const checkAndWake = () => {
+    timer = null;
+    if (closed) return;
+    const next = safeRead();
+    if (next !== null && next !== lastFingerprint) {
+      lastFingerprint = next;
+      onWake();
+    }
+  };
+
+  try {
+    watcher = fs.watch(dir, { persistent: false }, (_eventType, filename) => {
+      if (closed) return;
+      if (filename && String(filename) !== base) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(checkAndWake, debounceMs);
+      if (typeof timer.unref === 'function') timer.unref();
+    });
+    watcher.on('error', () => {
+      try { watcher?.close(); } catch { /* ignore */ }
+      watcher = null;
+    });
+  } catch {
+    watcher = null;
+  }
+
+  return {
+    sync() {
+      const next = safeRead();
+      if (next !== null) lastFingerprint = next;
+    },
+    close() {
+      closed = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      try { watcher?.close(); } catch { /* ignore */ }
+      watcher = null;
+    },
+  };
 }
