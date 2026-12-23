@@ -130,8 +130,8 @@ def needs_attention(error):
 def atomic(file, value, *, sync=True, mode=0o600):
     file.parent.mkdir(parents=True, exist_ok=True)
     tmp = file.with_name(file.name + '.' + str(threading.get_ident()) + '.tmp')
-    with tmp.open('w', encoding='utf-8') as out:
-        os.chmod(tmp, mode)
+    with open(tmp, 'w', encoding='utf-8', opener=lambda p, flags: os.open(p, flags, mode)) as out:
+        os.chmod(out.fileno(), mode)
         json.dump(value, out)
         out.flush()
         if sync:

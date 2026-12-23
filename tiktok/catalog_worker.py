@@ -454,9 +454,9 @@ class Catalog:
             raise RuntimeError("TIKTOK_CATALOG_HISTORY_MISSING")
         self.db = sqlite3.connect(file, timeout=sqlite_timeout)
         self.db.execute(f"PRAGMA busy_timeout={int(sqlite_timeout * 1000)}")
+        # Keep TRUNCATE instead of WAL so read-only (:ro) viewer/export containers can query without -shm write access.
         self.db.execute("PRAGMA journal_mode=TRUNCATE")
         self.db.execute("PRAGMA synchronous=NORMAL")
-        self.db.execute("PRAGMA temp_store=MEMORY")
         os.chmod(file, 0o600)
         self.db.executescript(
             """

@@ -17,6 +17,8 @@ from .access import access_from_environment, control_gate_from_environment
 from .catalog_index import CatalogIndex, POST_HASH, first_value, validate_platform
 
 WEB_ROOT = Path(__file__).parent / "web"
+DISABLED_CHECK_INTERVAL = 30
+INITIAL_RETRY_INTERVAL = 15
 SECURITY_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
@@ -313,11 +315,11 @@ class ViewerServer(ThreadingHTTPServer):
     def _refresh(self):
         while not self._stop_index.is_set():
             if self.index.current is not None and not self.is_viewer_enabled():
-                self._stop_index.wait(min(self.interval, 30))
+                self._stop_index.wait(min(self.interval, DISABLED_CHECK_INTERVAL))
                 continue
             ok = self.index.refresh()
             # Retry quickly while initial startup index is not yet ready so Docker healthchecks recover promptly.
-            wait_seconds = self.interval if (ok or self.index.current is not None) else min(self.interval, 15)
+            wait_seconds = self.interval if (ok or self.index.current is not None) else min(self.interval, INITIAL_RETRY_INTERVAL)
             self._stop_index.wait(wait_seconds)
 
     def server_close(self):

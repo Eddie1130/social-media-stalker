@@ -3,7 +3,7 @@
 ## 2026-12-23｜NAS 磁碟 I/O 寫入放大與 SQLite 鎖爭用首波優化（#29、#30、#36）
 
 - **TikTok Catalog SQLite 與心跳降 I/O（`tiktok/catalog_worker.py`、`tiktok/worker.py`、`test/python/test_catalog_sqlite.py`）**：
-  - `catalog.sqlite` 改以 `PRAGMA journal_mode=TRUNCATE`、`PRAGMA synchronous=NORMAL` 與 `PRAGMA temp_store=MEMORY` 運行（完整相容唯讀 `:ro` 容器讀取），消除每次 `commit()` 在 btrfs CoW 觸發的 journal 建刪與目錄 metadata 寫入放大。
+  - `catalog.sqlite` 改以 `PRAGMA journal_mode=TRUNCATE` 與 `PRAGMA synchronous=NORMAL` 運行（完整相容唯讀 `:ro` 容器讀取），消除每次 `commit()` 在 btrfs CoW 觸發的 journal 建刪與目錄 metadata 寫入放大。
   - `tiktok/worker.py` 的 `atomic()` 支援 `sync` 與 `mode` 參數；`tiktok-watch` 與 `tiktok-catalog` 的易失性心跳檔 `health.json` 改以 `sync=False` 寫出（持久狀態與事件檔維持 `fsync`），且 `tiktok/catalog/health.json` 設為 `0644` 供唯讀匿名基線採樣腳本讀取。
 - **Archive Export 空轉心跳降寫入（`export_service/server.py`、`test/runtime/runtime_export.py`）**：
   - `export_service` 的 `HEARTBEAT_INTERVAL` 調整為 `30` 秒（Docker healthcheck 門檻 `120` 秒），且 `health.json` 心跳改為 `sync=False`（不再每 15 秒觸發檔案＋目錄雙 `fsync`），持久檔 `state.json`／`reports.json` 維持嚴格雙 `fsync`。
