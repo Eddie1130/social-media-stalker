@@ -178,7 +178,9 @@ function createCowDraft(root) {
         if (child.isDirty()) { dirtyChild = true; break; }
       }
       if (!copy && !dirtyChild) return base;
-      const out = copy || (isArr ? base.slice() : Object.assign(Object.getPrototypeOf(base) === null ? Object.create(null) : {}, base));
+      // Snapshotting a nested assignment must not detach live aliases in the draft.
+      const source = copy ?? base;
+      const out = isArr ? source.slice() : Object.assign(Object.create(Object.getPrototypeOf(source)), source);
       if (copy) {
         if (isArr) {
           for (let i = 0; i < out.length; i++) out[i] = unwrapIfProxy(out[i]);
@@ -210,6 +212,11 @@ function createCowDraft(root) {
         if (key === RAW_NODE) return node;
         if (arrayMaterialized) {
           const val = Reflect.get(copy, key, copy);
+          if (Object.hasOwn(copy, key) && isCopyable(val) && !isOwnedProxy(val)) {
+            // Array mutators must move the same draft that callers may still hold.
+            copy[key] = makeNode(val, markDirty).proxy;
+            return copy[key];
+          }
           return typeof val === 'function' ? val.bind(receiver) : val;
         }
         const cur = copy ?? base;

@@ -134,7 +134,7 @@ test('COW draft unwraps nested proxy wrappers and blocks post-commit mutations i
  assert.throws(()=>{retainedChild.v=77;},/COW_DRAFT_FINALIZED/);
  assert.throws(()=>{retainedList.push({v:66});},/COW_DRAFT_FINALIZED/);
  assert.throws(()=>{retainedObj.a=0;},/COW_DRAFT_FINALIZED/);
- retainedPlain.v=55;
+ assert.throws(()=>{retainedPlain.v=55;},/COW_DRAFT_FINALIZED/);
  assert.deepEqual(store.current(),diskBefore);
  assert.equal(store.current().list[0].v,88);
  assert.equal(store.current().list[store.current().list.length-1].v,99);
@@ -160,7 +160,7 @@ test('COW draft unwraps nested proxy wrappers and blocks post-commit mutations i
   let retained,plain;
   await s.transact(d=>{retained=d.list[1];d.list.shift();retained.v=88;d.list.push({v:99});plain=d.list[d.list.length-1];});
   assert.throws(()=>{retained.v=77;},/COW_DRAFT_FINALIZED/);
-  plain.v=55;
+  assert.throws(()=>{plain.v=55;},/COW_DRAFT_FINALIZED/);
   assert.equal(s.current().list[0].v,88);
   assert.equal(s.current().list[s.current().list.length-1].v,99);
   assert.deepEqual(s.current(),JSON.parse(fs.readFileSync(file,'utf8')));
@@ -307,4 +307,26 @@ test('COW draft handles complex nested owned-proxy insertion after materializati
   kept.v=77;
  });
  assert.deepEqual(sLen.current().list,[{k:1,v:77}]);
+});
+
+test('snapshotting a nested assignment preserves live aliases in the source draft', async t => {
+  const store = new AtomicStateStore({ file: fixture(t), initial: { a: { i: 0 }, b: {} } });
+  await store.transact(d => {
+    d.b.ref = d.a;
+    d.c = { copy: d.b };
+    d.a.i = 4;
+  });
+  assert.equal(store.current().b.ref.i, 4);
+  assert.equal(store.current().c.copy.ref.i, 0);
+});
+
+test('materialized array elements retain identity through reorder', async t => {
+  const store = new AtomicStateStore({ file: fixture(t), initial: { list: [{ i: 0 }] } });
+  await store.transact(d => {
+    d.list.push({ i: 2 });
+    const item = d.list[0];
+    d.list.reverse();
+    item.i = 4;
+  });
+  assert.deepEqual(store.current().list, [{ i: 2 }, { i: 4 }]);
 });
