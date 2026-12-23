@@ -2,6 +2,7 @@ import { adminStatus } from './admin-status.mjs';
 import {createPressurePublisher} from '../shared/archive-pressure.mjs';
 import { writeSnapshot } from '../shared/atomic-state-store.mjs';
 import { DeliveryBroker } from './telegram-delivery-broker.mjs';
+import { TikTokEventDispatcher, resolveDispatcherMode } from './event-dispatcher.mjs';
 import { snapshot as performanceSnapshot, record } from '../shared/performance-metrics.mjs';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { platformStatus, archiveHistoryScope } from './platform-status.mjs';
@@ -136,11 +137,14 @@ export async function run({ env = process.env, args = process.argv } = {}) {
   const manual = isolated ? null : new ManualDelivery({ root: env.IG_ARCHIVE_DIR || '/downloads', dir, stateDir, settings: () => settings, log });
   const xDelivery = isolated || env.X_ENABLED === '0' ? null : new XDelivery({ root: env.IG_ARCHIVE_DIR || '/downloads', dir, stateDir, settings: () => settings, log });
   const ttDelivery = isolated ? null : new TikTokDelivery({ root: env.IG_ARCHIVE_DIR || "/downloads", dir, stateDir, settings: () => settings, log });
+  const ttDispatcher = !isolated && resolveDispatcherMode(env) === 'unified'
+    ? new TikTokEventDispatcher(path.join(stateDir, 'tiktok/events'), { logFn: log })
+    : null;
   const ttOk = { video: true, notice: true, content: true, story: true };
   const store=new SettingsStore({file:settingsFile(env),initial:settings});
   const earlyAcknowledged=new Map();
   let broker;
-  const transact=async mutate=>{const started=performance.now(),previous=JSON.stringify(settings);settings=await store.transact(mutate);if(JSON.stringify(settings)!==previous)broker?.update(settings);record('settings_commit',performance.now()-started);};
+  const transact=async mutate=>{const started=performance.now(),prevVersion=store.version;settings=await store.transact(mutate);if(store.version!==prevVersion)broker?.update(settings);record('settings_commit',performance.now()-started);};
   const persistSettings = async () => {const snapshot=structuredClone(settings);await transact(()=>snapshot);};
   const cachedPlatformRead = createCachedJsonReader();
   const describe = id => describeUser(settings, id, stateDir, env.WATCHDOG_STATE_DIR || env.IG_WATCHDOG_DIR || '/app/watchdog-state');
@@ -276,7 +280,7 @@ export async function run({ env = process.env, args = process.argv } = {}) {
     }
     async function tikTokDispatch(lane) {
       do {
-        ttOk[lane] = await ttDelivery.drain(client, { stopping: () => stopping, lane });
+        ttOk[lane] = await ttDelivery.drain(client, { stopping: () => stopping, lane, dispatcher: ttDispatcher });
         if (!args.includes("--once")) await wait(1000);
       } while (!stopping && !args.includes("--once"));
     }

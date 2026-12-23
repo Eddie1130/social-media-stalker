@@ -252,6 +252,37 @@ export class XPendingIndex {
     const quiet = this._peekTop(this.quietHeap, limit, activeSet);
     return interleavePending(live, quiet, limit);
   }
+
+  hasReady(now, activeNames = null) {
+    this._promoteDueRetries(now);
+    const activeSet = activeNames ? (activeNames instanceof Set ? activeNames : new Set(activeNames)) : null;
+    return this._peekTop(this.liveHeap, 1, activeSet).length > 0 ||
+      this._peekTop(this.quietHeap, 1, activeSet).length > 0;
+  }
+
+  earliestRetryAt(activeNames = null) {
+    const activeSet = activeNames ? (activeNames instanceof Set ? activeNames : new Set(activeNames)) : null;
+    const skipped = [];
+    let found = null;
+    while (this.retryHeap.size > 0) {
+      const top = this.retryHeap.peek();
+      if (!this._isCurrent(top)) {
+        this.retryHeap.pop();
+        continue;
+      }
+      const entry = this.entries.get(top.id);
+      if (activeSet && !activeSet.has(entry.name)) {
+        skipped.push(this.retryHeap.pop());
+        continue;
+      }
+      found = top.retryAt;
+      break;
+    }
+    for (let i = 0; i < skipped.length; i++) {
+      this.retryHeap.push(skipped[i]);
+    }
+    return found;
+  }
 }
 
 export class XHistoryKeyIndex {
