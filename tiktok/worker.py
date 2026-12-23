@@ -212,9 +212,9 @@ _probe_locks = WeakValueDictionary()
 
 
 def _media_identity(file):
-    if not os.access(file, os.R_OK):
-        raise PermissionError('TIKTOK_MEDIA_UNREADABLE')
     info = file.stat()
+    if not os.access(file, os.R_OK):
+        raise PermissionError(errno.EACCES, 'TIKTOK_MEDIA_UNREADABLE')
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 

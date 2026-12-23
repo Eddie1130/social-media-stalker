@@ -1,6 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import importlib.util
 import json
+import os
 from pathlib import Path
 import queue
 import shutil
@@ -15,6 +17,10 @@ from types import SimpleNamespace
 spec = importlib.util.spec_from_file_location('tiktok_worker', Path(__file__).resolve().parents[2] / 'tiktok/worker.py')
 w = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(w)
+
+err_spec = importlib.util.spec_from_file_location('tiktok_catalog_errors', Path(__file__).resolve().parents[2] / 'tiktok/catalog_errors.py')
+catalog_errors = importlib.util.module_from_spec(err_spec)
+err_spec.loader.exec_module(catalog_errors)
 
 
 class TikTokWorkerTests(unittest.TestCase):
@@ -267,9 +273,66 @@ class TikTokWorkerTests(unittest.TestCase):
                 with self.subTest(value=value), self.assertRaises(ValueError):
                     w.video_duration(file)
             self.assertEqual(w.video_duration(file), 1.5)
-            with patch.object(w.os, 'access', return_value=False), self.assertRaises(PermissionError):
+            with patch.object(w.os, 'access', return_value=False), self.assertRaises(PermissionError) as denied:
                 w.video_duration(file)
+            self.assertEqual(denied.exception.errno, errno.EACCES)
             self.assertEqual(probe.call_count, len(invalid) + 1)
+
+    def test_video_duration_missing_and_access_denied_preserve_errno_and_classification(self):
+        missing = self.root / 'missing.mp4'
+        cached = self.root / 'cached.mp4'
+        cached.write_bytes(b'clip')
+        with patch.object(w, '_durations', w.OrderedDict()), patch.object(
+                w.subprocess, 'check_output', return_value=b'2.5') as probe:
+            with self.assertRaises(FileNotFoundError) as missing_err:
+                w.video_duration(missing)
+            self.assertEqual(missing_err.exception.errno, errno.ENOENT)
+            self.assertTrue(w.needs_attention(missing_err.exception))
+            self.assertEqual(
+                catalog_errors.classify_failure(missing_err.exception),
+                catalog_errors.Failure('parse_contract', 'TIKTOK_PROVIDER_FAILED', False),
+            )
+            self.assertEqual(catalog_errors.safe_diagnostic(missing_err.exception)['errno'], errno.ENOENT)
+            self.assertEqual(probe.call_count, 0)
+
+            self.assertEqual(w.video_duration(cached), 2.5)
+            self.assertEqual(probe.call_count, 1)
+
+            with patch.object(w.os, 'access', return_value=False), self.assertRaises(PermissionError) as mocked_denied:
+                w.video_duration(cached)
+            self.assertEqual(mocked_denied.exception.errno, errno.EACCES)
+            self.assertTrue(w.needs_attention(mocked_denied.exception))
+            self.assertEqual(
+                catalog_errors.classify_failure(mocked_denied.exception),
+                catalog_errors.Failure('storage', 'TIKTOK_STORAGE_FAILED', False),
+            )
+            self.assertEqual(catalog_errors.safe_diagnostic(mocked_denied.exception)['errno'], errno.EACCES)
+            self.assertEqual(probe.call_count, 1)
+
+            if hasattr(os, 'geteuid') and os.geteuid() != 0:
+                cached.chmod(0o000)
+                try:
+                    with self.assertRaises(PermissionError) as real_denied:
+                        w.video_duration(cached)
+                finally:
+                    cached.chmod(0o600)
+                self.assertEqual(real_denied.exception.errno, errno.EACCES)
+                self.assertTrue(w.needs_attention(real_denied.exception))
+                self.assertEqual(
+                    catalog_errors.classify_failure(real_denied.exception),
+                    catalog_errors.Failure('storage', 'TIKTOK_STORAGE_FAILED', False),
+                )
+                self.assertEqual(probe.call_count, 1)
+
+            self.assertEqual(w.video_duration(cached), 2.5)
+            self.assertEqual(probe.call_count, 1)
+
+            cached.unlink()
+            with self.assertRaises(FileNotFoundError) as deleted_err:
+                w.video_duration(cached)
+            self.assertEqual(deleted_err.exception.errno, errno.ENOENT)
+            self.assertTrue(w.needs_attention(deleted_err.exception))
+            self.assertEqual(probe.call_count, 1)
 
     def test_video_duration_lru_refreshes_hits(self):
         files = [self.root / f'{index}.mp4' for index in range(257)]
