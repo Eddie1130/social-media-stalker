@@ -2,7 +2,7 @@ const names = new Set(['settings_commit','event_loop','api_slot','api_http','rep
 const dimensions = { platform:['ig','x','tt'], lane:['interactive','media','notice','story','video','content'], kind:['post','repost','story','profile','like'], outcome:['ok','error','retry','cancelled'] };
 const bounds = [1,5,10,25,50,100,250,500,1000,2000,5000,10000,30000,60000,180000,Infinity];
 
-export const STATE_CATEGORIES = new Set([
+const STATE_CATEGORY_LIST = [
   'settings',
   'health',
   'issues',
@@ -16,20 +16,32 @@ export const STATE_CATEGORIES = new Set([
   'x_worker',
   'x_job',
   'x_pending_blob',
+  'x_delivery',
+  'tiktok_delivery',
   'telegram_delivery',
   'telegram_rate',
   'event_queue',
   'media_manifest',
   'watchdog',
   'other',
-]);
+];
+const STATE_CATEGORY_SET = new Set(STATE_CATEGORY_LIST);
+export const STATE_CATEGORIES = Object.freeze([...STATE_CATEGORY_LIST]);
 
 const STATE_MODES = new Set(['atomic', 'snapshot']);
 const STATE_OUTCOMES = new Set(['ok', 'error']);
 const HEX64_JSON = /^[a-f0-9]{64}\.json$/;
+const NUMERIC_JSON = /^\d+\.json$/;
 
 function round3(value) {
   return Math.round(value * 1000) / 1000;
+}
+
+function assertValidTimestamp(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw Error('INVALID_STATE_WRITE_METRIC');
+  }
+  return value;
 }
 
 /**
@@ -48,8 +60,9 @@ export function classifyStateFile(file) {
   const grandSlash = grandPart.lastIndexOf('/');
   const grandParent = grandSlash === -1 ? grandPart : grandPart.slice(grandSlash + 1);
 
-  if (base === 'settings.json') return 'settings';
   if (base === 'health.json') return 'health';
+  if (base === 'settings.json') return 'settings';
+  if (parent.includes('watchdog') || base.startsWith('watchdog')) return 'watchdog';
   if (base === 'issues.json') return 'issues';
   if (base === 'archive-layout.json') return 'archive_layout';
   if (base === 'instagram-profile-enrichment.json') return 'ig_profile_enrichment';
@@ -57,15 +70,16 @@ export function classifyStateFile(file) {
   if (base.startsWith('watch-media-') && base.endsWith('.json')) return 'ig_story_watch';
   if (base.startsWith('archive-') && base.endsWith('.json')) return 'ig_story_archive';
   if (base.startsWith('catalog-') && base.endsWith('.json')) return 'ig_catalog';
-  if (base === 'delivery.json' || base === 'x-delivery.json' || base === 'manual-delivery.json' || base.startsWith('tiktok-delivery')) return 'telegram_delivery';
-  if (base === 'rate.json' || base.startsWith('telegram-rate')) return 'telegram_rate';
+  if (parent === 'tiktok' && base === 'x-delivery.json') return 'tiktok_delivery';
+  if (base === 'x-delivery.json') return 'x_delivery';
+  if (base === 'delivery.json' || base === 'manual-delivery.json') return 'telegram_delivery';
+  if (base === 'api-rate.json' || base === 'rate.json' || base.startsWith('telegram-rate')) return 'telegram_rate';
   if ((parent === 'manual' && base === 'cache.json') || (grandParent === 'manual' && parent === 'jobs')) return 'ig_manual';
   if (base === 'worker.json' || (parent === 'x' && base === 'state.json')) return 'x_worker';
   if (grandParent === 'x' && parent === 'jobs') return 'x_job';
   if (parent === 'pending') return 'x_pending_blob';
   if (parent === 'events' || parent === 'outbox' || HEX64_JSON.test(base)) return 'event_queue';
-  if (base === 'media_manifest.json' || base === 'manifest.json') return 'media_manifest';
-  if (base.startsWith('watchdog') || parent.includes('watchdog')) return 'watchdog';
+  if (base === 'media_manifest.json' || base === 'manifest.json' || base === 'history.json' || (parent === 'posts' && NUMERIC_JSON.test(base))) return 'media_manifest';
   return 'other';
 }
 
@@ -113,16 +127,17 @@ export class PerformanceMetrics {
     now = this.clock(),
   } = {}) {
     const resolvedCategory = category !== undefined ? category : classifyStateFile(file);
-    if (!STATE_CATEGORIES.has(resolvedCategory) || !STATE_MODES.has(mode) || !STATE_OUTCOMES.has(outcome)) {
+    if (!STATE_CATEGORY_SET.has(resolvedCategory) || !STATE_MODES.has(mode) || !STATE_OUTCOMES.has(outcome)) {
       throw Error('INVALID_STATE_WRITE_METRIC');
     }
     if (!Number.isFinite(bytes) || !Number.isFinite(stringifyMs) || !Number.isFinite(fsyncMs) || !Number.isFinite(totalMs)) {
       throw Error('INVALID_STATE_WRITE_METRIC');
     }
+    const safeNow = assertValidTimestamp(now);
     const safeBytes = Math.max(0, bytes);
     const safeStringifyMs = Math.max(0, stringifyMs);
     const safeFsyncMs = Math.max(0, fsyncMs);
-    const safeTotalMs = Math.max(0, totalMs);
+    const safeTotalMs = Math.max(Math.max(0, totalMs), safeStringifyMs + safeFsyncMs);
     const key = `${resolvedCategory}:${mode}`;
     let row = this.stateWrites.get(key);
     if (!row) {
@@ -140,8 +155,8 @@ export class PerformanceMetrics {
         fsyncMsMax: 0,
         totalMsSum: 0,
         totalMsMax: 0,
-        firstAt: now,
-        lastAt: now,
+        firstAt: safeNow,
+        lastAt: safeNow,
       };
       this.stateWrites.set(key, row);
     }
@@ -156,22 +171,23 @@ export class PerformanceMetrics {
     if (safeFsyncMs > row.fsyncMsMax) row.fsyncMsMax = safeFsyncMs;
     row.totalMsSum += safeTotalMs;
     if (safeTotalMs > row.totalMsMax) row.totalMsMax = safeTotalMs;
-    if (now < row.firstAt) row.firstAt = now;
-    if (now > row.lastAt) row.lastAt = now;
+    if (safeNow < row.firstAt) row.firstAt = safeNow;
+    if (safeNow > row.lastAt) row.lastAt = safeNow;
     this.stateWriteDirty = true;
   }
 
   stateWriteSnapshot({ force = false, now = this.clock() } = {}) {
+    const safeNow = assertValidTimestamp(now);
     if (
       !force &&
       this.stateWriteCache &&
-      (!this.stateWriteDirty || (now >= this.stateWriteCacheAt && now - this.stateWriteCacheAt < this.stateWriteThrottleMs))
+      (!this.stateWriteDirty || (safeNow >= this.stateWriteCacheAt && safeNow - this.stateWriteCacheAt < this.stateWriteThrottleMs))
     ) {
       return this.stateWriteCache;
     }
     const categories = [];
     for (const row of this.stateWrites.values()) {
-      categories.push({
+      categories.push(Object.freeze({
         category: row.category,
         mode: row.mode,
         count: row.count,
@@ -187,15 +203,16 @@ export class PerformanceMetrics {
         totalMsMax: round3(row.totalMsMax),
         firstAt: row.firstAt,
         lastAt: row.lastAt,
-      });
+      }));
     }
-    this.stateWriteCache = { generatedAt: now, categories };
-    this.stateWriteCacheAt = now;
+    this.stateWriteCache = Object.freeze({ generatedAt: safeNow, categories: Object.freeze(categories) });
+    this.stateWriteCacheAt = safeNow;
     this.stateWriteDirty = false;
     return this.stateWriteCache;
   }
 
   snapshot({ forceStateWrites = false, now = this.clock() } = {}) {
+    const safeNow = assertValidTimestamp(now);
     return {
       dropped: this.dropped,
       series: [...this.data.values()].map(row => {
@@ -219,7 +236,7 @@ export class PerformanceMetrics {
           p95: percentile(0.95),
         };
       }),
-      stateWrites: this.stateWriteSnapshot({ force: forceStateWrites, now }),
+      stateWrites: this.stateWriteSnapshot({ force: forceStateWrites, now: safeNow }),
     };
   }
 }

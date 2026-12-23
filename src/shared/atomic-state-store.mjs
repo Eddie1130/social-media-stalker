@@ -6,13 +6,17 @@ import { recordStateWrite } from './performance-metrics.mjs';
 
 export async function writeSnapshot(file, value, preSerialized, meta = null) {
   const started = performance.now();
+  const externalStringifyMs = preSerialized !== undefined && Number.isFinite(meta?.stringifyMs)
+    ? Math.max(0, meta.stringifyMs)
+    : 0;
   let outcome = 'error';
   let bytes = 0;
-  let stringifyMs = Number.isFinite(meta?.stringifyMs) ? Math.max(0, meta.stringifyMs) : 0;
+  let stringifyMs = externalStringifyMs;
   let fsyncMs = 0;
   let tmp = null;
   let handle;
   let renamed = false;
+  let primaryError = null;
   try {
     if (!(await fs.stat(path.dirname(file))).isDirectory()) throw Error('STATE_DIRECTORY_MISSING');
     let payload;
@@ -20,32 +24,53 @@ export async function writeSnapshot(file, value, preSerialized, meta = null) {
       payload = preSerialized;
     } else {
       const stringifyStarted = performance.now();
-      payload = JSON.stringify(value);
-      stringifyMs = performance.now() - stringifyStarted;
+      try {
+        payload = JSON.stringify(value);
+      } finally {
+        stringifyMs = performance.now() - stringifyStarted;
+      }
     }
+    if (typeof payload !== 'string') throw Error('STATE_SERIALIZATION_UNDEFINED');
     bytes = Buffer.byteLength(payload, 'utf8');
     tmp = `${file}.${randomUUID()}.tmp`;
     handle = await fs.open(tmp, 'wx', 0o600);
     await handle.writeFile(payload);
     const syncStarted = performance.now();
-    await handle.sync();
-    fsyncMs = performance.now() - syncStarted;
-    await handle.close(); handle = null;
+    try {
+      await handle.sync();
+    } finally {
+      fsyncMs = performance.now() - syncStarted;
+    }
+    const closing = handle;
+    handle = null;
+    await closing.close();
     await fs.rename(tmp, file);
     renamed = true;
     outcome = 'ok';
+  } catch (error) {
+    primaryError = error;
+    throw error;
   } finally {
-    if (handle) await handle.close();
-    if (tmp && !renamed) await fs.rm(tmp, { force: true });
-    recordStateWrite({
-      file,
-      mode: 'snapshot',
-      bytes,
-      stringifyMs,
-      fsyncMs,
-      totalMs: performance.now() - started,
-      outcome,
-    });
+    if (handle) {
+      const closing = handle;
+      handle = null;
+      try { await closing.close(); } catch (closeError) { if (!primaryError) primaryError = closeError; }
+    }
+    if (tmp && !renamed) {
+      try { await fs.rm(tmp, { force: true }); } catch {}
+    }
+    try {
+      const ioMs = Math.max(0, performance.now() - started);
+      recordStateWrite({
+        file,
+        mode: 'snapshot',
+        bytes,
+        stringifyMs,
+        fsyncMs,
+        totalMs: ioMs + externalStringifyMs,
+        outcome,
+      });
+    } catch {}
   }
 }
 
@@ -274,8 +299,26 @@ export class AtomicStateStore {
       }
       const next = usedDraft ? finalize() : deepCloneUnwrap(replacement);
       const stringifyStarted = performance.now();
-      const nextSerialized = JSON.stringify(next);
-      const stringifyMs = performance.now() - stringifyStarted;
+      let nextSerialized;
+      let stringifyMs = 0;
+      try {
+        nextSerialized = JSON.stringify(next);
+        stringifyMs = performance.now() - stringifyStarted;
+      } catch (error) {
+        stringifyMs = performance.now() - stringifyStarted;
+        try {
+          recordStateWrite({
+            file: this.file,
+            mode: 'snapshot',
+            bytes: 0,
+            stringifyMs,
+            fsyncMs: 0,
+            totalMs: stringifyMs,
+            outcome: 'error',
+          });
+        } catch {}
+        throw error;
+      }
       try {
         if (this.persisted && nextSerialized === this.serialized) {
           await fs.stat(this.file);

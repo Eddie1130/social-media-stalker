@@ -3,8 +3,8 @@
 ## 2026-12-23｜狀態檔寫入儀表化與靜態盤點文件（#30）
 
 - **共用狀態寫入匿名儀表化（`src/shared/performance-metrics.mjs`、`src/shared/atomic-state-store.mjs`、`src/shared/error-monitor.mjs`、`test/node/performance-metrics.test.mjs`）**：
-  - 於 `PerformanceMetrics` 新增 19 類白名單匿名分類器 `classifyStateFile()`、`recordStateWrite()` 與預設 1 秒快取節流的 `stateWriteSnapshot()`，隨 `snapshot().stateWrites` 輸出至健康檔（僅記錄類別、模式、次數、錯誤數、UTF-8 位元組數、`stringify`／`fsync`／總耗時，絕不輸出內容或真實路徑）。
-  - 在 `writeSnapshot()`（含 `AtomicStateStore.transact()` 預序列化耗時傳遞）與 `atomic()` 接入寫入量測；本機 2,000 次微基準純儀表開銷平均 `1.14 µs／次`（遠低於 1% CPU 門檻），並補齊合成路徑與隱私洩漏防護回歸測試。
+  - 於 `PerformanceMetrics` 新增 21 類唯讀白名單匿名分類器 `classifyStateFile()`（區分 `watchdog-state/delivery.json`、`tiktok/x-delivery.json`、`x-delivery.json`、`api-rate.json` 等實際路徑）、`recordStateWrite()`（驗證非負有限 `now` 時間戳與 `totalMs >= stringifyMs + fsyncMs`）與預設 1 秒快取節流且深層凍結回傳值之 `stateWriteSnapshot()`，隨 `snapshot().stateWrites` 輸出至健康檔（絕不輸出內容或真實路徑）。
+  - 在 `writeSnapshot()`（含 `AtomicStateStore.transact()` 預序列化耗時傳遞與失敗保護）與 `atomic()` 接入寫入量測；`< 1% CPU` 開銷門檻目前標記為尚未驗證（待等價工作負載 CPU 對照），並補齊合成路徑、故障注入與隱私／不可變防線回歸測試。
   - 順帶修正 `AtomicStateStore` COW 草稿在父陣列變更（如 `push`／`shift`）後，先前已取得之陣列元素子 proxy 後續寫入遭 `ensureCopy()` 清空 `children` 而靜默遺失的正確性缺陷，並補齊回歸測試（`test/node/atomic-state-store.test.mjs`）。
 - **狀態檔盤點表（`docs/performance/state-inventory.md`、`docs/README.md`）**：
   - 靜態盤點全系統狀態檔並標記高頻小變更（`x_worker`、`telegram_delivery`、`ig_catalog`、`ig_story_*`、`ig_relationships` 等）vs 低頻設定（`settings`、`archive_layout`、`issues` 等保持 JSON），預留 NAS 24 小時實測欄位待部署後採樣填入。

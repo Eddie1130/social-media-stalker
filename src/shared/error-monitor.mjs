@@ -25,27 +25,43 @@ export function atomic(file, value) {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const stringifyStarted = performance.now();
-    const payload = JSON.stringify(value);
-    stringifyMs = performance.now() - stringifyStarted;
+    let payload;
+    try {
+      payload = JSON.stringify(value);
+    } finally {
+      stringifyMs = performance.now() - stringifyStarted;
+    }
+    if (typeof payload !== 'string') throw Error('STATE_SERIALIZATION_UNDEFINED');
     bytes = Buffer.byteLength(payload, 'utf8');
     tmp = file + '.' + randomUUID() + '.tmp';
     const fd = fs.openSync(tmp, 'wx', 0o600);
+    let writeFailed = false;
     try {
       fs.writeFileSync(fd, payload);
       const syncStarted = performance.now();
-      fs.fsyncSync(fd);
-      fsyncMs = performance.now() - syncStarted;
+      try {
+        fs.fsyncSync(fd);
+      } finally {
+        fsyncMs = performance.now() - syncStarted;
+      }
+    } catch (error) {
+      writeFailed = true;
+      throw error;
     } finally {
-      fs.closeSync(fd);
+      if (writeFailed) {
+        try { fs.closeSync(fd); } catch {}
+      } else {
+        fs.closeSync(fd);
+      }
     }
     fs.renameSync(tmp, file);
     renamed = true;
     outcome = 'ok';
   } finally {
     if (tmp && !renamed) { try { fs.unlinkSync(tmp); } catch {} }
-    const totalMs = performance.now() - started;
-    record('settings_commit', totalMs, { outcome });
-    recordStateWrite({ file, mode: 'atomic', bytes, stringifyMs, fsyncMs, totalMs, outcome });
+    const totalMs = Math.max(0, performance.now() - started);
+    try { record('settings_commit', totalMs, { outcome }); } catch {}
+    try { recordStateWrite({ file, mode: 'atomic', bytes, stringifyMs, fsyncMs, totalMs, outcome }); } catch {}
   }
 }
 export function load(file, fallback) {
