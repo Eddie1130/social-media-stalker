@@ -83,11 +83,17 @@ def _check_safe_sqlite_path(db_path):
 def _open_archive_db(db_path):
     _check_safe_sqlite_path(db_path)
     conn = sqlite3.connect(str(db_path), timeout=5.0, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(SCHEMA)
-    conn.commit()
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        # Read-only containers have no scratch filesystem for SQLite temp sorts or index builds.
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.executescript(SCHEMA)
+        conn.commit()
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 

@@ -268,3 +268,43 @@ class ViewerAvatarStoreTest(TestCase):
         self.assertEqual(store._flush_batch(batch), (0, 0, False))
         self.assertFalse(store.conn.in_transaction)
         self.assertIsNone(store._read_existing("x", "98"))
+
+    def test_open_archive_db_uses_memory_temp_store_for_legacy_index_migration(self):
+        db_path = self.cache / "avatars.sqlite3"
+        with closing(sqlite3.connect(db_path)) as legacy:
+            legacy.execute("PRAGMA journal_mode=WAL")
+            legacy.executescript("""
+                CREATE TABLE avatars (
+                    platform TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    suffix TEXT NOT NULL,
+                    data BLOB NOT NULL,
+                    size INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    source_key TEXT NOT NULL,
+                    fetched_at INTEGER NOT NULL,
+                    PRIMARY KEY (platform, account_id)
+                );
+                CREATE INDEX idx_avatars_platform_size ON avatars(platform, size);
+            """)
+            legacy.executemany(
+                "INSERT INTO avatars VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    ("x", str(i), "jpg", JPEG_A, len(JPEG_A), f"{i:064x}", f"{i:032x}", 1700000000)
+                    for i in range(1, 50)
+                ],
+            )
+            legacy.commit()
+
+        store = AvatarSQLiteArchive(db_path, self.downloads, background=False)
+        self.addCleanup(store.close)
+        # PRAGMA temp_store == 2 (MEMORY) avoids disk temp files in read-only containers during CREATE INDEX.
+        self.assertEqual(store.conn.execute("PRAGMA temp_store").fetchone()[0], 2)
+        plan = " ".join(
+            row[3] for row in store.conn.execute(
+                "EXPLAIN QUERY PLAN SELECT account_id, source_key FROM avatars WHERE platform=?",
+                ("x",),
+            )
+        )
+        self.assertIn("idx_avatars_platform_account_source", plan)
+        self.assertEqual(store.health()["byPlatform"]["x"], 49)

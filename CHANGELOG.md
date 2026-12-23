@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-23｜修正 Archive Viewer 唯讀容器建立頭像覆蓋索引時觸發 SQLite `disk I/O error`
+
+- **頭像 SQLite 改用記憶體暫存排序並補齊失敗連線清理（`viewer/avatar_store.py`、`test/python/test_viewer_avatar_store.py`）**：
+  - 在 `_open_archive_db()` 執行 `SCHEMA` 前設定 `PRAGMA temp_store=MEMORY`（與 `shared/relationship_export.py`、`viewer/catalog_index.py` 一致），並於初始化異常時關閉連線，修正 `archive-viewer`（`read_only: true` 且無 `/tmp` tmpfs）對既有大量資料的 `avatars.sqlite3` 建立 `idx_avatars_platform_account_source` 索引時因無法建立磁碟暫存檔觸發 `SQLITE_IOERR_GETTEMPPATH`（`disk I/O error`）而開機崩潰循環的問題。
+
 ## 2026-12-23｜Chromium 剖析、有界瀏覽器生命週期與快取移出 HDD（#41、#42）
 
 - **Chromium PSS／洩漏／快取剖析報告（`docs/performance/chromium-profile.md`、`docs/README.md`）**：
