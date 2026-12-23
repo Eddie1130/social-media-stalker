@@ -22,3 +22,5 @@ node bench/compare.mjs bench/results/before.json bench/results/after.json
 - `x-pending`：比較 `legacy`（全量排序）與 `indexed`（持續維護優先佇列，T04）在各規模下的 wall time、CPU time、peak RSS 與輸出 checksum 一致性。
 - `state-store`：量測 `AtomicStateStore.transact()` 在 `64 KiB`、`512 KiB`、`2 MiB` 狀態下的序列化、複製與寫入成本（T07）。
 - `tiktok-scan`：比較四 lane 各自掃描事件目錄與單次統一掃描（T12）的磁碟讀取次數與 CPU 成本。
+- `x-persist`：量測 `x-watch.persist()`（`atomic()` + `syncDirectory()`）在 `1,000`、`10,000` 筆 pending 狀態下的寫入位元組、CPU 與 event loop 延遲。
+- `ingest-personal`：量測 `ingestPersonalEvents()` 批次讀取、寫入與刪除個人事件檔的吞吐與 CPU 成本。

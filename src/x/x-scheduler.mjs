@@ -127,3 +127,42 @@ export function watchSettingsWake({ file, readFingerprint, onWake, debounceMs = 
     },
   };
 }
+
+/**
+ * Bounded sliding-window wake counter for hourly wakeup observability (Epic #24, T06 / #33).
+ */
+export class WakeCounter {
+  constructor({ windowMs = 3_600_000, maxEntries = 4096 } = {}) {
+    this.windowMs = windowMs;
+    this.maxEntries = maxEntries;
+    this.timestamps = [];
+    this.total = 0;
+    this.lastReason = 'startup';
+  }
+
+  record(reason = 'timer', now = Date.now()) {
+    this.total++;
+    this.lastReason = reason;
+    this.timestamps.push(now);
+    this._prune(now);
+    if (this.timestamps.length > this.maxEntries) {
+      this.timestamps.splice(0, this.timestamps.length - this.maxEntries);
+    }
+  }
+
+  _prune(now) {
+    const cutoff = now - this.windowMs;
+    let drop = 0;
+    while (drop < this.timestamps.length && this.timestamps[drop] < cutoff) drop++;
+    if (drop > 0) this.timestamps.splice(0, drop);
+  }
+
+  snapshot(now = Date.now()) {
+    this._prune(now);
+    return {
+      wakesLastHour: this.timestamps.length,
+      totalWakes: this.total,
+      lastWakeReason: this.lastReason,
+    };
+  }
+}

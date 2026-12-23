@@ -22,7 +22,8 @@
   - 完成 DS224+ 25.45 小時（1,417 筆）唯讀匿名基線採樣與分析，確認 Chromium 容器群（`tiktok-catalog` + `ig-watch` + `resolver`）佔用 ~1.60 GiB RAM 與主要 CPU／磁碟寫入，據此確立 T14／T15／#50 為最高優先、Rust 重寫（#49）目前維持 No-Go。
 - **X Worker O(n) 排序消除與事件驅動排程（`src/x/x-watch.mjs`、`src/x/x-pending-index.mjs`、`src/x/x-scheduler.mjs`、`docker/compose.x.yml`、`.env.example`、`docs/operations/x.md`）**：
   - 以單趟 `findEarliestHistory()` 與 `topHistoryJobs(50)` 取代 `hasRunnableHistory`、`startNextHistory` 與 `health()` 的全量歷史排序。
-  - 新增 `X_EVENT_DRIVEN=0|1`（預設 `0`）事件驅動排程與可中斷睡眠，有待處理任務時立即續跑（仍受 15 秒預算與 `archive-pressure` 並行上限節流，不提高外部 API 頻率），無工作時依最早到期排程睡眠（上限 60 秒）；並透過 `fs.watch` 監看 `settings.json`（僅在 `xRequests`／`xTargets`／`allowedIds` 異動時喚醒，失敗自動降級 60 秒安全網），消除手動 X 下載與歷史請求喚醒延遲。
+  - 新增 `X_EVENT_DRIVEN=0|1`（預設 `0`）事件驅動排程與可中斷睡眠，有待處理任務時立即續跑（仍受 15 秒預算與 `archive-pressure` 並行上限節流，不提高外部 API 頻率），無工作時依最早到期排程睡眠（上限 60 秒）；並透過 `fs.watch` 監看 `settings.json`（僅在 `xRequests`／`xTargets`／`allowedIds` 異動時喚醒，失敗自動降級 60 秒安全網）及 `WakeCounter` 於 `x/health.json` 輸出 `scheduler.wakesLastHour` 指標。
+  - `bench/run-bench.mjs` 補齊 `x-persist`（`x-watch` 狀態落盤＋目錄同步）與 `ingest-personal`（`ingestPersonalEvents` 批次匯入）兩項離線基準測試。
 
 ## 2026-12-22｜Epic #24 效能優化第一波：目標口徑、基線工具、X 優先佇列與狀態儲存 COW（#27–#29、#31、#34）
 

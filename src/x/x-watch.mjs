@@ -13,7 +13,7 @@ import { readSettings, settingsFile } from '../telegram/telegram-settings.mjs';
 import { XArchive } from './x-archive.mjs';
 import { XPendingStore, syncDirectory } from './x-pending-store.mjs';
 import { XPendingIndex, XHistoryKeyIndex, selectPendingLegacy } from './x-pending-index.mjs';
-import { computeNextWakeMs, resolveEventDriven, waitInterruptible, watchSettingsWake, xSettingsFingerprint } from './x-scheduler.mjs';
+import { WakeCounter, computeNextWakeMs, resolveEventDriven, waitInterruptible, watchSettingsWake, xSettingsFingerprint } from './x-scheduler.mjs';
 import { extractFxAvatar, extractFxHeader, fxOfficialCounts, normalizeFxPost, normalizeFxProfileAvatar, normalizeFxProfileHeader, normalizeFxTimeline, normalizeHistory, normalizeVxPost, normalizeVxProfileAvatar, parseXLink, quotedPost, validXAvatarUrl, validXHeaderUrl, validXUsername, xArchiveCategory, xAvatarIdOK, xHeaderIdOK } from './x-model.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -99,6 +99,7 @@ export class XWatcher {
     if (!['legacy', 'indexed'].includes(schedulerMode)) throw Error('X_INVALID_SCHEDULER');
     this.schedulerMode = schedulerMode;
     this.eventDriven = resolveEventDriven(env);
+    this.wakeCounter = new WakeCounter();
     this.stateDirty = false;
     const relInterval = Number(env.X_FOLLOWING_INTERVAL_SECONDS || 86400);
     if (!Number.isInteger(relInterval) || relInterval < 300 || relInterval > 30 * 86400) throw Error('X_INVALID_RELATIONSHIP_INTERVAL');
@@ -1223,12 +1224,13 @@ export class XWatcher {
     const running=Object.values(this.state.history).find(j=>['working','importing'].includes(j.status));
     for(const job of Object.values(this.state.history)) if(active(job.status)||job.fetchDone&&!job.reported)this.writeJob(job,now);
     const data={at:now,enabled:true,phase:this.stopping?'stopped':'running',pool:this.state.pool,
+      scheduler:{mode:this.schedulerMode,eventDriven:this.eventDriven,...this.wakeCounter.snapshot(now)},
       ...(this.relationshipState?{relationships:this.relationshipState}:{}),
       targets:this.names().map(username=>{const a=this.account(username);const mediaSummary=state=>({baseline:!!state.baseline,versions:Object.keys(state.records||{}).length,pending:Object.values(state.records||{}).filter(record=>!record.archiveDone).length,failures:state.failures||0,currentVersion:state.currentVersion||null,lastCheckedAt:state.lastCheckedAt||0});const fallbackWindow=Math.max(this.interval*3,1800000);const fallbackActive=!!(a.fallback?.at&&now-a.fallback.at<=fallbackWindow);return {username,failures:a.failures,reason:a.reason,pending:Object.keys(a.pending).length,saved:a.coverage?.uniquePosts,lastSuccess:a.lastSuccess,officialCounts:a.officialCounts,coverage:a.coverage,...(a.fallback?{fallback:a.fallback,fallbackActive}:{}),...(a.avatar?{avatar:mediaSummary(a.avatar)}:{}),...(a.header?{header:mediaSummary(a.header)}:{})};}),
       history:running?{username:running.username,status:running.status}:null,
       historyJobs:this.topHistoryJobs(50).map(job=>this.historyReport(job,now))};
     this.healthWriter ||= createHealthWriter(path.join(this.dir,'health.json'), {
-      select: ({at,historyJobs,...value}) => ({...value,historyJobs:historyJobs.map(({at,...job})=>job)}),
+      select: ({at,scheduler,historyJobs,...value}) => ({...value,scheduler:{mode:scheduler?.mode,eventDriven:scheduler?.eventDriven},historyJobs:historyJobs.map(({at,...job})=>job)}),
     });
     this.healthWriter(data,{now});return data;
   }
@@ -1550,23 +1552,26 @@ export async function run({env=process.env,args=process.argv}={}) {
   log('X_WATCH_STARTED',{intervalSeconds:watcher.interval/1000,avatarEnabled:watcher.avatarEnabled,avatarIntervalSeconds:watcher.avatarInterval/1000,headerEnabled:watcher.headerEnabled,headerIntervalSeconds:watcher.headerInterval/1000,historyEnabled:env.X_HISTORY_ENABLED==='1',scheduler:watcher.schedulerMode,eventDriven:watcher.eventDriven});
   let stopping=false;
   let sleepController = null;
-  const wake = () => { sleepController?.abort(); };
-  const stop=()=>{stopping=true;watcher.stopping=true;wake();watcher.childProcess?.kill('SIGTERM');watcher.poolProcess?.kill('SIGTERM');watcher.relationshipProcess?.kill('SIGTERM');};
+  let nextWakeReason = 'startup';
+  const wake = (reason = 'settings') => { nextWakeReason = reason; sleepController?.abort(); };
+  const stop=()=>{stopping=true;watcher.stopping=true;wake('stop');watcher.childProcess?.kill('SIGTERM');watcher.poolProcess?.kill('SIGTERM');watcher.relationshipProcess?.kill('SIGTERM');};
   for(const signal of ['SIGINT','SIGTERM'])process.on(signal,stop);
   const heartbeat=setInterval(()=>{try{watcher.health();}catch{stop();}},15000);
   const settingsWatcher = watcher.eventDriven && !args.includes('--once')
     ? watchSettingsWake({
       file: settingsFile(env),
       readFingerprint: () => xSettingsFingerprint(readSettings(settingsFile(env))),
-      onWake: wake,
+      onWake: () => wake('settings'),
     })
     : null;
   try {
     do {
+      watcher.wakeCounter.record(nextWakeReason, Date.now());
       await watcher.cycle();
       settingsWatcher?.sync();
       if(!args.includes('--once')&&!stopping) {
         const delay = watcher.eventDriven ? watcher.nextWakeDelayMs(Date.now()) : watcher.workInterval;
+        nextWakeReason = delay <= 0 ? 'immediate' : 'timer';
         sleepController = new AbortController();
         await waitInterruptible(delay, sleepController.signal);
         sleepController = null;

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { computeNextWakeMs, resolveEventDriven, waitInterruptible, watchSettingsWake, xSettingsFingerprint } from '../../src/x/x-scheduler.mjs';
+import { WakeCounter, computeNextWakeMs, resolveEventDriven, waitInterruptible, watchSettingsWake, xSettingsFingerprint } from '../../src/x/x-scheduler.mjs';
 import { XWatcher } from '../../src/x/x-watch.mjs';
 
 test('computeNextWakeMs wakes immediately for ready pending and caps idle sleep without busy waiting', () => {
@@ -146,4 +146,14 @@ test('watchSettingsWake wakes only on X-relevant settings changes and ignores un
     await new Promise(r => setTimeout(r, 25));
   }
   assert.equal(wakes, 1);
+});
+
+test('WakeCounter tracks rolling 1-hour wakeups and prunes expired timestamps', () => {
+  const counter = new WakeCounter({ windowMs: 3_600_000 });
+  counter.record('startup', 1_000);
+  counter.record('timer', 100_000);
+  counter.record('settings', 3_600_500);
+  assert.deepEqual(counter.snapshot(3_600_500), { wakesLastHour: 3, totalWakes: 3, lastWakeReason: 'settings' });
+  // At 3_601_001, the first wakeup at 1_000 is older than 1 hour and pruned
+  assert.deepEqual(counter.snapshot(3_601_001), { wakesLastHour: 2, totalWakes: 3, lastWakeReason: 'settings' });
 });

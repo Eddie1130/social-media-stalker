@@ -10,7 +10,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { AtomicStateStore } from '../src/shared/atomic-state-store.mjs';
+import { atomic } from '../src/shared/error-monitor.mjs';
 import { XPendingIndex, selectPendingLegacy } from '../src/x/x-pending-index.mjs';
+import { syncDirectory } from '../src/x/x-pending-store.mjs';
+import { PersonalDelivery } from '../src/telegram/telegram-delivery.mjs';
+import { ingestPersonalEvents } from '../src/telegram/telegram-delivery-worker.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const ACCOUNTS = ['alice', 'bob', 'carol', 'dave', 'erin', 'frank', 'grace', 'heidi', 'ivan', 'judy'];
@@ -244,6 +248,99 @@ function runTikTokScanWorker(eventCount, mode) {
   };
 }
 
+function runXPersistWorker(totalJobs, rounds) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bench-x-persist-'));
+  const file = path.join(dir, 'worker.json');
+  const { accounts } = buildSyntheticXState(totalJobs);
+  const state = { version: 2, accounts, history: {}, requests: {}, pool: { active: 1, locked: 0 } };
+  const iterations = Math.min(rounds, 20);
+
+  const el = monitorEventLoopDelay({ resolution: 10 });
+  el.enable();
+  const cpuStart = process.cpuUsage();
+  const t0 = performance.now();
+  let bytesWritten = 0;
+
+  for (let i = 0; i < iterations; i++) {
+    state.pool.checkedAt = 1_700_000_000_000 + i;
+    atomic(file, state);
+    syncDirectory(dir);
+    bytesWritten += fs.statSync(file).size;
+  }
+
+  const wallMs = performance.now() - t0;
+  const cpu = process.cpuUsage(cpuStart);
+  el.disable();
+  fs.rmSync(dir, { recursive: true, force: true });
+
+  return {
+    suite: 'x-persist',
+    mode: 'atomic+syncDir',
+    size: totalJobs,
+    rounds: iterations,
+    writes: iterations,
+    bytesWrittenKiB: Number((bytesWritten / 1024).toFixed(2)),
+    wallMs: Number(wallMs.toFixed(2)),
+    cpuMs: Number(((cpu.user + cpu.system) / 1000).toFixed(2)),
+    peakRssMiB: Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(2)),
+    eventLoopP95Ms: Number((el.percentile(95) / 1e6).toFixed(2)),
+  };
+}
+
+function runIngestPersonalWorker(eventCount) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'bench-ingest-'));
+  const dir = path.join(base, 'control');
+  const stateDir = path.join(base, 'state');
+  const eventsDir = path.join(stateDir, 'telegram-events');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(eventsDir, { recursive: true });
+
+  const settings = { ownerId: '100', allowedIds: ['100'], users: { 100: { targets: {} } } };
+  const personal = new PersonalDelivery({ dir, stateDir, root: base, settings: () => settings, log: () => {} });
+
+  for (let i = 0; i < eventCount; i++) {
+    const hex = i.toString(16).padStart(64, '0');
+    const event = {
+      version: 1,
+      type: 'alert',
+      kind: 'error',
+      id: `evt-${i}`,
+      at: 1_700_000_000_000 + i,
+      text: `synthetic alert payload ${i}`,
+    };
+    fs.writeFileSync(path.join(eventsDir, `${hex}.json`), JSON.stringify(event));
+  }
+
+  const el = monitorEventLoopDelay({ resolution: 10 });
+  el.enable();
+  const cpuStart = process.cpuUsage();
+  const t0 = performance.now();
+  const badEvents = new Map();
+  let batches = 0;
+
+  while (fs.readdirSync(eventsDir).length > 0 && batches < 50) {
+    ingestPersonalEvents(eventsDir, personal, { badEvents, logFn: () => {} });
+    batches++;
+  }
+
+  const wallMs = performance.now() - t0;
+  const cpu = process.cpuUsage(cpuStart);
+  el.disable();
+  fs.rmSync(base, { recursive: true, force: true });
+
+  return {
+    suite: 'ingest-personal',
+    mode: 'batch-100',
+    size: eventCount,
+    batches,
+    ingested: Object.keys(personal.state.pending).length,
+    wallMs: Number(wallMs.toFixed(2)),
+    cpuMs: Number(((cpu.user + cpu.system) / 1000).toFixed(2)),
+    peakRssMiB: Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(2)),
+    eventLoopP95Ms: Number((el.percentile(95) / 1e6).toFixed(2)),
+  };
+}
+
 function median(values) {
   const sorted = [...values].sort((a, b) => a - b);
   return sorted[Math.floor(sorted.length / 2)];
@@ -281,6 +378,14 @@ async function main() {
     console.log(JSON.stringify(runTikTokScanWorker(opts.size, opts.mode)));
     return;
   }
+  if (opts.worker === 'x-persist') {
+    console.log(JSON.stringify(runXPersistWorker(opts.size, opts.rounds)));
+    return;
+  }
+  if (opts.worker === 'ingest-personal') {
+    console.log(JSON.stringify(runIngestPersonalWorker(opts.size)));
+    return;
+  }
 
   const results = [];
   if (opts.suite === 'all' || opts.suite === 'x-pending') {
@@ -298,6 +403,16 @@ async function main() {
     for (const count of [100, 1000]) {
       results.push(runIsolated('tiktok-scan', count, 'four-lanes', 1, opts.runs));
       results.push(runIsolated('tiktok-scan', count, 'unified', 1, opts.runs));
+    }
+  }
+  if (opts.suite === 'all' || opts.suite === 'x-persist') {
+    for (const size of [1000, 10000]) {
+      results.push(runIsolated('x-persist', size, 'atomic+syncDir', 20, opts.runs));
+    }
+  }
+  if (opts.suite === 'all' || opts.suite === 'ingest-personal') {
+    for (const count of [100, 500]) {
+      results.push(runIsolated('ingest-personal', count, 'batch-100', 1, opts.runs));
     }
   }
 
@@ -328,7 +443,9 @@ async function main() {
       ? `checksum=${r.checksum}`
       : r.writes !== undefined
         ? `writes=${r.writes}, ${r.bytesWrittenKiB} KiB`
-        : `reads=${r.reads}`;
+        : r.ingested !== undefined
+          ? `ingested=${r.ingested}, batches=${r.batches}`
+          : `reads=${r.reads}`;
     console.log(`| ${r.suite} | ${r.mode} | ${r.size} | ${r.wallMs} | ${r.cpuMs} | ${r.peakRssMiB} | ${note} |`);
   }
 }
