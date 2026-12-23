@@ -82,7 +82,8 @@ class ShutdownBudgetTests(unittest.TestCase):
         import ast
         import re
         root = Path(__file__).resolve().parents[2]
-        tree = ast.parse((root / 'tiktok/catalog_media.py').read_text())
+        worker = ast.parse((root / 'tiktok/worker.py').read_text())
+        tree = next(node for node in worker.body if isinstance(node, ast.FunctionDef) and node.name == 'video_duration')
         probe_timeout = max(keyword.value.value for node in ast.walk(tree)
                             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                             and node.func.attr == 'check_output'

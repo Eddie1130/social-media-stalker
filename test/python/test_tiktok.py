@@ -1,11 +1,15 @@
+from concurrent.futures import ThreadPoolExecutor
+import errno
 import importlib.util
 import json
+import os
 from pathlib import Path
 import queue
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch, Mock
 from types import SimpleNamespace
@@ -13,6 +17,10 @@ from types import SimpleNamespace
 spec = importlib.util.spec_from_file_location('tiktok_worker', Path(__file__).resolve().parents[2] / 'tiktok/worker.py')
 w = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(w)
+
+err_spec = importlib.util.spec_from_file_location('tiktok_catalog_errors', Path(__file__).resolve().parents[2] / 'tiktok/catalog_errors.py')
+catalog_errors = importlib.util.module_from_spec(err_spec)
+err_spec.loader.exec_module(catalog_errors)
 
 
 class TikTokWorkerTests(unittest.TestCase):
@@ -240,6 +248,133 @@ class TikTokWorkerTests(unittest.TestCase):
         recovered = w.STATE / 'processing/TK_alice_2026.01.01_12-00-00_alice.json'
         self.assertTrue(recovered.is_file())
         self.assertEqual(json.loads(recovered.read_text())['dest'], str(dest))
+
+    def test_video_duration_reuses_links_and_retries_invalid_probes(self):
+        file = self.root / 'clip.mp4'
+        alias = self.root / 'alias.mp4'
+        file.write_bytes(b'clip')
+        alias.hardlink_to(file)
+        with patch.object(w.subprocess, 'check_output', side_effect=[b'nan', b'3.25', b'4.5']) as probe:
+            with self.assertRaises(ValueError):
+                w.video_duration(file)
+            self.assertEqual(w.video_duration(file), 3.25)
+            self.assertEqual(w.video_duration(alias), 3.25)
+            self.assertEqual(probe.call_count, 2)
+            file.write_bytes(b'longer')
+            self.assertEqual(w.video_duration(alias), 4.5)
+            self.assertEqual(probe.call_count, 3)
+
+    def test_video_duration_rejects_invalid_values_and_denied_cache_hits(self):
+        file = self.root / 'clip.mp4'
+        file.write_bytes(b'clip')
+        invalid = [b'0', b'-2', b'inf', b'nan', b'N/A']
+        with patch.object(w.subprocess, 'check_output', side_effect=invalid + [b'1.5']) as probe:
+            for value in invalid:
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    w.video_duration(file)
+            self.assertEqual(w.video_duration(file), 1.5)
+            with patch.object(w.os, 'access', return_value=False), self.assertRaises(PermissionError) as denied:
+                w.video_duration(file)
+            self.assertEqual(denied.exception.errno, errno.EACCES)
+            self.assertEqual(probe.call_count, len(invalid) + 1)
+
+    def test_video_duration_missing_and_access_denied_preserve_errno_and_classification(self):
+        missing = self.root / 'missing.mp4'
+        cached = self.root / 'cached.mp4'
+        cached.write_bytes(b'clip')
+        with patch.object(w, '_durations', w.OrderedDict()), patch.object(
+                w.subprocess, 'check_output', return_value=b'2.5') as probe:
+            with self.assertRaises(FileNotFoundError) as missing_err:
+                w.video_duration(missing)
+            self.assertEqual(missing_err.exception.errno, errno.ENOENT)
+            self.assertTrue(w.needs_attention(missing_err.exception))
+            self.assertEqual(
+                catalog_errors.classify_failure(missing_err.exception),
+                catalog_errors.Failure('parse_contract', 'TIKTOK_PROVIDER_FAILED', False),
+            )
+            self.assertEqual(catalog_errors.safe_diagnostic(missing_err.exception)['errno'], errno.ENOENT)
+            self.assertEqual(probe.call_count, 0)
+
+            self.assertEqual(w.video_duration(cached), 2.5)
+            self.assertEqual(probe.call_count, 1)
+
+            with patch.object(w.os, 'access', return_value=False), self.assertRaises(PermissionError) as mocked_denied:
+                w.video_duration(cached)
+            self.assertEqual(mocked_denied.exception.errno, errno.EACCES)
+            self.assertTrue(w.needs_attention(mocked_denied.exception))
+            self.assertEqual(
+                catalog_errors.classify_failure(mocked_denied.exception),
+                catalog_errors.Failure('storage', 'TIKTOK_STORAGE_FAILED', False),
+            )
+            self.assertEqual(catalog_errors.safe_diagnostic(mocked_denied.exception)['errno'], errno.EACCES)
+            self.assertEqual(probe.call_count, 1)
+
+            if hasattr(os, 'geteuid') and os.geteuid() != 0:
+                cached.chmod(0o000)
+                try:
+                    with self.assertRaises(PermissionError) as real_denied:
+                        w.video_duration(cached)
+                finally:
+                    cached.chmod(0o600)
+                self.assertEqual(real_denied.exception.errno, errno.EACCES)
+                self.assertTrue(w.needs_attention(real_denied.exception))
+                self.assertEqual(
+                    catalog_errors.classify_failure(real_denied.exception),
+                    catalog_errors.Failure('storage', 'TIKTOK_STORAGE_FAILED', False),
+                )
+                self.assertEqual(probe.call_count, 1)
+
+            self.assertEqual(w.video_duration(cached), 2.5)
+            self.assertEqual(probe.call_count, 1)
+
+            cached.unlink()
+            with self.assertRaises(FileNotFoundError) as deleted_err:
+                w.video_duration(cached)
+            self.assertEqual(deleted_err.exception.errno, errno.ENOENT)
+            self.assertTrue(w.needs_attention(deleted_err.exception))
+            self.assertEqual(probe.call_count, 1)
+
+    def test_video_duration_lru_refreshes_hits(self):
+        files = [self.root / f'{index}.mp4' for index in range(257)]
+        with patch.object(w, '_durations', w.OrderedDict()), patch.object(
+                w.subprocess, 'check_output', return_value=b'3') as probe:
+            for file in files[:-1]:
+                file.touch()
+                w.video_duration(file)
+            w.video_duration(files[0])
+            files[-1].touch()
+            w.video_duration(files[-1])
+            self.assertEqual(len(w._durations), 256)
+            w.video_duration(files[0])
+            self.assertEqual(probe.call_count, 257)
+            w.video_duration(files[1])
+            self.assertEqual(probe.call_count, 258)
+
+    def test_video_duration_slow_probe_only_blocks_its_own_links(self):
+        first, alias, other = [self.root / name for name in ('first', 'alias', 'other')]
+        first.write_bytes(b'first')
+        alias.hardlink_to(first)
+        other.write_bytes(b'other')
+        started, release = threading.Event(), threading.Event()
+
+        def probe_file(args, **kwargs):
+            if args[-1] == str(first):
+                started.set()
+                self.assertTrue(release.wait(10))
+                return b'4'
+            return b'7'
+
+        with patch.object(w.subprocess, 'check_output', side_effect=probe_file) as probe, ThreadPoolExecutor(3) as pool:
+            slow = pool.submit(w.video_duration, first)
+            try:
+                self.assertTrue(started.wait(3))
+                waiting = pool.submit(w.video_duration, alias)
+                self.assertEqual(pool.submit(w.video_duration, other).result(timeout=3), 7)
+            finally:
+                release.set()
+            self.assertEqual(slow.result(), 4)
+            self.assertEqual(waiting.result(), 4)
+            self.assertEqual(probe.call_count, 2)
 
     def test_finalize_accepts_valid_short_tail_segment_without_infinite_resplit(self):
         folder = w.ROOT / 'tiktok/alice/live'

@@ -45,6 +45,7 @@ flowchart LR
 
 | 文件 | 說明 |
 | --- | --- |
+| [媒體處理與快取驗證（#43）](performance/media-reuse.md) | 串流下載、硬連結重用、合成媒體驗證與限制 |
 | [NAS 效能架構、I/O 調校與量測](performance/nas-tuning.md) | 非同步寫入、I/O 背壓狀態機與門檻、Chromium tmpfs 快取分層、VPN healthcheck 與量測指令 |
 | [#35 合併寫入與當機復原](performance/persistence-barriers.md) | X 恢復通知、Telegram 與手動配送收據、補寫失敗和當機測試 |
 | [Issue #24 效能優化目標與量測口徑](performance/optimization-targets.md) | Committed／Stretch 分級目標、四層報告口徑、等價工作負載定義與不可壓縮成本清單 |
