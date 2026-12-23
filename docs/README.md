@@ -51,6 +51,8 @@ flowchart LR
 | [NAS 24 小時優化前效能基線報告（2026-12）](performance/baseline-2026-12.md) | DS224+ 25.45 小時實機採樣結果、各容器 CPU／RAM 排行、磁碟與 Swap 數據及優化 Gate 結論 |
 | [狀態檔盤點與寫入儀表化（T03 / #30）](performance/state-inventory.md) | 全系統狀態檔高頻小變更 vs 低頻設定盤點、`writeSnapshot`／`atomic()` 匿名寫入儀表規格與 NAS 24h 量測表 |
 | [Chromium 記憶體、洩漏與磁碟快取剖析報告（T14 / #41）](performance/chromium-profile.md) | `tiktok-catalog` 與 `ig-watch` 子程序 PSS／CPU 實測拆解、CDP／匿名 context 洩漏稽核、快取移出 HDD 規劃與可回收量估計 |
+| [NAS 效能分階段量測與回滾手冊（#46）](performance/rollout-runbook.md) | T19 分階段 24h／72h 部署順序、離線 Gate、零重複／零遺失對帳、停損條件與開關／映像／SQLite→JSON 回滾程序（待實測） |
+| [Issue #24 最終效能對照報告範本（#47）](performance/report-issue-24.md) | T20 四層分開效能對照（Algorithm／Worker／End-to-end／Whole-system）、未達標項與不可壓縮成本報告範本（待實測填入） |
 
 ## 歷史變更歸檔
 

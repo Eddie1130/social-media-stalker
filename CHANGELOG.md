@@ -32,6 +32,12 @@
   - 順帶修正 `AtomicStateStore` COW 草稿在父陣列變更（如 `push`／`shift`）後，先前已取得之陣列元素子 proxy 後續寫入遭 `ensureCopy()` 清空 `children` 而靜默遺失的正確性缺陷，並補齊巢狀 proxy 徹底解包與交易完成後草稿撤銷鎖定（`COW_DRAFT_FINALIZED`）以杜絕 `DataCloneError` 與交易後未落盤篡改（`test/node/atomic-state-store.test.mjs` 含 `test`／`production` 雙環境驗證）。
 - **狀態檔盤點表（`docs/performance/state-inventory.md`、`docs/README.md`）**：
   - 靜態盤點全系統狀態檔並標記高頻小變更（`x_worker`、`telegram_delivery`、`ig_catalog`、`ig_story_*`、`ig_relationships` 等）vs 低頻設定（`settings`、`archive_layout`、`issues` 等保持 JSON），預留 NAS 24 小時實測欄位待部署後採樣填入。
+## 2026-12-23｜補齊 Epic #24 分階段量測回滾手冊與四層效能報告範本（#46、#47，離線文件準備）
+
+- **分階段量測與回滾手冊（`docs/performance/rollout-runbook.md`）**：
+  - 補齊 Stage A–G（#34/#35 → #31/#32 → #33 → #39/#40 → #37/#38 → #42 → #43/#44）的離線前置 Gate、24h／72h 唯讀匿名量測步驟、業務健康與零重複／零遺失對帳口徑、停損條件、三條獨立回滾路徑（Feature Flag、映像回退 tag 與 bind mount、待 #36–#38 驗證之 SQLite → JSON 匯出）及階段執行紀錄佔位符範本。
+- **最終效能對照報告範本與文件索引（`docs/performance/report-issue-24.md`、`docs/README.md`）**：
+  - 建立四層分開對照（Algorithm／Worker／End-to-end／Whole-system）、Stage A–G 彙總、未達標項與不可壓縮成本分析及回歸檢核範本（所有優化後欄位皆以 `TBD`／佔位符標示，尚待 #45 與 #46 實測完成後填入，不宣稱驗收或結案）。
 
 ## 2026-12-23｜修正 Archive Viewer 唯讀容器建立頭像覆蓋索引時觸發 SQLite `disk I/O error`
 
