@@ -217,6 +217,9 @@ function createCowDraft(root) {
         if (typeof val === 'function') {
           return val.bind(receiver);
         }
+        if (isOwnedProxy(val)) {
+          return val;
+        }
         if (typeof key === 'string' && isCopyable(val)) {
           let child = children.get(key);
           if (!child) {

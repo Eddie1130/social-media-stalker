@@ -168,3 +168,143 @@ test('COW draft unwraps nested proxy wrappers and blocks post-commit mutations i
  `],{env:prodEnv,encoding:'utf8'});
  assert.equal(output.trim(),'PROD_OK');
 });
+
+test('COW draft preserves alias semantics without double-wrapping owned proxies and revokes after no-op or writer failure',async t=>{
+ // 1. Assigning an owned proxy into another property preserves reference equality without double-wrapping
+ const file=fixture(t);
+ const store=new AtomicStateStore({file,initial:{a:{v:1},b:null,list:[{id:'x',v:10}]}});
+ let aliasRef;
+ await store.transact(d=>{
+  const a=d.a;
+  d.b=a;
+  assert.equal(d.b,a);
+  d.b.v=99;
+  assert.equal(a.v,99);
+  assert.equal(d.a.v,99);
+  aliasRef=a;
+ });
+ assert.deepEqual(store.current(),{a:{v:99},b:{v:99},list:[{id:'x',v:10}]});
+ // Finalized proxy permits reads but revokes writes
+ assert.equal(aliasRef.v,99);
+ assert.throws(()=>{aliasRef.v=100;},/COW_DRAFT_FINALIZED/);
+
+ // 2. No-op transaction on persisted store revokes retained proxies
+ let noopObj,noopItem;
+ await store.transact(d=>{
+  noopObj=d.a;
+  noopItem=d.list[0];
+ });
+ assert.equal(noopObj.v,99);
+ assert.equal(noopItem.v,10);
+ assert.throws(()=>{noopObj.v=1;},/COW_DRAFT_FINALIZED/);
+ assert.throws(()=>{noopItem.v=2;},/COW_DRAFT_FINALIZED/);
+
+ // 3. Writer failure also revokes retained proxies
+ const failFile=fixture(t);
+ const failStore=new AtomicStateStore({
+  file:failFile,
+  initial:{a:{v:1},list:[{v:2}]},
+  writeSnapshot:async()=>{throw Error('DISK_FULL');},
+ });
+ let failedObj,failedItem;
+ await assert.rejects(failStore.transact(d=>{
+  failedObj=d.a;
+  failedItem=d.list[0];
+  d.a.v=5;
+ }),/DISK_FULL/);
+ assert.throws(()=>{failedObj.v=6;},/COW_DRAFT_FINALIZED/);
+ assert.throws(()=>{failedItem.v=7;},/COW_DRAFT_FINALIZED/);
+ assert.deepEqual(failStore.current(),{a:{v:1},list:[{v:2}]});
+});
+
+test('COW draft handles complex nested owned-proxy insertion after materialization and all array mutators',async t=>{
+ const file=fixture(t);
+ const store=new AtomicStateStore({
+  file,
+  initial:{
+   nested:{tag:'n1'},
+   list:[{id:'c',v:3},{id:'a',v:1},{id:'b',v:2}],
+  },
+ });
+
+ // Complex nested owned-proxy insertion after array materialization
+ await store.transact(d=>{
+  const first=d.list[0];
+  const second=d.list[1];
+  const n=d.nested;
+  d.list.push({id:'d',v:4}); // materializes array
+  d.list.push({arr:[first,{deep:n}],meta:{ref:second}});
+  d.list.splice(1,0,{inserted:[first]});
+  first.v=30;
+  n.tag='n2';
+ });
+ const afterComplex=store.current();
+ assert.equal(afterComplex.list[0].v,30);
+ assert.deepEqual(afterComplex.list[1],{inserted:[{id:'c',v:3}]});
+ assert.deepEqual(afterComplex.list[5],{arr:[{id:'c',v:3},{deep:{tag:'n1'}}],meta:{ref:{id:'a',v:1}}});
+ assert.equal(afterComplex.nested.tag,'n2');
+
+ // sort
+ const sSort=new AtomicStateStore({file:fixture(t),initial:{list:[{k:3,v:0},{k:1,v:0},{k:2,v:0}]}});
+ await sSort.transact(d=>{
+  const item1=d.list[1];
+  d.list.sort((x,y)=>x.k-y.k);
+  item1.v=11;
+  assert.equal(d.list[0],item1);
+ });
+ assert.deepEqual(sSort.current().list,[{k:1,v:11},{k:2,v:0},{k:3,v:0}]);
+
+ // reverse
+ const sRev=new AtomicStateStore({file:fixture(t),initial:{list:[{k:1,v:0},{k:2,v:0},{k:3,v:0}]}});
+ await sRev.transact(d=>{
+  const first=d.list[0];
+  d.list.reverse();
+  first.v=99;
+  assert.equal(d.list[2],first);
+ });
+ assert.deepEqual(sRev.current().list,[{k:3,v:0},{k:2,v:0},{k:1,v:99}]);
+
+ // splice
+ const sSplice=new AtomicStateStore({file:fixture(t),initial:{list:[{k:1,v:0},{k:2,v:0},{k:3,v:0}]}});
+ await sSplice.transact(d=>{
+  const removed=d.list[1];
+  const kept=d.list[2];
+  d.list.splice(1,1,{k:20,v:20});
+  removed.v=-1;
+  kept.v=33;
+  assert.equal(d.list[2],kept);
+ });
+ assert.deepEqual(sSplice.current().list,[{k:1,v:0},{k:20,v:20},{k:3,v:33}]);
+
+ // pop
+ const sPop=new AtomicStateStore({file:fixture(t),initial:{list:[{k:1,v:0},{k:2,v:0}]}});
+ await sPop.transact(d=>{
+  const kept=d.list[0];
+  const popped=d.list[1];
+  d.list.pop();
+  popped.v=-1;
+  kept.v=11;
+ });
+ assert.deepEqual(sPop.current().list,[{k:1,v:11}]);
+
+ // unshift
+ const sUnshift=new AtomicStateStore({file:fixture(t),initial:{list:[{k:1,v:0},{k:2,v:0}]}});
+ await sUnshift.transact(d=>{
+  const oldFirst=d.list[0];
+  d.list.unshift({k:0,v:0});
+  oldFirst.v=11;
+  assert.equal(d.list[1],oldFirst);
+ });
+ assert.deepEqual(sUnshift.current().list,[{k:0,v:0},{k:1,v:11},{k:2,v:0}]);
+
+ // length truncation
+ const sLen=new AtomicStateStore({file:fixture(t),initial:{list:[{k:1,v:0},{k:2,v:0},{k:3,v:0}]}});
+ await sLen.transact(d=>{
+  const kept=d.list[0];
+  const truncated=d.list[2];
+  d.list.length=1;
+  truncated.v=-1;
+  kept.v=77;
+ });
+ assert.deepEqual(sLen.current().list,[{k:1,v:77}]);
+});
