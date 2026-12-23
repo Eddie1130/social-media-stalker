@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-23｜Epic #24 效能優化第二波：合併持久化、統一事件分派、X 排序消除與事件驅動排程（#32、#33、#35、#39）
+
+- **寫前界線與持久化合併提交（`src/x/x-watch.mjs`、`src/telegram/telegram-delivery.mjs`）**：
+  - 引入 `markDirty()`／`flushDirty()` 與 `persist({ barrier })`：所有外部可見副作用（發送 Telegram 通知、寫入 `inflight`／`seen`、刪除 pending payload）維持嚴格 write-ahead barrier，將無外部副作用的清理與內部排程時間戳合併至週期尾端單次落盤。
+- **統一 Telegram TikTok 事件分派器（`src/telegram/event-dispatcher.mjs`、`src/tiktok/tiktok-delivery.mjs`、`src/telegram/telegram-delivery-worker.mjs`、`src/telegram/telegram-control.mjs`、`docker/compose.watch.yml`、`.env.example`、`docs/operations/telegram.md`）**：
+  - 新增 `TikTokEventDispatcher`（由 `TELEGRAM_DISPATCHER=lanes|unified` 控制，預設 `lanes`），以單次目錄掃描與 `(size, mtimeMs)` 快取將事件分派至 4 條獨立 lane 佇列，避免重複讀取與解析，同時維持大檔影片不阻塞 Story／通知與 malformed backoff。
+  - `telegram-control.mjs` 改以 `SettingsStore.version` 偵測設定異動，省去每次交易兩次全量 `JSON.stringify`。
+- **NAS 24 小時優化前效能基線報告（`docs/performance/baseline-2026-12.md`、`docs/README.md`）**：
+  - 完成 DS224+ 25.45 小時（1,417 筆）唯讀匿名基線採樣與分析，確認 Chromium 容器群（`tiktok-catalog` + `ig-watch` + `resolver`）佔用 ~1.60 GiB RAM 與主要 CPU／磁碟寫入，據此確立 T14／T15／#50 為最高優先、Rust 重寫（#49）目前維持 No-Go。
+- **X Worker O(n) 排序消除與事件驅動排程（`src/x/x-watch.mjs`、`src/x/x-pending-index.mjs`、`src/x/x-scheduler.mjs`、`docker/compose.x.yml`、`.env.example`、`docs/operations/x.md`）**：
+  - 以單趟 `findEarliestHistory()` 與 `topHistoryJobs(50)` 取代 `hasRunnableHistory`、`startNextHistory` 與 `health()` 的全量歷史排序。
+  - 新增 `X_EVENT_DRIVEN=0|1`（預設 `0`）事件驅動排程與可中斷睡眠，有待處理任務時立即續跑（仍受 15 秒預算與 `archive-pressure` 並行上限節流，不提高外部 API 頻率），無工作時依最早到期排程睡眠（上限 60 秒）。
+
+## 2026-12-22｜Epic #24 效能優化第一波：目標口徑、基線工具、X 優先佇列與狀態儲存 COW（#27–#29、#31、#34）
+
+- **效能目標與離線基準測試（`docs/performance/optimization-targets.md`、`bench/`、`package.json`、`scripts/collect-nas-performance.py`、`test/python/test_collect_nas_performance.py`）**：
+  - 統一 Epic #24 的 Committed／Stretch 目標與四層分開報告口徑（Algorithm／Worker／End-to-end／Whole-system），並明列不可壓縮成本。
+  - 擴充 `scripts/collect-nas-performance.py`（`--docker`、`--system`、`--samples`、`--output`）以唯讀匿名方式收集容器資源、記憶體／Swap、磁碟計數與 X／TikTok 串流健康摘要。
+  - 新增 `npm run bench`（`bench/run-bench.mjs`、`bench/compare.mjs`）提供獨立子程序、三次取中位數的離線基準測試套件（涵蓋 X pending 排程、`AtomicStateStore` 與事件目錄掃描）。
+- **X Pending 持續維護優先佇列與歷史索引（`src/x/x-pending-index.mjs`、`src/x/x-watch.mjs`、`docker/compose.x.yml`、`.env.example`、`test/node/x-pending-index.test.mjs`）**：
+  - 新增 `XPendingIndex`（live／quiet／retry 三個 binary min-heap＋lazy deletion＋有界自動壓縮）與 `XHistoryKeyIndex`（增量歷史 key 反向索引），透過 `X_SCHEDULER=legacy|indexed` 開關控制（預設 `legacy` 以便 NAS 24 小時基線收斂後漸進切換與一鍵回滾）。
+  - 經 10,000 次隨機動態操作 differential 測試驗證 `indexed` 與 `legacy` 每輪選取順序完全一致。
+- **AtomicStateStore Copy-On-Write 與預序列化優化（`src/shared/atomic-state-store.mjs`、`test/node/atomic-state-store.test.mjs`）**：
+  - 以輕量 COW draft proxy 取代每輪全樹 `structuredClone`，無變更交易（no-op）零複製、零序列化；`writeSnapshot()` 支援重用已序列化字串消除重複 `JSON.stringify`，並維持錯誤隔離與外部替換物件獨立性。
+
 ## 2026-12-22｜Archive Viewer 新增管理員 `/viewer` 即時開關控制（Fail-Closed）
 
 - **Telegram 管理員 `/viewer` 控制面板（`src/telegram/telegram-menu.mjs`、`src/telegram/telegram-settings.mjs`、`test/node/telegram-control.test.mjs`）**：

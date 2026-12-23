@@ -12,6 +12,8 @@ import { atomic, load, log } from '../shared/error-monitor.mjs';
 import { readSettings, settingsFile } from '../telegram/telegram-settings.mjs';
 import { XArchive } from './x-archive.mjs';
 import { XPendingStore, syncDirectory } from './x-pending-store.mjs';
+import { XPendingIndex, XHistoryKeyIndex, selectPendingLegacy } from './x-pending-index.mjs';
+import { computeNextWakeMs, resolveEventDriven, waitInterruptible } from './x-scheduler.mjs';
 import { extractFxAvatar, extractFxHeader, fxOfficialCounts, normalizeFxPost, normalizeFxProfileAvatar, normalizeFxProfileHeader, normalizeFxTimeline, normalizeHistory, normalizeVxPost, normalizeVxProfileAvatar, parseXLink, quotedPost, validXAvatarUrl, validXHeaderUrl, validXUsername, xArchiveCategory, xAvatarIdOK, xHeaderIdOK } from './x-model.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -93,6 +95,11 @@ export class XWatcher {
     const tick=Number(env.X_WORK_INTERVAL_SECONDS||5);
     if(!Number.isInteger(tick)||tick<1||tick>60)throw Error('X_INVALID_WORK_INTERVAL');
     this.workInterval=tick*1000;
+    const schedulerMode = env.X_SCHEDULER || 'legacy';
+    if (!['legacy', 'indexed'].includes(schedulerMode)) throw Error('X_INVALID_SCHEDULER');
+    this.schedulerMode = schedulerMode;
+    this.eventDriven = resolveEventDriven(env);
+    this.stateDirty = false;
     const relInterval = Number(env.X_FOLLOWING_INTERVAL_SECONDS || 86400);
     if (!Number.isInteger(relInterval) || relInterval < 300 || relInterval > 30 * 86400) throw Error('X_INVALID_RELATIONSHIP_INTERVAL');
     this.relationshipInterval = relInterval * 1000;
@@ -138,16 +145,37 @@ export class XWatcher {
     this.state.version=2;
     this.persist();
     this.pendingStore.collect(new Set(Object.values(this.state.accounts).flatMap(a=>Object.values(a.pending).map(p=>p.eventRef))));
+    this.pendingIndex = new XPendingIndex();
+    this.historyKeyIndex = new XHistoryKeyIndex();
+    if (this.schedulerMode === 'indexed') {
+      this.pendingIndex.rebuild(Object.keys(this.state.accounts), name => this.state.accounts[name].pending);
+      this.historyKeyIndex.sync(this.state.history);
+    }
+  }
+  addPending(name, key, record) {
+    this.account(name).pending[key] = record;
+    if (this.schedulerMode === 'indexed') this.pendingIndex.add(name, key, record);
   }
   pendingRecord(name,key,event,metadata) {
     return {...metadata,eventRef:this.pendingStore.put(name,key,event)};
   }
-  persist() {
+  markDirty() {
+    this.stateDirty = true;
+  }
+  flushDirty() {
+    if (this.stateDirty) this.persist({ barrier: true });
+  }
+  persist({ barrier = true } = {}) {
+    if (!barrier) {
+      this.stateDirty = true;
+      return;
+    }
     this.pendingStore?.flush();
     atomic(this.file,this.state);
     syncDirectory(this.dir);
     if (!fs.existsSync(this.file+'.required')) fs.writeFileSync(this.file+'.required','required',{flag:'wx',mode:0o600});
     this.persistedPoolCheckpoint=poolCheckpoint(this.state);this.poolDirty=false;
+    this.stateDirty = false;
   }
   subscriptions(name) {
     const s=this.settings();
@@ -659,7 +687,7 @@ export class XWatcher {
   }
   async pollAccount(name,now) {
     const a=this.account(name);
-    if(a.failures>0&&a.nextAt>now+this.interval){a.nextAt=now+this.interval;this.persist();}
+    if(a.failures>0&&a.nextAt>now+this.interval){a.nextAt=now+this.interval;this.markDirty();}
     if(now<a.nextAt)return;
     // A stopped container cannot record fetch errors. Infer a gap from its checkpoint.
     if(a.baseline&&a.lastSuccess&&(!(a.consecutiveTransient||a.consecutive404)||now>a.nextAt+this.interval*2)&&now-a.lastSuccess>this.interval*2)a.gapStart ||= a.lastSuccess;
@@ -721,7 +749,7 @@ export class XWatcher {
         const key=eventKey(e);if(a.seen[key])continue;
         const recipients=a.baseline && !a.gapStart ? subscribers.filter(({userId,sub})=>oldGenerations[userId]===sub.generation &&
           sub.notifications[e.kind]?.enabled && sub.notifications[e.kind].since<=now).map(({userId,sub})=>({userId,generation:sub.generation})) : [];
-        a.pending[key]=this.pendingRecord(name,key,e,{at:now,recipients});a.seen[key]=now;
+        this.addPending(name, key, this.pendingRecord(name,key,e,{at:now,recipients}));a.seen[key]=now;
       }
       for(const {userId,sub} of subscribers)a.generations[userId]=sub.generation;
       for(const id of Object.keys(a.generations))if(!subscribers.some(s=>s.userId===id))delete a.generations[id];
@@ -785,21 +813,22 @@ export class XWatcher {
   async archivePending(now) {
     // Prioritize live notifications; reserve capacity for quiet backfill.
     // Retry deadlines and oldest-attempt ordering still apply within each queue.
-    const eligible=this.names().flatMap(name=>Object.entries(this.account(name).pending).map(([key,p])=>({name,key,p})))
-      .filter(({p})=>now>=(p.retryAt||0)).sort((a,b)=>(a.p.lastAttempt||0)-(b.p.lastAttempt||0)||a.p.at-b.p.at);
-    const live=eligible.filter(({p})=>p.recipients.length>0);
-    const quiet=eligible.filter(({p})=>p.recipients.length===0);
-    const liveCount=Math.min(live.length,quiet.length?49:50);
-    const candidates=[...live.slice(0,Math.min(2,liveCount)),...quiet.slice(0,1),
-      ...live.slice(2,liveCount),...quiet.slice(1,50-liveCount)];
+    const indexed = this.schedulerMode === 'indexed';
+    let candidates;
     const historyKeysByUser = new Map();
-    if (candidates.length) {
-      const candidateUsers = new Set(candidates.map(item => item.name));
-      for (const job of Object.values(this.state.history)) {
-        if (job.reported || !candidateUsers.has(job.username) || !Array.isArray(job.archiveKeys) || !job.archiveKeys.length) continue;
-        let list = historyKeysByUser.get(job.username);
-        if (!list) { list = []; historyKeysByUser.set(job.username, list); }
-        list.push({ job, keys: new Set(job.archiveKeys) });
+    if (indexed) {
+      candidates = this.pendingIndex.select(now, 50, this.names());
+      if (candidates.length) this.historyKeyIndex.sync(this.state.history);
+    } else {
+      candidates = selectPendingLegacy(this.names(), name => this.account(name).pending, now, 50);
+      if (candidates.length) {
+        const candidateUsers = new Set(candidates.map(item => item.name));
+        for (const job of Object.values(this.state.history)) {
+          if (job.reported || !candidateUsers.has(job.username) || !Array.isArray(job.archiveKeys) || !job.archiveKeys.length) continue;
+          let list = historyKeysByUser.get(job.username);
+          if (!list) { list = []; historyKeysByUser.set(job.username, list); }
+          list.push({ job, keys: new Set(job.archiveKeys) });
+        }
       }
     }
     const completed=[];let changed=false;
@@ -810,8 +839,14 @@ export class XWatcher {
         const {name,key,p}=candidates[next++];
         changed=true;
         const a=this.account(name);p.lastAttempt=now;
-        for (const entry of historyKeysByUser.get(name) || []) {
-          if (entry.keys.has(key)) entry.job.archiveUpdatedAt = now;
+        if (indexed) {
+          for (const job of this.historyKeyIndex.jobsFor(name, key) || []) {
+            job.archiveUpdatedAt = now;
+          }
+        } else {
+          for (const entry of historyKeysByUser.get(name) || []) {
+            if (entry.keys.has(key)) entry.job.archiveUpdatedAt = now;
+          }
         }
         try {
           const event=p.event||this.pendingStore.read(p.eventRef);
@@ -830,10 +865,12 @@ export class XWatcher {
             this.emit({type:'post',username:name,kind:event.kind,statusId:event.statusId,publishedAt:event.publishedAt,at:p.at,recipients:p.recipients,result,quote},`${name}:${key}:${p.at}`);
           }
           delete a.pending[key];
+          if (indexed) this.pendingIndex.remove(name, key);
           if(p.eventRef)completed.push(p.eventRef);
         } catch(error) {
           p.attempts=(p.attempts||0)+1;p.reason=safeReason(error);
           p.retryAt=now+300000;
+          if (indexed) this.pendingIndex.markAttempt(name, key, now, p.retryAt);
           if(p.attempts>=3||['ENOSPC','EACCES','EROFS','X_UNSAFE_PATH'].includes(p.reason)) {
             if(!a.archiveWarned)this.notice(`X @${name} 封存失敗：${p.reason}。內容仍在佇列等待重試。`,name,`${name}:archive:${key}:${now}`,undefined,{noticeKey:`archive:${name}`,noticeKind:'error'});
             a.archiveWarned=true;p.failed=true;
@@ -924,7 +961,7 @@ export class XWatcher {
       const e=normalizeHistory(record,name);if(!e)continue;
       const key=eventKey(e);
       // Existing daily intent wins: historical imports may never erase its recipients.
-      if(!a.seen[key]){a.pending[key]=this.pendingRecord(name,key,e,{at:now,recipients:[]});a.seen[key]=now;}
+      if(!a.seen[key]){this.addPending(name, key, this.pendingRecord(name,key,e,{at:now,recipients:[]}));a.seen[key]=now;}
       if(job&&!keys.has(key)){keys.add(key);job.archiveKeys.push(key);}
       count++;if(job)job.importedPosts=count;
       if(count%100===0){this.persist();if(job)this.writeJob(job);}
@@ -1018,7 +1055,7 @@ export class XWatcher {
     this.state.relationshipDue ||= {};
     if (this.state.relationshipDue[name] !== dueAt) {
       this.state.relationshipDue[name] = dueAt;
-      if (persist) this.persist();
+      if (persist) this.persist({ barrier: true });
     }
   }
   poolKnownEmpty() {
@@ -1038,18 +1075,45 @@ export class XWatcher {
     }
     return `X twscrape 帳號池可用帳號偏低（active=${pool.active} < 門檻 ${this.poolMinActive}${totalPart}${inactivePart}）。歷史回補與追蹤關係仍可運行，請管理員儘早於主機端補充備援帳號。`;
   }
+  findEarliestHistory(predicate) {
+    let best = null;
+    for (const job of Object.values(this.state.history)) {
+      if (!predicate(job)) continue;
+      if (!best || job.at < best.at) best = job;
+    }
+    return best;
+  }
+  topHistoryJobs(limit = 50) {
+    if (limit <= 0) return [];
+    const rank = j => (active(j.status) || !!(j.fetchDone && !j.reported)) ? 1 : 0;
+    const better = (a, b) => rank(a) > rank(b) || (rank(a) === rank(b) && a.at > b.at);
+    const top = [];
+    for (const job of Object.values(this.state.history)) {
+      let idx = -1;
+      if (top.length < limit) {
+        top.push(job);
+        idx = top.length - 1;
+      } else if (better(job, top[limit - 1])) {
+        top[limit - 1] = job;
+        idx = limit - 1;
+      }
+      for (let i = idx; i > 0 && better(top[i], top[i - 1]); i--) {
+        const tmp = top[i - 1]; top[i - 1] = top[i]; top[i] = tmp;
+      }
+    }
+    return top;
+  }
   hasRunnableHistory(now) {
     if (this.historyTask) return true;
     if (this.env.X_HISTORY_ENABLED !== '1') return false;
-    const job = Object.values(this.state.history).sort((a, b) => a.at - b.at)
-      .find(j => ['queued', 'retry'].includes(j.status) && now >= (j.retryAt || 0) && !j.cancelRequested && this.historyAllowed(j));
+    const job = this.findEarliestHistory(j => ['queued', 'retry'].includes(j.status) && now >= (j.retryAt || 0) && !j.cancelRequested && this.historyAllowed(j));
     if (!job) return false;
     if (this.state.pool.status === 'error' || this.poolKnownEmpty() || this.poolKnownLocked(now)) return false;
     return true;
   }
   startNextHistory(now) {
     if(this.historyTask||this.relationshipProcess||this.stopping||this.env.X_HISTORY_ENABLED!=='1')return;
-    const job=Object.values(this.state.history).sort((a,b)=>a.at-b.at).find(j=>['queued','retry'].includes(j.status)&&now>=(j.retryAt||0));
+    const job=this.findEarliestHistory(j=>['queued','retry'].includes(j.status)&&now>=(j.retryAt||0));
     if(!job)return;
     if(job.cancelRequested||!this.historyAllowed(job)) {job.status='cancelled';this.persist();this.writeJob(job);return;}
     if (this.state.pool.status === 'error') return;
@@ -1162,7 +1226,7 @@ export class XWatcher {
       ...(this.relationshipState?{relationships:this.relationshipState}:{}),
       targets:this.names().map(username=>{const a=this.account(username);const mediaSummary=state=>({baseline:!!state.baseline,versions:Object.keys(state.records||{}).length,pending:Object.values(state.records||{}).filter(record=>!record.archiveDone).length,failures:state.failures||0,currentVersion:state.currentVersion||null,lastCheckedAt:state.lastCheckedAt||0});const fallbackWindow=Math.max(this.interval*3,1800000);const fallbackActive=!!(a.fallback?.at&&now-a.fallback.at<=fallbackWindow);return {username,failures:a.failures,reason:a.reason,pending:Object.keys(a.pending).length,saved:a.coverage?.uniquePosts,lastSuccess:a.lastSuccess,officialCounts:a.officialCounts,coverage:a.coverage,...(a.fallback?{fallback:a.fallback,fallbackActive}:{}),...(a.avatar?{avatar:mediaSummary(a.avatar)}:{}),...(a.header?{header:mediaSummary(a.header)}:{})};}),
       history:running?{username:running.username,status:running.status}:null,
-      historyJobs:Object.values(this.state.history).sort((a,b)=>Number(active(b.status)||!!(b.fetchDone&&!b.reported))-Number(active(a.status)||!!(a.fetchDone&&!a.reported))||b.at-a.at).slice(0,50).map(job=>this.historyReport(job,now))};
+      historyJobs:this.topHistoryJobs(50).map(job=>this.historyReport(job,now))};
     this.healthWriter ||= createHealthWriter(path.join(this.dir,'health.json'), {
       select: ({at,historyJobs,...value}) => ({...value,historyJobs:historyJobs.map(({at,...job})=>job)}),
     });
@@ -1380,27 +1444,96 @@ export class XWatcher {
       this.env.X_ACCOUNTS_DB || '/app/x-accounts/accounts.db', this.dir], { stdio: 'ignore' });
   }
   async cycle(now=Date.now()) {
-    this.cancelRevokedHistories();
-    this.syncRequests(now);
-    await this.hydrateArchiveProgress();
-    await this.manualRequests(now);
-    for(const name of this.names())await this.pollAccount(name,now);
-    for(const name of this.names())await this.pollAvatar(name,now);
-    await this.archiveAvatars(now);
-    await this.archiveHeaders(now);
-    await this.archivePending(now);
-    await this.refreshArchiveCoverage(now);
-    await this.finishHistories();
-    await this.refreshPool(now);
-    this.startNextHistory(now);
-    this.pollRelationships(now);
+    try {
+      this.cancelRevokedHistories();
+      this.syncRequests(now);
+      await this.hydrateArchiveProgress();
+      await this.manualRequests(now);
+      for(const name of this.names())await this.pollAccount(name,now);
+      for(const name of this.names())await this.pollAvatar(name,now);
+      await this.archiveAvatars(now);
+      await this.archiveHeaders(now);
+      await this.archivePending(now);
+      await this.refreshArchiveCoverage(now);
+      await this.finishHistories();
+      await this.refreshPool(now);
+      this.startNextHistory(now);
+      this.pollRelationships(now);
+    } finally {
+      this.flushDirty();
+    }
     this.health();
+  }
+  nextWakeDelayMs(now = Date.now()) {
+    const names = this.names();
+    let hasReadyPending = false;
+    const dueTimestamps = [];
+    if (this.schedulerMode === 'indexed') {
+      hasReadyPending = this.pendingIndex.hasReady(now, names);
+      const retryAt = this.pendingIndex.earliestRetryAt(names);
+      if (retryAt) dueTimestamps.push(retryAt);
+    } else {
+      for (const name of names) {
+        const pending = this.account(name).pending;
+        for (const p of Object.values(pending)) {
+          const retryAt = p.retryAt || 0;
+          if (now >= retryAt) { hasReadyPending = true; break; }
+          dueTimestamps.push(retryAt);
+        }
+        if (hasReadyPending) break;
+      }
+    }
+    // Check pending avatar/header archive records and manual requests
+    if (!hasReadyPending) {
+      const s = this.settings();
+      for (const r of Object.values(s.xRequests || {})) {
+        const task = this.state.requests[r.id];
+        if (r.type === 'manual' && (!task || (['queued', 'retry'].includes(task.status) && now >= (task.retryAt || 0)))) {
+          hasReadyPending = true; break;
+        }
+        if (task?.retryAt && task.retryAt > now) dueTimestamps.push(task.retryAt);
+      }
+    }
+    for (const name of names) {
+      const a = this.account(name);
+      if (a.nextAt) dueTimestamps.push(a.nextAt);
+      if (this.avatarEnabled && a.avatar?.nextAt) dueTimestamps.push(a.avatar.nextAt);
+      if (this.headerEnabled && a.header?.nextAt) dueTimestamps.push(a.header.nextAt);
+      if (!hasReadyPending && a.avatar?.records && Object.values(a.avatar.records).some(rec => !rec.archiveDone && now >= (rec.retryAt || 0))) {
+        hasReadyPending = true;
+      }
+      if (!hasReadyPending && a.header?.records && Object.values(a.header.records).some(rec => !rec.archiveDone && now >= (rec.retryAt || 0))) {
+        hasReadyPending = true;
+      }
+      const relDue = this.relationshipDue.get(name);
+      if (this.env.X_RELATIONSHIPS_ENABLED === '1' && relDue) dueTimestamps.push(relDue);
+    }
+    // Account for queued/retry/running history jobs
+    if (this.historyTask) {
+      dueTimestamps.push(now + 1000);
+    } else if (this.env.X_HISTORY_ENABLED === '1') {
+      for (const job of Object.values(this.state.history)) {
+        if (job.reported || job.cancelRequested) continue;
+        if (['queued', 'retry'].includes(job.status)) {
+          const retryAt = job.retryAt || 0;
+          if (now >= retryAt && !this.poolKnownEmpty() && !this.poolKnownLocked(now) && this.state.pool.status !== 'error') {
+            hasReadyPending = true;
+          } else if (retryAt > now) {
+            dueTimestamps.push(retryAt);
+          }
+        }
+      }
+    }
+    if (this.state.poolNextAt) dueTimestamps.push(this.state.poolNextAt);
+    if (this.relationshipPoolRetryAt) dueTimestamps.push(this.relationshipPoolRetryAt);
+    return computeNextWakeMs({ now, hasReadyPending, dueTimestamps });
   }
   async stop() {
     this.stopping=true;this.childProcess?.kill('SIGTERM');this.poolProcess?.kill('SIGTERM');
     this.relationshipProcess?.kill('SIGTERM');
     await Promise.all([...this.archiveCoverage.values()].map(state => state.scan?.return()));
     if(this.historyTask)await this.historyTask;
+    this.flushDirty();
     this.health();
   }
 }
@@ -1414,13 +1547,20 @@ export async function run({env=process.env,args=process.argv}={}) {
     return;
   }
   const watcher=new XWatcher({stateDir,root,env,settings:()=>readSettings(settingsFile(env))});
-  log('X_WATCH_STARTED',{intervalSeconds:watcher.interval/1000,avatarEnabled:watcher.avatarEnabled,avatarIntervalSeconds:watcher.avatarInterval/1000,headerEnabled:watcher.headerEnabled,headerIntervalSeconds:watcher.headerInterval/1000,historyEnabled:env.X_HISTORY_ENABLED==='1'});
+  log('X_WATCH_STARTED',{intervalSeconds:watcher.interval/1000,avatarEnabled:watcher.avatarEnabled,avatarIntervalSeconds:watcher.avatarInterval/1000,headerEnabled:watcher.headerEnabled,headerIntervalSeconds:watcher.headerInterval/1000,historyEnabled:env.X_HISTORY_ENABLED==='1',scheduler:watcher.schedulerMode,eventDriven:watcher.eventDriven});
   let stopping=false;
-  const stop=()=>{stopping=true;watcher.stopping=true;watcher.childProcess?.kill('SIGTERM');watcher.poolProcess?.kill('SIGTERM');watcher.relationshipProcess?.kill('SIGTERM');};
+  const stopController = new AbortController();
+  const stop=()=>{stopping=true;watcher.stopping=true;stopController.abort();watcher.childProcess?.kill('SIGTERM');watcher.poolProcess?.kill('SIGTERM');watcher.relationshipProcess?.kill('SIGTERM');};
   for(const signal of ['SIGINT','SIGTERM'])process.on(signal,stop);
   const heartbeat=setInterval(()=>{try{watcher.health();}catch{stop();}},15000);
   try {
-    do {await watcher.cycle();if(!args.includes('--once')&&!stopping)await new Promise(r=>setTimeout(r,watcher.workInterval));}while(!stopping&&!args.includes('--once'));
+    do {
+      await watcher.cycle();
+      if(!args.includes('--once')&&!stopping) {
+        const delay = watcher.eventDriven ? watcher.nextWakeDelayMs(Date.now()) : watcher.workInterval;
+        await waitInterruptible(delay, stopController.signal);
+      }
+    } while(!stopping&&!args.includes('--once'));
   } finally {clearInterval(heartbeat);await watcher.stop();for(const signal of ['SIGINT','SIGTERM'])process.off(signal,stop);}
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)run().catch(error=>{log('X_WATCH_FATAL',{reason:safeReason(error)});process.exitCode=1;});

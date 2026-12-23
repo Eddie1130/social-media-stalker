@@ -28,6 +28,7 @@ __pycache__/
 .ruff_cache/
 
 # Local tooling, OS files, and private exports
+bench/results/
 .codebase-memory/
 .DS_Store
 *.tmp

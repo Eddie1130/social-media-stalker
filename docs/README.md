@@ -46,6 +46,8 @@ flowchart LR
 | 文件 | 說明 |
 | --- | --- |
 | [NAS 效能架構、I/O 調校與量測](performance/nas-tuning.md) | 非同步寫入、I/O 背壓狀態機與門檻、Chromium tmpfs 快取分層、VPN healthcheck 與量測指令 |
+| [Issue #24 效能優化目標與量測口徑](performance/optimization-targets.md) | Committed／Stretch 分級目標、四層報告口徑、等價工作負載定義與不可壓縮成本清單 |
+| [NAS 24 小時優化前效能基線報告（2026-12）](performance/baseline-2026-12.md) | DS224+ 25.45 小時實機採樣結果、各容器 CPU／RAM 排行、磁碟與 Swap 數據及優化 Gate 結論 |
 
 ## 歷史變更歸檔
 

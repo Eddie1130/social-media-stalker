@@ -55,6 +55,8 @@ flowchart TD
 | `X_AVATAR_ENABLED`／`X_AVATAR_INTERVAL_SECONDS` | `1`／`3600` | 頭像高畫質版本追蹤與靜默歷史封存開關與補查間隔（`300–86400` 秒） |
 | `X_HEADER_ENABLED`／`X_HEADER_INTERVAL_SECONDS` | `1`／`3600` | 橫幅（`header_photo`）1500×500 高畫質版本追蹤與靜默歷史封存開關與補查間隔（`300–86400` 秒） |
 | `X_WORK_INTERVAL_SECONDS` | `5` | 內部工作迴圈間隔（`1–60` 秒），不影響輪詢週期 |
+| `X_SCHEDULER` | `legacy` | Pending 排程實作：`legacy`（每輪全量排序）或 `indexed`（持續維護優先佇列＋歷史 key 反向索引，Epic #24 T04） |
+| `X_EVENT_DRIVEN` | `0` | 事件驅動排程開關：`0`（固定 `X_WORK_INTERVAL_SECONDS` 間隔）或 `1`（有待處理工作時立即續跑、閒置依最早到期時間睡眠上限 60s，Epic #24 T06） |
 | `X_HISTORY_ENABLED` | `1` | 設為 `0` 暫停歷史回補任務並保留佇列；日常監控照常運行 |
 | `X_HISTORY_MODE` | `deep` | 歷史搜尋模式（`deep`、`balanced`、`fast`） |
 | `X_HISTORY_JITTER_MIN`／`X_HISTORY_JITTER_MAX` | `1.5`／`3.5` | 完成每個搜尋視窗後的隨機間隔（秒），降低連發風控且不大幅拖延進度 |
