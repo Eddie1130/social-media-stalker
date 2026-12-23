@@ -19,6 +19,7 @@ from catalog_relationship_trace import is_relationship_trace
 POST_LIST_HEADER = "x-local-catalog-post"
 RELATIONSHIP_HYDRATION_MS = 7000
 RELATIONSHIP_SCROLL_PAUSE_MS = 1200
+PSS_INTERVAL_SECONDS = 30
 
 
 class RegularBrowserTransport(BrowserTransport):
@@ -36,6 +37,8 @@ class RegularBrowserTransport(BrowserTransport):
         self.post_list_token = None
         self.authenticated_context = self.anonymous_context = None
         super().__init__(name, cookies)
+        # Let initial navigation settle before confirming memory pressure.
+        self._next_pss_at = time.monotonic() + PSS_INTERVAL_SECONDS
 
     def guard(self, route):
         request = route.request
@@ -372,7 +375,7 @@ class RegularBrowserTransport(BrowserTransport):
         now = time.monotonic()
         if now < getattr(self, "_next_pss_at", 0):
             return None
-        self._next_pss_at = now + 30
+        self._next_pss_at = now + PSS_INTERVAL_SECONDS
         return self._memory_mb(proc_root, "smaps_rollup", b"Pss:")
 
     def _memory_mb(self, proc_root, filename, key):
@@ -381,10 +384,12 @@ class RegularBrowserTransport(BrowserTransport):
         for entry in self._memory_processes(proc_root):
             try:
                 try:
+                    aggregate = True
                     stream = (entry / filename).open("rb")
                 except FileNotFoundError:
                     if filename != "smaps_rollup":
                         continue
+                    aggregate = False
                     stream = (entry / "smaps").open("rb")
                 with stream:
                     for line in stream:
@@ -393,6 +398,8 @@ class RegularBrowserTransport(BrowserTransport):
                             if len(parts) == 3 and parts[1].isdigit() and parts[2] == b"kB":
                                 total_kb += int(parts[1])
                                 matched = True
+                                if aggregate:
+                                    break
             except (OSError, ValueError):
                 continue
         return total_kb / 1024 if matched else None

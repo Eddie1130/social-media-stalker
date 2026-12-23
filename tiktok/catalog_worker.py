@@ -1,7 +1,7 @@
 """Independent durable catalog scheduler; never shares LIVE recording threads."""
 
 from concurrent.futures import ThreadPoolExecutor, Future, wait, FIRST_COMPLETED
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -151,6 +151,15 @@ def provider(name, kind, cursor="0", item_id=None):
     return value
 
 
+def _browser_closed(error):
+    message = str(error).lower()
+    return type(error).__name__ == "TargetClosedError" or any(
+        marker in message for marker in (
+            "connection closed", "target crashed", "page crashed", "browser has been closed",
+        )
+    )
+
+
 class SessionProvider:
     """Reuse one browser across types/targets rather than creating a new identity per page."""
 
@@ -219,7 +228,7 @@ class SessionProvider:
             pass
         finally:
             self.browser = self.name = self.opened_at = None
-        record("browser_restart", 1, {"platform":"tt"})
+        record("browser_restart", 1, {"platform": "tt", "reason": "transport" if failure else "park"})
 
     def _query(self, name, kind, cursor="0", item_id=None):
         if os.getenv("TIKTOK_CATALOG_BROWSER", "1") != "1":
@@ -244,7 +253,7 @@ class SessionProvider:
                     self.close()
                 elif self._exceeds_rss_limit():
                     self.close()
-                    record("browser_restart", 1, {"platform": "tt"})
+                    record("browser_restart", 1, {"platform": "tt", "reason": "memory"})
             if self.browser is None:
                 extra = {"allow_relationship_assets": True} if relationship else {}
                 if trace_enabled:
@@ -277,9 +286,13 @@ class SessionProvider:
                 self.browser.resume()
                 try:
                     switched = self.browser.select_anonymous(anonymous)
-                except Exception:
-                    # A partial switch may have a live page without its guards.
-                    self.close()
+                except Exception as error:
+                    # Discard even a live, partially guarded page. Cleanup must
+                    # not mask the original failure before __call__ accounts for it.
+                    with suppress(Exception):
+                        self.close()
+                    if _browser_closed(error) and classify_failure(error).category in ("transport", "parse_contract"):
+                        raise RuntimeError("TIKTOK_BROWSER_TRANSPORT_FAILED") from None
                     raise
                 # Idle park can already have switched back to a blank login page.
                 if switched:
@@ -314,15 +327,7 @@ class SessionProvider:
             if str(error) == "TIKTOK_CAPTCHA_REQUIRED":
                 self.manual_required = True
             elif self.browser:
-                broken = type(error).__name__ == "TargetClosedError" or any(
-                    text in str(error).lower()
-                    for text in (
-                        "connection closed",
-                        "target crashed",
-                        "page crashed",
-                        "browser has been closed",
-                    )
-                )
+                broken = _browser_closed(error)
                 try:
                     broken = broken or self.browser.page.is_closed()
                 except Exception:
@@ -368,7 +373,7 @@ class SessionProvider:
             return
         if self._exceeds_rss_limit():
             self.close()
-            record("browser_restart", 1, {"platform": "tt"})
+            record("browser_restart", 1, {"platform": "tt", "reason": "memory"})
             return
         if self.name is not None and (
             self.last_activity_at is None or now - self.last_activity_at >= self.page_idle_seconds

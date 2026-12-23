@@ -66,7 +66,9 @@
    - 匿名頁面停放時，登入 context 的空白頁會套用完整 worker 防護。等下一次登入查詢才檢查並還原 Cookie，再導覽。身分切換失敗會關閉該瀏覽器。
 4. **無 RSS 上限受控回收**
    - 原僅有時間上限 `TIKTOK_CATALOG_BROWSER_MAX_AGE_SECONDS=3600`（且閒置時不會觸發檢查），未監控實際記憶體膨脹。
-   - 解法：在查詢外檢查 Chromium 行程群組與 Xvfb 的 RSS 合計。達到 `TIKTOK_CATALOG_BROWSER_MAX_RSS_MB`（預設 768 MiB）後，須確認同範圍的 PSS 也達門檻才回收，避免重複計入共用頁面。每個瀏覽器最多每 30 秒讀一次 PSS，優先用 `smaps_rollup`，檔案不存在時讀 `smaps`。略過已退出或無法解析的行程，無可用 PSS 時保留年齡與閒置回收。
+   - 解法：在查詢外檢查 Chromium 行程群組與 Xvfb 的 RSS 合計。達到 `TIKTOK_CATALOG_BROWSER_MAX_RSS_MB`（預設 768 MiB）後，須確認同範圍的 PSS 也達門檻才回收，避免重複計入共用頁面。初次導覽完成 30 秒後才開始確認 PSS，之後每個瀏覽器最多每 30 秒讀一次 PSS，優先用 `smaps_rollup`，檔案不存在時讀 `smaps`。略過已退出或無法解析的行程，無可用 PSS 時保留年齡與閒置回收。
+   - 此門檻不含獨立的 Playwright driver，也不代表容器的總用量。驗收時需另看 driver 與容器的長期 PSS。若暖機後持續超標，仍可能重複回收。
+   - Python 的 `browser_restart` 指標以 `reason` 區分傳輸中斷（`transport`）、閒置停放失敗（`park`）與記憶體超標（`memory`）。計數代表觸發回收，不能用來判定下一次啟動成功。
 5. **非必要資源阻擋缺口**
    - `BrowserTransport.guard()` 僅擋 `("image", "media", "font")`，未擋 `stylesheet`。對非關係對話框的 API 型擷取（`post`／`repost`／`story`／`profile`／`like`），CSS 樣式表非必要且增加 layout／paint CPU。
    - 解法：非 `allow_relationship_assets` 時改為阻擋 `("image", "media", "font", "stylesheet")`；關係對話框掃描維持原策略以確保 `offsetWidth`/`offsetHeight` 量測正常。

@@ -544,6 +544,41 @@ class CatalogTests(unittest.TestCase):
             browser.chrome.poll.return_value = 0
             self.assertIsNone(browser.memory_rss_mb(root))
 
+    def test_initial_pss_confirmation_waits_for_navigation_to_settle(self):
+        with patch.object(RegularBrowserTransport, "open"), patch(
+            "catalog_regular_browser.time.monotonic", return_value=100
+        ) as clock:
+            browser = RegularBrowserTransport("alice", {}, anonymous=True)
+            browser.memory_rss_mb = Mock(return_value=900)
+            browser._memory_mb = Mock(return_value=800)
+            browser.close = Mock()
+            session = SessionProvider()
+            session.browser = browser
+            session.max_rss_mb = 768
+            clock.return_value = 129
+            session.idle()
+            browser._memory_mb.assert_not_called()
+            browser.close.assert_not_called()
+            clock.return_value = 130
+            with patch("catalog_worker.record") as metrics:
+                session.idle()
+                metrics.assert_called_once_with("browser_restart", 1, {"platform": "tt", "reason": "memory"})
+            browser.close.assert_called_once()
+
+    def test_unreadable_empty_and_aggregate_proc_samples(self):
+        browser = RegularBrowserTransport.__new__(RegularBrowserTransport)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            browser, "_memory_processes", return_value=[Path(tmp)]
+        ), patch("catalog_regular_browser.time.monotonic", side_effect=[0, 30, 60]):
+            rollup = Path(tmp) / "smaps_rollup"
+            rollup.touch()
+            self.assertIsNone(browser.memory_pss_mb())
+            with patch.object(Path, "open", side_effect=PermissionError):
+                self.assertIsNone(browser.memory_pss_mb())
+                self.assertIsNone(browser.memory_rss_mb())
+            rollup.write_bytes(b"Pss: 1024 kB\nPss: 2048 kB\n")
+            self.assertEqual(browser.memory_pss_mb(), 1)
+
     def test_shared_rss_or_unavailable_pss_does_not_restart_browser(self):
         session = SessionProvider()
         session.max_rss_mb = 768
