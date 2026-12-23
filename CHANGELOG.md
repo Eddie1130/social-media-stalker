@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-23｜修正 ig-watch 重複的 Chromium tmpfs 掛載
+
+- 移除覆蓋 `segmentation_platform` 的 8 MiB 設定，保留 32 MiB 與 `mode=700`，並加入掛載唯一性與規格回歸測試。
+
 ## 2026-12-23｜修正 Archive Viewer 唯讀容器建立頭像覆蓋索引時觸發 SQLite `disk I/O error`
 
 - **頭像 SQLite 改用記憶體暫存排序並補齊失敗連線清理（`viewer/avatar_store.py`、`test/python/test_viewer_avatar_store.py`）**：

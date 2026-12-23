@@ -21,7 +21,6 @@ services:
       - /data/profile/ShaderCache:size=8m,mode=700
       - /data/profile/GrShaderCache:size=8m,mode=700
       - /data/profile/GraphiteDawnCache:size=8m,mode=700
-      - /data/profile/segmentation_platform:size=8m,mode=700
       - /data/profile/Default/Site Characteristics Database:size=8m,mode=700
       - /data/profile/Default/Sessions:size=8m,mode=700
       - /data/profile/Default/Sessions_Encrypted:size=8m,mode=700
