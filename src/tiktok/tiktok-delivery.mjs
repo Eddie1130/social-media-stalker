@@ -32,6 +32,7 @@ export class TikTokDelivery extends XDelivery {
     this.preview = options.preview || videoPreview;
     this.badEvents = new Map();
     this.lastDrainByLane = {};
+    this.failedUntil = new Map();
   }
   async enrichVideo(item, index, files, { kind = 'video' } = {}) {
     const media = item.video || item.media;
@@ -118,7 +119,11 @@ export class TikTokDelivery extends XDelivery {
       for (const key of this.badEvents.keys()) if (!present.has(key)) this.badEvents.delete(key);
       entries = names.map(name => ({ name, event: null }));
     }
-    for (const itemEntry of entries) {
+    const startedAt = Date.now();
+    for (const [name, until] of this.failedUntil) {
+      if (until <= startedAt) this.failedUntil.delete(name);
+    }
+    events: for (const itemEntry of entries) {
       const name = itemEntry.name;
       if (stopping()) break;
       const now = Date.now();
@@ -137,7 +142,8 @@ export class TikTokDelivery extends XDelivery {
         this.badEvents.delete(name);
         if (lane !== 'all' && classifyTikTokLane(event.kind) !== lane) continue;
       }
-      if (++processed > 100) break;
+      // Backed-off events must not consume capacity ahead of ready work.
+      let counted = false;
       event.recipients = noticeRecipients(this.state, event);
       const content = tikTokContentKinds.includes(event.kind);
       let items;
@@ -146,7 +152,12 @@ export class TikTokDelivery extends XDelivery {
         const entry = this.state.receipts[key] ||= { nextText: 0, nextGroup: 0, failures: 0 };
         if (entry.done) continue;
         if (Date.now() < (entry.retryAt || 0)) { ok = false; noteRetryAt(entry.retryAt); continue; }
-        if (!this.eligible(event, recipient)) { entry.done = true; this.persist(); continue; }
+        const eligible = this.eligible(event, recipient);
+        const until = this.failedUntil.get(name);
+        if (eligible && until > Date.now()) { ok = false; noteRetryAt(until); continue; }
+        if (!counted && ++processed > 100) break events;
+        counted = true;
+        if (!eligible) { entry.done = true; this.persist(); continue; }
         if ((event.kind === 'notice' && typeof event.noticeKey === 'string') || event.kind === 'start') {
           try {
             const noticeScope = event.kind === 'start' ? `recording-start:${event.username}:${event.at}` : event.noticeKey;
@@ -170,7 +181,7 @@ export class TikTokDelivery extends XDelivery {
         if (entry.uncertain) {
           const result = await this.send(client, entry, 'sendMessage', { chat_id: recipient.userId, text: `TikTok @${event.username} 傳送結果不確定，避免重複上傳；${event.kind === 'video' ? '本機錄影保留' : '本機檔案保留'}。` }, [], 1, () => this.eligible(event, recipient));
           if (result === 'sent' || result === 'uncertain') { entry.done = true; this.persist(); }
-          else ok = false;
+          else { ok = false; noteRetryAt(entry.retryAt); }
           continue;
         }
         items ??= content ? tikTokContentPlan(event, this.root) : [null, ...event.files];
@@ -242,6 +253,9 @@ export class TikTokDelivery extends XDelivery {
         if (!entry.done && entry.retryAt) noteRetryAt(entry.retryAt);
       }
       if (event.recipients.every(r => this.state.receipts[createHash('sha256').update(`${name}:${r.userId}:${r.generation}`).digest('hex')]?.done)) {
+        const until = this.failedUntil.get(name);
+        if (!counted && until > Date.now()) { ok = false; noteRetryAt(until); continue; }
+        if (!counted && ++processed > 100) break;
         if (event.kind !== 'start' && !event.noticeKey) {
           let manualUpdated = false;
           for (const recipient of event.recipients) {
@@ -257,11 +271,17 @@ export class TikTokDelivery extends XDelivery {
         }
         try { fs.unlinkSync(path.join(dir, name)); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
         this.badEvents.delete(name);
+        this.failedUntil.delete(name);
         dispatcher?.markRemoved(name);
       }
       } catch {
         ok = false;
-        if (!parsedValid) {
+        if (parsedValid) {
+          // Recheck eligibility even during local file failures so unsubscribing still cancels.
+          const retryAt = Date.now() + 15000;
+          this.failedUntil.set(name, retryAt);
+          noteRetryAt(retryAt);
+        } else {
           const retryAt = Date.now() + 60000;
           this.badEvents.set(name, retryAt);
           noteRetryAt(retryAt);

@@ -347,6 +347,9 @@ export class XDelivery {
         }
       } catch (error) {
         ok = false;
+        const retryAt = Date.now() + 15000;
+        this.badEvents.set(name, retryAt);
+        noteRetryAt(retryAt);
         this.log('X_DELIVERY_FAILED', { file: name, reason: safeReason(error) });
       }
     }
