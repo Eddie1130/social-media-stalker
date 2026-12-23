@@ -3,6 +3,7 @@
 ## 2026-12-23｜修正 ig-watch 重複的 Chromium tmpfs 掛載
 
 - 移除覆蓋 `segmentation_platform` 的 8 MiB 設定，保留 32 MiB 與 `mode=700`，並加入掛載唯一性與規格回歸測試。
+- 補強掛載路徑比對，加入同一路徑省略選項時仍須計入重複掛載的合成測例。
 
 ## 2026-12-23｜修正 Archive Viewer 唯讀容器建立頭像覆蓋索引時觸發 SQLite `disk I/O error`
 
