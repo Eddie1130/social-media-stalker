@@ -24,6 +24,14 @@
 
 - 移除覆蓋 `segmentation_platform` 的 8 MiB 設定，保留 32 MiB 與 `mode=700`，並加入掛載唯一性與規格回歸測試。
 - 補強掛載路徑比對，加入同一路徑省略選項時仍須計入重複掛載的合成測例。
+## 2026-12-23｜狀態檔寫入儀表化與靜態盤點文件（#30）
+
+- **共用狀態寫入匿名儀表化（`src/shared/performance-metrics.mjs`、`src/shared/atomic-state-store.mjs`、`src/shared/error-monitor.mjs`、`test/node/performance-metrics.test.mjs`）**：
+  - 於 `PerformanceMetrics` 新增 21 類唯讀白名單匿名分類器 `classifyStateFile()`（區分 `watchdog-state/delivery.json`、`tiktok/x-delivery.json`、`x-delivery.json`、`api-rate.json` 等實際路徑）、`recordStateWrite()`（驗證非負有限 `now` 時間戳與 `totalMs >= stringifyMs + fsyncMs`）與預設 1 秒快取節流且深層凍結回傳值之 `stateWriteSnapshot()`，隨 `snapshot().stateWrites` 輸出至健康檔（絕不輸出內容或真實路徑）。
+  - 在 `writeSnapshot()`（含 `AtomicStateStore.transact()` 預序列化耗時傳遞與失敗保護）與 `atomic()` 接入寫入量測；`< 1% CPU` 開銷門檻目前標記為尚未驗證（待等價工作負載 CPU 對照），並補齊合成路徑、故障注入與隱私／不可變防線回歸測試。
+  - 順帶修正 `AtomicStateStore` COW 草稿在父陣列變更（如 `push`／`shift`）後，先前已取得之陣列元素子 proxy 後續寫入遭 `ensureCopy()` 清空 `children` 而靜默遺失的正確性缺陷，並補齊巢狀 proxy 徹底解包與交易完成後草稿撤銷鎖定（`COW_DRAFT_FINALIZED`）以杜絕 `DataCloneError` 與交易後未落盤篡改（`test/node/atomic-state-store.test.mjs` 含 `test`／`production` 雙環境驗證）。
+- **狀態檔盤點表（`docs/performance/state-inventory.md`、`docs/README.md`）**：
+  - 靜態盤點全系統狀態檔並標記高頻小變更（`x_worker`、`telegram_delivery`、`ig_catalog`、`ig_story_*`、`ig_relationships` 等）vs 低頻設定（`settings`、`archive_layout`、`issues` 等保持 JSON），預留 NAS 24 小時實測欄位待部署後採樣填入。
 
 ## 2026-12-23｜修正 Archive Viewer 唯讀容器建立頭像覆蓋索引時觸發 SQLite `disk I/O error`
 
