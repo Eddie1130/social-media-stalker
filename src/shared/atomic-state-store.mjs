@@ -126,14 +126,18 @@ function deepCloneUnwrap(val) {
  */
 function createCowDraft(root) {
   if (!isCopyable(root)) {
-    return { draft: root, isDirty: () => false, finalize: () => root };
+    return { draft: root, isDirty: () => false, finalize: () => root, revoke: () => {} };
   }
   const owner = Symbol('cowDraftOwner');
   let anyDirty = false;
+  let finalized = false;
 
   const isOwnedProxy = val => val !== null && typeof val === 'object' && RAW_NODE in val && val[RAW_NODE].owner === owner;
   const prepareValue = val => (isOwnedProxy(val) ? val : deepCloneUnwrap(val));
   const unwrapIfProxy = val => (val !== null && typeof val === 'object' && RAW_NODE in val ? val[RAW_NODE].materialize() : val);
+  const assertActive = () => {
+    if (finalized) throw new TypeError('COW_DRAFT_FINALIZED');
+  };
 
   function makeNode(base, onDirty) {
     const isArr = Array.isArray(base);
@@ -166,7 +170,7 @@ function createCowDraft(root) {
 
     const materialize = () => {
       if (arrayMaterialized) {
-        return copy.map(unwrapIfProxy);
+        return copy.map(deepCloneUnwrap);
       }
       if (!copy && children.size === 0) return base;
       let dirtyChild = false;
@@ -206,7 +210,7 @@ function createCowDraft(root) {
         if (key === RAW_NODE) return node;
         if (arrayMaterialized) {
           const val = Reflect.get(copy, key, copy);
-          return typeof val === 'function' ? val.bind(copy) : val;
+          return typeof val === 'function' ? val.bind(receiver) : val;
         }
         const cur = copy ?? base;
         const val = Reflect.get(cur, key, cur);
@@ -224,11 +228,13 @@ function createCowDraft(root) {
         return val;
       },
       set(_orig, key, value) {
+        assertActive();
         const target = ensureCopy();
         if (!arrayMaterialized && typeof key === 'string') children.delete(key);
         return Reflect.set(target, key, prepareValue(value), target);
       },
       deleteProperty(_orig, key) {
+        assertActive();
         const cur = copy ?? base;
         if (!Reflect.has(cur, key)) return true;
         const target = ensureCopy();
@@ -236,6 +242,7 @@ function createCowDraft(root) {
         return Reflect.deleteProperty(target, key);
       },
       defineProperty(_orig, key, descriptor) {
+        assertActive();
         const target = ensureCopy();
         if (!arrayMaterialized && typeof key === 'string') children.delete(key);
         const nextDesc = 'value' in descriptor ? { ...descriptor, value: prepareValue(descriptor.value) } : descriptor;
@@ -262,7 +269,14 @@ function createCowDraft(root) {
   return {
     draft: rootNode.proxy,
     isDirty: () => anyDirty,
-    finalize: () => rootNode.materialize(),
+    finalize: () => {
+      const out = rootNode.materialize();
+      finalized = true;
+      return out;
+    },
+    revoke: () => {
+      finalized = true;
+    },
   };
 }
 
@@ -285,19 +299,26 @@ export class AtomicStateStore {
   transact(mutator, { cloneResult = false } = {}) {
     const run = async () => {
       if (this.failed) throw this.failed;
-      const { draft, isDirty, finalize } = createCowDraft(this.value);
-      const replacement = await mutator(draft);
-      const usedDraft = replacement === undefined || replacement === draft;
-      if (usedDraft && !isDirty() && this.persisted) {
-        try {
-          await fs.stat(this.file);
-          return cloneResult ? this.current() : this.value;
-        } catch (error) {
-          this.failed = error;
-          throw error;
+      const { draft, isDirty, finalize, revoke } = createCowDraft(this.value);
+      let replacement;
+      let usedDraft;
+      let next;
+      try {
+        replacement = await mutator(draft);
+        usedDraft = replacement === undefined || replacement === draft;
+        if (usedDraft && !isDirty() && this.persisted) {
+          try {
+            await fs.stat(this.file);
+            return cloneResult ? this.current() : this.value;
+          } catch (error) {
+            this.failed = error;
+            throw error;
+          }
         }
+        next = usedDraft ? finalize() : deepCloneUnwrap(replacement);
+      } finally {
+        revoke();
       }
-      const next = usedDraft ? finalize() : deepCloneUnwrap(replacement);
       const stringifyStarted = performance.now();
       let nextSerialized;
       let stringifyMs = 0;

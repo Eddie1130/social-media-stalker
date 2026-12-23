@@ -1,4 +1,4 @@
-import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
+import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import { execFileSync } from 'node:child_process';import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AtomicStateStore } from '../../src/shared/atomic-state-store.mjs';
 function fixture(t){const dir=fs.mkdtempSync(path.join(os.tmpdir(),'atomic-store-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));return path.join(dir,'state.json');}
 test('concurrent transactions serialize, publish after durable write, and skip identical data',async t=>{
@@ -101,4 +101,70 @@ test('COW draft preserves mutations made through previously retrieved array chil
    {id:'c',v:3,nested:{k:3}},
   ],
  });
+});
+
+test('COW draft unwraps nested proxy wrappers and blocks post-commit mutations in test and production modes',async t=>{
+ const file=fixture(t);
+ const store=new AtomicStateStore({file,initial:{list:[{v:1},{v:2}],nested:{a:1}}});
+
+ // (1) Nested wrappers containing previously created draft proxies must never leak into committed state.
+ await store.transact(d=>{
+  void d.list[0];
+  d.list.push({v:3});
+  d.list.push({ref:d.list[0],deep:[{inner:d.list[0]}]});
+ });
+ assert.deepEqual(store.current(),{
+  list:[{v:1},{v:2},{v:3},{ref:{v:1},deep:[{inner:{v:1}}]}],
+  nested:{a:1},
+ });
+
+ // (2) Retained proxies and materialized array elements cannot mutate committed state after transaction completion.
+ let retainedChild,retainedList,retainedPlain,retainedObj;
+ await store.transact(d=>{
+  retainedList=d.list;
+  retainedChild=d.list[1];
+  retainedObj=d.nested;
+  d.list.shift();
+  retainedChild.v=88;
+  d.list.push({v:99});
+  retainedPlain=d.list[d.list.length-1];
+  retainedObj.a=42;
+ });
+ const diskBefore=JSON.parse(fs.readFileSync(file,'utf8'));
+ assert.throws(()=>{retainedChild.v=77;},/COW_DRAFT_FINALIZED/);
+ assert.throws(()=>{retainedList.push({v:66});},/COW_DRAFT_FINALIZED/);
+ assert.throws(()=>{retainedObj.a=0;},/COW_DRAFT_FINALIZED/);
+ retainedPlain.v=55;
+ assert.deepEqual(store.current(),diskBefore);
+ assert.equal(store.current().list[0].v,88);
+ assert.equal(store.current().list[store.current().list.length-1].v,99);
+
+ // Retained proxy from a failed transaction is also revoked.
+ let abortedRef;
+ await assert.rejects(store.transact(d=>{abortedRef=d.nested;d.nested.a=100;throw Error('ABORT');}),/ABORT/);
+ assert.throws(()=>{abortedRef.a=200;},/COW_DRAFT_FINALIZED/);
+
+ // Verify identical protection under NODE_ENV=production (FREEZE_SNAPSHOTS=false, without NODE_TEST_CONTEXT).
+ const moduleUrl=pathToFileURL(path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../src/shared/atomic-state-store.mjs')).href;
+ const prodFile=fixture(t);
+ const prodEnv={...process.env,NODE_ENV:'production'};
+ delete prodEnv.NODE_TEST_CONTEXT;
+ const output=execFileSync(process.execPath,['--input-type=module','-e',`
+  import assert from 'node:assert/strict';
+  import fs from 'node:fs';
+  import { AtomicStateStore } from ${JSON.stringify(moduleUrl)};
+  const file=${JSON.stringify(prodFile)};
+  const s=new AtomicStateStore({file,initial:{list:[{v:1},{v:2}]}});
+  await s.transact(d=>{void d.list[0];d.list.push({v:3});d.list.push({ref:d.list[0]});});
+  assert.equal(s.current().list[3].ref.v,1);
+  let retained,plain;
+  await s.transact(d=>{retained=d.list[1];d.list.shift();retained.v=88;d.list.push({v:99});plain=d.list[d.list.length-1];});
+  assert.throws(()=>{retained.v=77;},/COW_DRAFT_FINALIZED/);
+  plain.v=55;
+  assert.equal(s.current().list[0].v,88);
+  assert.equal(s.current().list[s.current().list.length-1].v,99);
+  assert.deepEqual(s.current(),JSON.parse(fs.readFileSync(file,'utf8')));
+  console.log('PROD_OK');
+ `],{env:prodEnv,encoding:'utf8'});
+ assert.equal(output.trim(),'PROD_OK');
 });
