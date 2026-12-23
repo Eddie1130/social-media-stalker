@@ -10,9 +10,12 @@
 - **Telegram 無效聊天室告警防呆（`src/telegram/telegram-client.mjs`、`src/telegram/telegram-delivery-broker.mjs`、`src/telegram/telegram-delivery-worker.mjs`、`src/telegram/telegram-delivery.mjs`、`test/node/telegram-experience.test.mjs`）**：
   - `TelegramClient` 辨識 `chat not found`、`user is deactivated` 與 `bot was blocked by the user` 並透傳 `chatUnavailable` 旗標。
   - `PersonalDelivery` 對無法送達的系統告警／每日摘要（`alert`／`summary`）在遇 `chatUnavailable` 或 400／403 失敗達 5 次時記錄 `PERSONAL_DELIVERY_DROPPED` 並移出待送佇列，避免單一無效白名單帳號將全站 `telegramOk` 永遠拉黑（媒體通知仍維持嚴格重試）。
-- **Archive Viewer 降低背景全量掃描讀盤（`viewer/server.py`、`docker/compose.viewer.yml`、`.env.example`、`test/python/test_viewer_integration.py`）**：
+- **Archive Viewer 降低背景全量掃描讀盤（`viewer/server.py`、`viewer/avatar_store.py`、`docker/compose.viewer.yml`、`.env.example`、`test/python/test_viewer_integration.py`、`test/python/test_viewer_avatar_store.py`）**：
   - `ARCHIVE_VIEWER_INDEX_INTERVAL_SECONDS` 預設值由 `300` 秒調整為 `900` 秒（與 `viewer/server.py` 一致）。
   - 當管理員透過 `/viewer` 關閉檢視器且首次索引已完成時，背景執行緒跳過全量磁碟掃描並每 30 秒檢查開關狀態，啟用後立即恢復刷新。
+  - `viewer/avatar_store.py` 新增 `idx_avatars_platform_account_source` 覆蓋索引，讓 `_collect_candidates()` 改走 Covering Index Scan，消除每 10 分鐘全表掃描 578 MiB 含 BLOB `avatars` 主表造成的高讀盤。
+- **IG Watch Chromium 暫存資料庫移入 tmpfs（`docker/compose.watch.yml`）**：
+  - 將不含登入憑證的高頻寫入目錄（`segmentation_platform`、`Site Characteristics Database`、`Sessions`、`Sessions_Encrypted`、`shared_proto_db`）掛載為有界 tmpfs，避免每次子行程啟動 Chromium 觸發數十 MiB 實體磁碟寫入與 btrfs CoW 放大。
 
 ## 2026-12-23｜Epic #24 效能優化第二波：合併持久化、統一事件分派、X 排序消除與事件驅動排程（#32、#33、#35、#39）
 

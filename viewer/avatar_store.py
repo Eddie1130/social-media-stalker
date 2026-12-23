@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS avatar_failures (
     PRIMARY KEY (platform, account_id)
 );
 CREATE INDEX IF NOT EXISTS idx_avatars_platform_size ON avatars(platform, size);
+CREATE INDEX IF NOT EXISTS idx_avatars_platform_account_source ON avatars(platform, account_id, source_key);
 """
 
 

@@ -251,6 +251,13 @@ class ViewerAvatarStoreTest(TestCase):
                 )
             )
             self.assertIn("idx_avatars_platform_size", plan)
+            source_plan = " ".join(
+                row[3] for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT account_id, source_key FROM avatars WHERE platform=?",
+                    ("x",),
+                )
+            )
+            self.assertIn("idx_avatars_platform_account_source", source_plan)
 
         # Simulate SQLite error mid-batch and verify rollback clears dirty transaction state.
         store.conn.execute("CREATE TEMP TRIGGER fail_second_avatar BEFORE INSERT ON avatars WHEN NEW.account_id = '99' BEGIN SELECT RAISE(ABORT, 'boom'); END;")
