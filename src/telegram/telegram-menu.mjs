@@ -26,6 +26,14 @@ function notificationMenu(user) {
   ]);
 }
 
+function viewerMenu(settings) {
+  const enabled = settings.viewer?.enabled === true;
+  return panel(`🌐 Archive Viewer 控制\n目前狀態：${enabled ? '✅ 開啟' : '⛔ 關閉'}\n關閉時所有頁面、API 與媒體請求都會拒絕存取。`, [
+    [button(enabled ? '✅ 開啟（目前）' : '✅ 開啟', 'viewer:1'), button(enabled ? '⛔ 關閉' : '⛔ 關閉（目前）', 'viewer:0')],
+    back,
+  ]);
+}
+
 function accountMenu(user, name) {
   const sub = userTarget(user, name);
   if (!sub) return panel('此帳號已不在你的清單中。', [back]);
@@ -95,7 +103,7 @@ export function applyUpdate(settings, update, now = Date.now(), statusText = () 
     settings.replies[`ack:${update.update_id}`] = { method: 'answerCallbackQuery', body: { callback_query_id: callback.id }, userId: id, at: now };
     const parts = String(callback.data || '').split(':');
     const [action, name, kind, value, generation] = parts;
-    if (id !== settings.ownerId && /^(notifications|media|daily|set|tt:set|x:set)(:|$)/.test(callback.data)) result = mainMenu();
+    if (id !== settings.ownerId && /^(notifications|media|daily|set|tt:set|x:set|viewer)(:|$)/.test(callback.data)) result = mainMenu();
     else if (validHistory && isArchived(historyPlatform, historyName)) result = panel(archivedText(historyName), [back]);
     else if (action === 'history' && validUsername(name) && userTarget(user, name)?.generation.slice(0, 8) === kind) {
       userTarget(user, name).historyAt = now;
@@ -125,6 +133,9 @@ export function applyUpdate(settings, update, now = Date.now(), statusText = () 
     } else if (action === 'follow' && validUsername(name)) {
       if (!userTarget(user, name)) put(user.targets, name, { ...subscription(now), monitorOnly: true });
       result = accountMenu(user, name);
+    } else if (action === 'viewer' && id === settings.ownerId && ['0', '1'].includes(name)) {
+      settings.viewer = { enabled: name === '1', updatedAt: now };
+      result = viewerMenu(settings);
     } else if (action === 'admin-status' && id === settings.ownerId && /^\d{1,5}$/.test(name)) result = statusText.admin?.(Number(name)) || panel('狀態暫時無法取得。', [back]);
     else if (action === 'status') result = panel(statusText(id), [[button('🔄 重新整理', 'status')], back]);
     else if (action === 'set' && validUsername(name) && kinds.includes(kind) && ['0', '1'].includes(value) && userTarget(user, name)?.generation.slice(0, 8) === generation) {
@@ -156,9 +167,10 @@ export function applyUpdate(settings, update, now = Date.now(), statusText = () 
       delete user.waiting;
       ttResult = panel(count < ttLinks.length ? '部分 TikTok 連結格式不支援。' : '', []);
     }
-    const xResult = totalLinks > 10 || /^\/(start|menu)(?:@[A-Za-z0-9_]+)?$/i.test(text) ? undefined : xMessage(settings, user, id, text, linkedText, update.update_id, now, manualJobs);
+    const xResult = totalLinks > 10 || /^\/(start|menu|viewer)(?:@[A-Za-z0-9_]+)?$/i.test(text) ? undefined : xMessage(settings, user, id, text, linkedText, update.update_id, now, manualJobs);
     if (totalLinks > 10) result = panel('每則訊息最多 10 個連結，請分批傳送。', [back]);
     else if (/^\/(start|menu)(?:@[A-Za-z0-9_]+)?$/i.test(text)) { delete user.waiting; result = mainMenu(); }
+    else if (id === settings.ownerId && /^\/viewer(?:@[A-Za-z0-9_]+)?$/i.test(text)) { delete user.waiting; result = viewerMenu(settings); }
     else if (/^\/status(?:@[A-Za-z0-9_]+)?$/i.test(text)) result = panel(statusText(id), [[button('🔄 重新整理', 'status')], back]);
     else if (/^\/ttadd(?:@[A-Za-z0-9_]+)?\s+/i.test(text)) result = tikTokMessage(user, text, now);
     else if (ttResult && !xResult && !hasInstagramLinks(linkedText)) result = ttResult;

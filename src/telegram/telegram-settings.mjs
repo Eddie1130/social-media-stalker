@@ -42,6 +42,10 @@ export function validateSettings(s) {
     }
   }
   for (const [name, id] of Object.entries(s.legacyIds)) if (!validUsername(name) || !/^\d+$/.test(id)) throw Error('TELEGRAM_SETTINGS_INVALID');
+  if (s.viewer !== undefined) {
+    if (!object(s.viewer) || typeof s.viewer.enabled !== 'boolean') throw Error('TELEGRAM_SETTINGS_INVALID');
+    if (s.viewer.updatedAt !== undefined && (!Number.isSafeInteger(s.viewer.updatedAt) || s.viewer.updatedAt < 0)) throw Error('TELEGRAM_SETTINGS_INVALID');
+  }
   validateXSettings(s);
   validateTikTokSettings(s);
   validateExportSettings(s);

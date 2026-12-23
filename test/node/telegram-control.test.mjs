@@ -538,3 +538,43 @@ test('pre-upgrade persisted summary and status replies are refreshed before retr
   assert.doesNotMatch(settings.replies.old.body.text, /SESSION_INVALID/);
   assert.match(settings.replies.old.body.text, /你的監看狀態/);
 });
+
+test('admin /viewer command toggles viewer state and rejects non-admin users', t => {
+  const { settings: s, env } = fixture(t);
+  assert.equal(s.viewer, undefined);
+
+  // Non-admin cannot open /viewer or toggle viewer callbacks.
+  applyUpdate(s, message(1, 200, '/viewer'), 2000);
+  assert.doesNotMatch(s.replies['reply:1'].body.text, /Archive Viewer/);
+  assert.equal(s.viewer, undefined);
+  applyUpdate(s, callback(2, 200, 'viewer:1'), 2100);
+  assert.equal(s.viewer, undefined);
+  assert.doesNotMatch(s.replies['reply:2'].body.text, /Archive Viewer/);
+
+  // Admin opens /viewer while waiting for another input; waiting state is cleared and default status is off.
+  s.users['100'].waiting = 'x:add';
+  applyUpdate(s, message(3, 100, '/viewer'), 2200);
+  assert.equal(s.users['100'].waiting, undefined);
+  assert.match(s.replies['reply:3'].body.text, /Archive Viewer 控制/);
+  assert.match(s.replies['reply:3'].body.text, /⛔ 關閉/);
+  const buttons = s.replies['reply:3'].body.reply_markup.inline_keyboard.flat().map(b => b.callback_data);
+  assert.ok(buttons.includes('viewer:1') && buttons.includes('viewer:0'));
+
+  // Admin turns viewer on and persists valid settings.
+  applyUpdate(s, callback(4, 100, 'viewer:1'), 2300);
+  assert.deepEqual(s.viewer, { enabled: true, updatedAt: 2300 });
+  assert.match(s.replies['reply:4'].body.text, /✅ 開啟/);
+  atomic(settingsFile(env), s);
+  assert.deepEqual(readSettings(settingsFile(env)).viewer, { enabled: true, updatedAt: 2300 });
+
+  // Admin turns viewer off.
+  applyUpdate(s, callback(5, 100, 'viewer:0'), 2400);
+  assert.deepEqual(s.viewer, { enabled: false, updatedAt: 2400 });
+  assert.match(s.replies['reply:5'].body.text, /⛔ 關閉/);
+
+  // Invalid viewer settings are rejected by readSettings.
+  atomic(settingsFile(env), { ...s, viewer: { enabled: 'yes' } });
+  assert.throws(() => readSettings(settingsFile(env)), /TELEGRAM_SETTINGS_INVALID/);
+  atomic(settingsFile(env), { ...s, viewer: { enabled: true, updatedAt: -1 } });
+  assert.throws(() => readSettings(settingsFile(env)), /TELEGRAM_SETTINGS_INVALID/);
+});

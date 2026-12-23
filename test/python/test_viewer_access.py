@@ -1,8 +1,11 @@
 import importlib.util
+import json
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 
-from viewer.access import AccessPolicy, access_from_environment
+from viewer.access import AccessPolicy, ViewerControlGate, access_from_environment, control_gate_from_environment
 
 
 class AccessConfigurationTests(unittest.TestCase):
@@ -24,6 +27,37 @@ class AccessConfigurationTests(unittest.TestCase):
             AccessPolicy("viewer.example.com", "http://127.0.0.1", "audience")
         with self.assertRaisesRegex(ValueError, "VIEWER_ACCESS_CONFIG_REQUIRED"):
             AccessPolicy("viewer.example.com/path", "test.cloudflareaccess.com", "audience")
+
+    def test_control_gate_fails_closed_and_tracks_settings_updates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            control_root = Path(tmp)
+            settings_path = control_root / "settings.json"
+            gate = ViewerControlGate(control_root, enforce=True)
+
+            # Missing settings file fails closed.
+            self.assertFalse(gate.is_enabled())
+
+            # Missing viewer field or non-boolean true fails closed.
+            for payload in ({}, {"viewer": {}}, {"viewer": {"enabled": False}}, {"viewer": {"enabled": "true"}}, {"viewer": {"enabled": 1}}):
+                settings_path.write_text(json.dumps(payload), encoding="utf-8")
+                self.assertFalse(gate.is_enabled())
+
+            # Enabling via atomic replace takes effect immediately.
+            tmp_file = control_root / "settings.json.tmp"
+            tmp_file.write_text(json.dumps({"viewer": {"enabled": True, "updatedAt": 1234}}), encoding="utf-8")
+            tmp_file.replace(settings_path)
+            self.assertTrue(gate.is_enabled())
+
+            # Corrupt JSON fails closed.
+            settings_path.write_text("{broken", encoding="utf-8")
+            self.assertFalse(gate.is_enabled())
+
+            # Environment helper enforces in production and only bypasses in dev mode unless explicitly enabled.
+            self.assertTrue(control_gate_from_environment(control_root, {}).enforce)
+            self.assertTrue(control_gate_from_environment(control_root, {"ARCHIVE_VIEWER_DEV_BYPASS": "0"}).enforce)
+            self.assertFalse(control_gate_from_environment(control_root, {"ARCHIVE_VIEWER_DEV_BYPASS": "1"}).enforce)
+            self.assertTrue(control_gate_from_environment(
+                control_root, {"ARCHIVE_VIEWER_DEV_BYPASS": "1", "ARCHIVE_VIEWER_CONTROL_GATE": "1"}).enforce)
 
 
 @unittest.skipUnless(importlib.util.find_spec("jwt") and importlib.util.find_spec("cryptography"),
