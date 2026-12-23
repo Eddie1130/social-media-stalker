@@ -31,6 +31,7 @@ export class TikTokDelivery extends XDelivery {
     this.probe = options.probe || videoAttributes;
     this.preview = options.preview || videoPreview;
     this.badEvents = new Map();
+    this.lastDrainByLane = {};
   }
   async enrichVideo(item, index, files, { kind = 'video' } = {}) {
     const media = item.video || item.media;
@@ -100,10 +101,17 @@ export class TikTokDelivery extends XDelivery {
     fs.mkdirSync(dir, { recursive: true });
     let ok = true;
     let processed = 0;
+    let nextRetryAt = 0;
+    const noteRetryAt = ts => {
+      if (Number.isFinite(ts) && ts > 0 && (nextRetryAt === 0 || ts < nextRetryAt)) nextRetryAt = ts;
+    };
     let entries;
     if (dispatcher) {
       entries = dispatcher.entriesForLane(lane);
-      if (dispatcher.hasBackedOffBadEvents) ok = false;
+      if (dispatcher.hasBackedOffBadEvents) {
+        ok = false;
+        for (const retryAt of dispatcher.badEvents.values()) noteRetryAt(retryAt);
+      }
     } else {
       const names = fs.readdirSync(dir).filter(n => /^[a-f0-9]{64}\.json$/.test(n)).sort();
       const present = new Set(names);
@@ -114,7 +122,7 @@ export class TikTokDelivery extends XDelivery {
       const name = itemEntry.name;
       if (stopping()) break;
       const now = Date.now();
-      if (!dispatcher && now < (this.badEvents.get(name) || 0)) { ok = false; continue; }
+      if (!dispatcher && now < (this.badEvents.get(name) || 0)) { ok = false; noteRetryAt(this.badEvents.get(name)); continue; }
       let event;
       let parsedValid = false;
       try {
@@ -137,7 +145,7 @@ export class TikTokDelivery extends XDelivery {
         const key = createHash('sha256').update(`${name}:${recipient.userId}:${recipient.generation}`).digest('hex');
         const entry = this.state.receipts[key] ||= { nextText: 0, nextGroup: 0, failures: 0 };
         if (entry.done) continue;
-        if (Date.now() < (entry.retryAt || 0)) { ok = false; continue; }
+        if (Date.now() < (entry.retryAt || 0)) { ok = false; noteRetryAt(entry.retryAt); continue; }
         if (!this.eligible(event, recipient)) { entry.done = true; this.persist(); continue; }
         if ((event.kind === 'notice' && typeof event.noticeKey === 'string') || event.kind === 'start') {
           try {
@@ -155,7 +163,7 @@ export class TikTokDelivery extends XDelivery {
             entry.done = true; delete entry.retryAt; this.persist();
           } catch (error) {
             if (!/^TELEGRAM_/.test(error.message)) throw error;
-            entry.failures++; entry.retryAt = Date.now() + 30000; this.persist(); ok = false;
+            entry.failures++; entry.retryAt = Date.now() + 30000; this.persist(); noteRetryAt(entry.retryAt); ok = false;
           }
           continue;
         }
@@ -231,6 +239,7 @@ export class TikTokDelivery extends XDelivery {
           entry.nextGroup = i + 1; delete entry.documents; this.persist();
         }
         if (entry.nextGroup === items.length) { entry.done = true; this.persist(); }
+        if (!entry.done && entry.retryAt) noteRetryAt(entry.retryAt);
       }
       if (event.recipients.every(r => this.state.receipts[createHash('sha256').update(`${name}:${r.userId}:${r.generation}`).digest('hex')]?.done)) {
         if (event.kind !== 'start' && !event.noticeKey) {
@@ -252,10 +261,15 @@ export class TikTokDelivery extends XDelivery {
       }
       } catch {
         ok = false;
-        if (!parsedValid) this.badEvents.set(name, Date.now() + 60000);
+        if (!parsedValid) {
+          const retryAt = Date.now() + 60000;
+          this.badEvents.set(name, retryAt);
+          noteRetryAt(retryAt);
+        }
         this.log('TIKTOK_DELIVERY_FAILED', { event: name, reason: 'TIKTOK_EVENT_OR_FILE_UNAVAILABLE' });
       }
     }
+    this.lastDrainByLane[lane] = { limited: processed > 100, nextRetryAt };
     return ok;
   }
 }
