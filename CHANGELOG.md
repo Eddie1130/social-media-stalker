@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-23｜Chromium 剖析、有界瀏覽器生命週期與快取移出 HDD（#41、#42）
+
+- **Chromium PSS／洩漏／快取剖析報告（`docs/performance/chromium-profile.md`、`docs/README.md`）**：
+  - 完成 DS224+ 實機 `/proc/<pid>/smaps` 與累積 CPU 拆解，定位 `tiktok-catalog` 高 CPU 與高記憶體主因（CDP `Network.enable`／`ServiceWorker.enable` 未關閉導致 `playwright/driver/node` 吃 232.5 MiB PSS 與 141s CPU、1 秒 `park()` 造成無止境 `page.goto()` 重載、匿名 context 永不釋放殘留多餘 renderer、`Default/Cache` 32 MiB tmpfs 滿載）。
+- **TikTok Catalog 有界瀏覽器生命週期與錯誤分類修正（`tiktok/catalog_regular_browser.py`、`tiktok/catalog_worker.py`、`tiktok/catalog_browser.py`、`tiktok/catalog_errors.py`、`.env.tiktok.example`、`test/python/test_catalog_anonymous.py`、`test/python/test_tiktok_catalog.py`）**：
+  - 修正 CDP 洩漏：`guard_workers()` 清理完畢後立即停用 `ServiceWorker.disable` 並移除事件監聽；`Network.enable` 以零緩衝參數（`maxTotalBufferSize: 0`）避免無上限累積網路事件。
+  - 新增兩段式閒置控制與 RSS 受控回收：短暫保留已凍結頁面（`TIKTOK_CATALOG_PAGE_IDLE_SECONDS=30`）避免同目標重複導航，逾時先 `park()`，再逾 `CHROMIUM_IDLE_RELEASE_SECONDS=180` 完整關閉 Chromium＋Xvfb；並於安全點檢查行程樹 RSS 上限（`TIKTOK_CATALOG_BROWSER_MAX_RSS_MB=768`）。
+  - 匿名 context 預設改為按需建立、用完即毀（`TIKTOK_CATALOG_EPHEMERAL_ANONYMOUS_CONTEXT=1`）；一般 API 擷取預設阻擋 `stylesheet`（`TIKTOK_CATALOG_BLOCK_STYLESHEET=1`，關係對話框保留 layout）。
+  - 修正 `catalog_errors.py` 過度歸類為 `parse_contract` 的問題：將 `TIKTOK_BROWSER_START_FAILED`、`TIKTOK_POST_FETCH_FAILED`、`TIKTOK_HTTP_REJECTED`、`TIKTOK_STOPPING` 歸類至對應的 `transport`／`network`／`http`／`stopping`。
+- **Instagram Chromium 輕量化參數與三容器快取移出 HDD（`src/instagram/chromium-args.mjs`、`src/instagram/fetch-*.mjs`、`src/instagram/target-user.mjs`、`src/instagram/check-session.mjs`、`src/instagram/guard-selftest.mjs`、`docker/compose.tiktok.yml`、`docker/compose.watch.yml`）**：
+  - 抽取共用 `INSTAGRAM_CHROMIUM_ARGS`，停用背景連線、元件更新、Safe Browsing 自動更新、UMA metrics 與 GPU shader 磁碟快取。
+  - 擴大 `tiktok-catalog` `Default/Cache` tmpfs 至 `64m`，並將 `tiktok-catalog`、`ig-watch`、`tiktok-browser-resolver` 的純快取／遙測目錄（`Safe Browsing`、`component_crx_cache`、`CertificateRevocation`、`segmentation_platform`、`Service Worker`、`Shared Dictionary`）移入有界 tmpfs，保留所有登入認證檔於持久 volume。
+
 ## 2026-12-23｜NAS 磁碟 I/O 寫入放大與 SQLite 鎖爭用首波優化（#29、#30、#36）
 
 - **TikTok Catalog SQLite 與心跳降 I/O（`tiktok/catalog_worker.py`、`tiktok/worker.py`、`test/python/test_catalog_sqlite.py`）**：

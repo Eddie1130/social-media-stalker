@@ -13,6 +13,11 @@ services:
       - /data/profile/Default/GPUCache:size=8m,mode=700
       - /data/profile/Default/DawnGraphiteCache:size=8m,mode=700
       - /data/profile/Default/DawnWebGPUCache:size=8m,mode=700
+      - /data/profile/Default/Service Worker:size=8m,mode=700
+      - /data/profile/Default/Shared Dictionary:size=8m,mode=700
+      - /data/profile/Safe Browsing:size=24m,mode=700
+      - /data/profile/component_crx_cache:size=16m,mode=700
+      - /data/profile/segmentation_platform:size=32m,mode=700
       - /data/profile/ShaderCache:size=8m,mode=700
       - /data/profile/GrShaderCache:size=8m,mode=700
       - /data/profile/GraphiteDawnCache:size=8m,mode=700

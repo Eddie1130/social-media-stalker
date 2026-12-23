@@ -1,5 +1,6 @@
 import { chromium } from 'playwright-core';
 import fs from 'node:fs';
+import { INSTAGRAM_CHROMIUM_ARGS } from './chromium-args.mjs';
 import { installNetworkGuard } from './network-guard.mjs';
 
 const PROFILE_DIR = '/data/profile';
@@ -35,10 +36,7 @@ try {
       width: 1280,
       height: 900,
     },
-    args: [
-      '--no-sandbox',
-      '--disable-dev-shm-usage',
-    ],
+    args: [...INSTAGRAM_CHROMIUM_ARGS],
   });
 
   /*

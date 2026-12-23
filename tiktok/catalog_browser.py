@@ -175,7 +175,12 @@ class BrowserTransport:
 
     def guard(self, route):
         request = route.request
-        blocked_resources = ("media",) if getattr(self, "allow_relationship_assets", False) else ("image", "media", "font")
+        if getattr(self, "allow_relationship_assets", False):
+            blocked_resources = ("media",)
+        elif os.getenv("TIKTOK_CATALOG_BLOCK_STYLESHEET", "1") == "1":
+            blocked_resources = ("image", "media", "font", "stylesheet")
+        else:
+            blocked_resources = ("image", "media", "font")
         resource_type = getattr(request, "resource_type", None)
         if resource_type in blocked_resources:
             return self._abort(route, f"resource:{resource_type}")

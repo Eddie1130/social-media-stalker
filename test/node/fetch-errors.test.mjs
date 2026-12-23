@@ -4,6 +4,7 @@ import * as media from '../../src/instagram/story-media.mjs';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
 import { decodeResponse } from '../../src/instagram/catalog-api.mjs';
+import { INSTAGRAM_CHROMIUM_ARGS } from '../../src/instagram/chromium-args.mjs';
 import { checkpointRequired, checkpointResponse } from '../../src/instagram/targets.mjs';
 import { fetchStories, save } from '../../src/instagram/watch-story.mjs';
 import os from 'node:os';
@@ -19,6 +20,7 @@ async function catalogBootstrap(status, finalUrl) {
   const context = { pages: () => [page], close: async () => {} };
   const sandbox = vm.createContext({
     chromium: { launchPersistentContext: async () => context },
+    INSTAGRAM_CHROMIUM_ARGS,
     installCatalogGuard: async () => ({}), makeRequest: () => ({ doc: '123' }),
     process: { env: {} }, URL, console: { log: line => rows.push(JSON.parse(line)) },
   });

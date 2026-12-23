@@ -106,9 +106,17 @@ class RegularBrowserTransport(BrowserTransport):
                 "--disable-extensions",
                 "--disable-sync",
                 "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-breakpad",
+                "--disable-client-side-phishing-detection",
+                "--safebrowsing-disable-auto-update",
+                "--disable-domain-reliability",
+                "--no-pings",
+                "--metrics-recording-only",
+                "--disable-gpu-shader-disk-cache",
                 "--autoplay-policy=user-gesture-required",
                 "--mute-audio",
-                "--disable-features=BackForwardCache",
+                "--disable-features=BackForwardCache,OptimizationHints,MediaRouter,Translate",
                 "--disk-cache-dir=" + cache_root,
                 "--disk-cache-size=33554432",
                 "--media-cache-size=8388608",
@@ -148,10 +156,54 @@ class RegularBrowserTransport(BrowserTransport):
         self.guard_workers()
         self.navigate(name)
 
+    def _ephemeral_anonymous(self):
+        return os.getenv("TIKTOK_CATALOG_EPHEMERAL_ANONYMOUS_CONTEXT", "1") == "1"
+
+    def _discard_anonymous_context(self):
+        anon = getattr(self, "anonymous_context", None)
+        if anon is None:
+            return
+        self.anonymous_context = None
+        if hasattr(self, "_reader_contexts"):
+            self._reader_contexts.discard(anon)
+        if hasattr(self, "_worker_guard_contexts"):
+            self._worker_guard_contexts.discard(anon)
+        with suppress(Exception):
+            anon.close()
+
+    def _enable_network_bypass(self, cdp):
+        try:
+            cdp.send(
+                "Network.enable",
+                {
+                    "maxTotalBufferSize": 0,
+                    "maxResourceBufferSize": 0,
+                    "maxPostDataSize": 0,
+                },
+            )
+        except TypeError:
+            cdp.send("Network.enable")
+        cdp.send("Network.setBypassServiceWorker", {"bypass": True})
+
     def select_anonymous(self, anonymous):
         """Switch identities without restarting Chromium or copying authentication."""
         if self.anonymous == anonymous:
             return False
+        ephemeral = self._ephemeral_anonymous()
+        if not anonymous and ephemeral and self.anonymous_context is not None:
+            old_lifecycle = getattr(self, "lifecycle", None)
+            self.lifecycle = None
+            if old_lifecycle is not None:
+                with suppress(Exception):
+                    old_lifecycle.detach()
+            self.page = None
+            self._discard_anonymous_context()
+            self.context = self.authenticated_context
+            self.anonymous = False
+            self.prepare_reader_page()
+            self.lifecycle = self.context.new_cdp_session(self.page)
+            self.guard_workers()
+            return True
         self.park()
         if anonymous and self.anonymous_context is None:
             context = self.remote.new_context(service_workers="block")
@@ -207,21 +259,27 @@ class RegularBrowserTransport(BrowserTransport):
 
     def guard_workers(self):
         cdp = self.lifecycle
-        cdp.send("Network.enable")
-        cdp.send("Network.setBypassServiceWorker", {"bypass": True})
+        self._enable_network_bypass(cdp)
         registrations = []
-        cdp.on(
-            "ServiceWorker.workerRegistrationUpdated",
-            lambda event: registrations.extend(event.get("registrations", [])),
-        )
-        cdp.send("ServiceWorker.enable")
-        cdp.send("ServiceWorker.stopAllWorkers")
-        self.page.wait_for_timeout(100)
-        for registration in registrations:
-            scope = registration.get("scopeURL", "")
-            host = urlparse(scope).hostname or ""
-            if host == "tiktok.com" or host.endswith(".tiktok.com"):
-                cdp.send("ServiceWorker.unregister", {"scopeURL": scope})
+
+        def on_registration(event):
+            registrations.extend(event.get("registrations", []))
+
+        cdp.on("ServiceWorker.workerRegistrationUpdated", on_registration)
+        try:
+            cdp.send("ServiceWorker.enable")
+            cdp.send("ServiceWorker.stopAllWorkers")
+            self.page.wait_for_timeout(100)
+            for registration in registrations:
+                scope = registration.get("scopeURL", "")
+                host = urlparse(scope).hostname or ""
+                if host == "tiktok.com" or host.endswith(".tiktok.com"):
+                    cdp.send("ServiceWorker.unregister", {"scopeURL": scope})
+        finally:
+            with suppress(Exception):
+                cdp.send("ServiceWorker.disable")
+            with suppress(Exception):
+                cdp.remove_listener("ServiceWorker.workerRegistrationUpdated", on_registration)
         if not hasattr(self, "_worker_guard_contexts"):
             self._worker_guard_contexts = set()
         if self.context not in self._worker_guard_contexts:
@@ -255,6 +313,22 @@ class RegularBrowserTransport(BrowserTransport):
         if old_lifecycle is not None:
             with suppress(Exception):
                 old_lifecycle.detach()
+        if (
+            getattr(self, "anonymous", False)
+            and self._ephemeral_anonymous()
+            and getattr(self, "anonymous_context", None) is not None
+            and getattr(self, "authenticated_context", None) is not None
+        ):
+            self.page = None
+            self._discard_anonymous_context()
+            self.context = self.authenticated_context
+            self.anonymous = False
+            self.prepare_reader_page()
+            self.lifecycle = self.context.new_cdp_session(self.page)
+            self._enable_network_bypass(self.lifecycle)
+            self.profile_url = "about:blank"
+            self.navigation = None
+            return
         old_page = self.page
         # Allow exactly this replacement through the popup guard.
         self.page = None
@@ -264,10 +338,43 @@ class RegularBrowserTransport(BrowserTransport):
             if old_page is not None:
                 old_page.close()
         self.lifecycle = self.context.new_cdp_session(self.page)
-        self.lifecycle.send("Network.enable")
-        self.lifecycle.send("Network.setBypassServiceWorker", {"bypass": True})
+        self._enable_network_bypass(self.lifecycle)
         self.profile_url = "about:blank"
         self.navigation = None
+
+    def memory_rss_mb(self):
+        """Return total VmRSS (MiB) of Chromium process group and Xvfb on Linux, or None."""
+        chrome = getattr(self, "chrome", None)
+        if not chrome or chrome.poll() is not None:
+            return None
+        proc_root = Path("/proc")
+        if not proc_root.is_dir():
+            return None
+        target_pgid = chrome.pid
+        display_pid = getattr(getattr(self, "display", None), "pid", None)
+        total_kb = 0
+        matched = False
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                if pid != display_pid:
+                    stat_text = (entry / "stat").read_text()
+                    fields = stat_text[stat_text.rfind(")") + 2 :].split()
+                    if int(fields[2]) != target_pgid:
+                        continue
+                status_text = (entry / "status").read_text()
+            except OSError:
+                continue
+            for line in status_text.splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        total_kb += int(parts[1])
+                        matched = True
+                    break
+        return round(total_kb / 1024.0, 1) if matched else None
 
     def close(self):
         lifecycle = getattr(self, "lifecycle", None)

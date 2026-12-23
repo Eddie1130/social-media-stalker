@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { parseInstagramLink, shortcodeId } from './instagram-links.mjs';
 import { normalizeManual, enrichDash } from './manual-media.mjs';
 import { makeRequest, installCatalogGuard, decodeResponse } from './catalog-api.mjs';
+import { INSTAGRAM_CHROMIUM_ARGS } from './chromium-args.mjs';
 import { ensureTargetUserId } from './target-user.mjs';
 import { checkpointResponse } from './targets.mjs';
 
@@ -42,7 +43,7 @@ export async function fetchManualMedia(input, { browser = chromium, profile = '/
   // A share redirect may reveal a Story owner; resolve it before opening the
   // persistent browser used for the exact content query.
   if (plan.kind === 'share') {
-    context = await browser.launchPersistentContext(profile, { executablePath: '/usr/bin/chromium', headless: true, serviceWorkers: 'block', args: ['--no-sandbox', '--disable-dev-shm-usage'] });
+    context = await browser.launchPersistentContext(profile, { executablePath: '/usr/bin/chromium', headless: true, serviceWorkers: 'block', args: [...INSTAGRAM_CHROMIUM_ARGS] });
     try { await context.route('**/*', route => route.abort()); plan = await resolveShare(context, plan); }
     finally { await context.close(); context = null; }
   }
@@ -57,7 +58,7 @@ export async function fetchManualMedia(input, { browser = chromium, profile = '/
   }
   const spec = manualSpec(plan, target);
   try {
-    context = await browser.launchPersistentContext(profile, { executablePath: '/usr/bin/chromium', headless: true, serviceWorkers: 'block', args: ['--no-sandbox', '--disable-dev-shm-usage'] });
+    context = await browser.launchPersistentContext(profile, { executablePath: '/usr/bin/chromium', headless: true, serviceWorkers: 'block', args: [...INSTAGRAM_CHROMIUM_ARGS] });
     const guard = await installCatalogGuard(context, spec);
     const page = context.pages()[0] ?? await context.newPage();
     const response = await page.goto('https://www.instagram.com/accounts/edit/', { waitUntil: 'domcontentloaded', timeout: 45000 });

@@ -72,7 +72,35 @@ class AnonymousPostsTests(unittest.TestCase):
             )
             self.assertEqual(fetch.call_args.args[0]["cookies"], {"sessionid": "private"})
 
-    def test_context_switch_reuses_anonymous_context_without_copying_cookies(self):
+    def test_context_switch_destroys_ephemeral_anonymous_context_by_default(self):
+        browser = RegularBrowserTransport.__new__(RegularBrowserTransport)
+        browser.anonymous = False
+        browser.authenticated_context = Mock()
+        browser.anonymous_context = None
+        browser.context = browser.authenticated_context
+        browser.remote = Mock()
+        anon1, anon2 = Mock(), Mock()
+        browser.remote.new_context.side_effect = [anon1, anon2]
+        browser.prepare_reader_page = Mock()
+        browser.guard_workers = Mock()
+        browser.page = Mock()
+        browser.lifecycle = Mock()
+        browser.park = Mock()
+        with patch.dict(os.environ, {"TIKTOK_CATALOG_EPHEMERAL_ANONYMOUS_CONTEXT": "1"}):
+            self.assertTrue(browser.select_anonymous(True))
+            self.assertIs(browser.context, anon1)
+            anon1.add_cookies.assert_not_called()
+            self.assertFalse(browser.select_anonymous(True))
+            self.assertTrue(browser.select_anonymous(False))
+            anon1.close.assert_called_once()
+            self.assertIsNone(browser.anonymous_context)
+            self.assertIs(browser.context, browser.authenticated_context)
+            self.assertTrue(browser.select_anonymous(True))
+            self.assertIs(browser.context, anon2)
+            anon2.add_cookies.assert_not_called()
+            self.assertEqual(browser.remote.new_context.call_count, 2)
+
+    def test_context_switch_reuses_anonymous_context_when_ephemeral_disabled(self):
         browser = RegularBrowserTransport.__new__(RegularBrowserTransport)
         browser.anonymous = False
         browser.authenticated_context = Mock()
@@ -84,12 +112,13 @@ class AnonymousPostsTests(unittest.TestCase):
         browser.page = Mock()
         browser.lifecycle = Mock()
         browser.park = Mock()
-        self.assertTrue(browser.select_anonymous(True))
-        anon = browser.remote.new_context.return_value
-        self.assertIs(browser.context, anon)
-        anon.add_cookies.assert_not_called()
-        self.assertFalse(browser.select_anonymous(True))
-        self.assertTrue(browser.select_anonymous(False))
-        self.assertIs(browser.context, browser.authenticated_context)
-        self.assertTrue(browser.select_anonymous(True))
-        self.assertEqual(browser.remote.new_context.call_count, 1)
+        with patch.dict(os.environ, {"TIKTOK_CATALOG_EPHEMERAL_ANONYMOUS_CONTEXT": "0"}):
+            self.assertTrue(browser.select_anonymous(True))
+            anon = browser.remote.new_context.return_value
+            self.assertIs(browser.context, anon)
+            anon.add_cookies.assert_not_called()
+            self.assertFalse(browser.select_anonymous(True))
+            self.assertTrue(browser.select_anonymous(False))
+            self.assertIs(browser.context, browser.authenticated_context)
+            self.assertTrue(browser.select_anonymous(True))
+            self.assertEqual(browser.remote.new_context.call_count, 1)

@@ -48,6 +48,7 @@ flowchart LR
 | [NAS 效能架構、I/O 調校與量測](performance/nas-tuning.md) | 非同步寫入、I/O 背壓狀態機與門檻、Chromium tmpfs 快取分層、VPN healthcheck 與量測指令 |
 | [Issue #24 效能優化目標與量測口徑](performance/optimization-targets.md) | Committed／Stretch 分級目標、四層報告口徑、等價工作負載定義與不可壓縮成本清單 |
 | [NAS 24 小時優化前效能基線報告（2026-12）](performance/baseline-2026-12.md) | DS224+ 25.45 小時實機採樣結果、各容器 CPU／RAM 排行、磁碟與 Swap 數據及優化 Gate 結論 |
+| [Chromium 記憶體、洩漏與磁碟快取剖析報告（T14 / #41）](performance/chromium-profile.md) | `tiktok-catalog` 與 `ig-watch` 子程序 PSS／CPU 實測拆解、CDP／匿名 context 洩漏稽核、快取移出 HDD 規劃與可回收量估計 |
 
 ## 歷史變更歸檔
 

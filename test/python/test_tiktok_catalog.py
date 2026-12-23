@@ -358,10 +358,19 @@ class CatalogTests(unittest.TestCase):
         current.close.assert_not_called()
 
     def test_reader_blocks_heavy_assets_but_keeps_scripts_and_catalog_api(self):
-        for resource, blocked in [("image", True), ("media", True), ("font", True), ("script", False), ("fetch", False)]:
+        for resource, blocked in [("image", True), ("media", True), ("font", True), ("stylesheet", True), ("script", False), ("fetch", False)]:
             route = Mock()
             route.request = SimpleNamespace(method="GET", url="https://www.tiktok.com/asset", resource_type=resource)
             BrowserTransport.__new__(BrowserTransport).guard(route)
+            self.assertEqual(route.abort.called, blocked)
+
+        # Relationship dialog layout keeps stylesheets while still blocking media.
+        rel_browser = BrowserTransport.__new__(BrowserTransport)
+        rel_browser.allow_relationship_assets = True
+        for resource, blocked in [("media", True), ("stylesheet", False), ("image", False)]:
+            route = Mock()
+            route.request = SimpleNamespace(method="GET", url="https://www.tiktok.com/asset", resource_type=resource)
+            rel_browser.guard(route)
             self.assertEqual(route.abort.called, blocked)
 
     def test_session_recycles_aged_browser_and_keeps_one_transport(self):
@@ -409,7 +418,9 @@ class CatalogTests(unittest.TestCase):
         browser = Mock()
         with patch("catalog_regular_browser.RegularBrowserTransport", return_value=browser), patch(
             "catalog_worker.cookies", return_value={}
-        ), patch("catalog_provider.fetch_page", return_value={"items": []}):
+        ), patch("catalog_provider.fetch_page", return_value={"items": []}), patch.dict(
+            "os.environ", {"TIKTOK_CATALOG_PAGE_IDLE_SECONDS": "0", "CHROMIUM_IDLE_RELEASE_SECONDS": "0"}
+        ):
             session = SessionProvider()
             session("alice", "post")
             session.idle()
@@ -419,6 +430,79 @@ class CatalogTests(unittest.TestCase):
             session("alice", "story")
             browser.navigate.assert_called_once_with("alice")
             session.close()
+
+    def test_bounded_lifecycle_keeps_warm_page_then_parks_then_releases_browser(self):
+        first, second = Mock(), Mock()
+        first.select_anonymous.return_value = False
+        first.memory_rss_mb.return_value = 300.0
+        second.memory_rss_mb.return_value = 250.0
+        clock = [100.0]
+        with patch("catalog_regular_browser.RegularBrowserTransport", side_effect=[first, second]) as launch, patch(
+            "catalog_worker.cookies", return_value={}
+        ), patch("catalog_provider.fetch_page", return_value={"items": []}), patch(
+            "catalog_worker.time.monotonic", side_effect=lambda: clock[0]
+        ), patch.dict(
+            "os.environ",
+            {
+                "TIKTOK_CATALOG_PAGE_IDLE_SECONDS": "30",
+                "CHROMIUM_IDLE_RELEASE_SECONDS": "180",
+                "TIKTOK_CATALOG_BROWSER_MAX_RSS_MB": "768",
+            },
+        ):
+            session = SessionProvider()
+            session("alice", "story")
+            clock[0] = 110.0
+            session.idle()
+            first.park.assert_not_called()
+            first.close.assert_not_called()
+            # Same target and identity within warm window skips redundant navigation.
+            session("alice", "repost")
+            first.navigate.assert_not_called()
+            # Past page idle window -> parks renderer without killing browser.
+            clock[0] = 145.0
+            session.idle()
+            first.park.assert_called_once()
+            first.close.assert_not_called()
+            # Past browser idle release window -> closes browser completely.
+            clock[0] = 295.0
+            session.idle()
+            first.close.assert_called_once()
+            self.assertIsNone(session.browser)
+            # Next query relaunches on demand.
+            session("alice", "story")
+            self.assertEqual(launch.call_count, 2)
+            self.assertIs(session.browser, second)
+            session.close()
+
+    def test_rss_limit_recycles_browser_at_safe_point(self):
+        heavy, fresh = Mock(), Mock()
+        heavy.memory_rss_mb.return_value = 900.0
+        fresh.memory_rss_mb.return_value = 200.0
+        with patch("catalog_regular_browser.RegularBrowserTransport", side_effect=[heavy, fresh]) as launch, patch(
+            "catalog_worker.cookies", return_value={}
+        ), patch("catalog_provider.fetch_page", return_value={"items": []}), patch.dict(
+            "os.environ", {"TIKTOK_CATALOG_BROWSER_MAX_RSS_MB": "768", "CHROMIUM_IDLE_RELEASE_SECONDS": "0"}
+        ):
+            session = SessionProvider()
+            session("alice", "story")
+            session.idle()
+            heavy.close.assert_called_once()
+            self.assertIsNone(session.browser)
+            session("alice", "story")
+            self.assertEqual(launch.call_count, 2)
+            self.assertIs(session.browser, fresh)
+            session.close()
+
+    def test_error_classification_separates_transport_network_and_http_from_parse_contract(self):
+        from catalog_errors import classify_failure
+
+        self.assertEqual(classify_failure(RuntimeError("TIKTOK_BROWSER_START_FAILED")).category, "transport")
+        self.assertTrue(classify_failure(RuntimeError("TIKTOK_BROWSER_START_FAILED")).retryable)
+        self.assertEqual(classify_failure(RuntimeError("TIKTOK_POST_FETCH_FAILED")).category, "network")
+        self.assertTrue(classify_failure(RuntimeError("TIKTOK_POST_FETCH_FAILED")).retryable)
+        self.assertEqual(classify_failure(RuntimeError("TIKTOK_HTTP_REJECTED")).category, "http")
+        self.assertEqual(classify_failure(RuntimeError("TIKTOK_STOPPING")).category, "stopping")
+        self.assertEqual(classify_failure(RuntimeError("TIKTOK_ITEMS_INVALID")).category, "parse_contract")
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

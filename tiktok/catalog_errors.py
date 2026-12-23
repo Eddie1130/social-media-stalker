@@ -30,7 +30,11 @@ def classify_failure(error,response_meta=None):
     if any(x in text for x in ('LOGIN','COOKIE','SESSION_INVALID','AUTH')):return Failure('auth','TIKTOK_AUTH_REQUIRED',False)
     if (response_meta or {}).get('status')==429 or 'RATE_LIMIT' in text:return Failure('rate_limit','TIKTOK_RATE_LIMITED',False)
     if 'EMPTY_RESPONSE' in text:return Failure('empty_response','TIKTOK_EMPTY_RESPONSE',True)
+    if 'BROWSER_START_FAILED' in text:return Failure('transport','TIKTOK_BROWSER_START_FAILED',True)
     if 'BROWSER_TRANSPORT' in text or type(error).__name__=='TargetClosedError':return Failure('transport','TIKTOK_BROWSER_TRANSPORT_FAILED',True)
+    if 'POST_FETCH_FAILED' in text:return Failure('network','TIKTOK_POST_FETCH_FAILED',True)
+    if 'HTTP_REJECTED' in text:return Failure('http','TIKTOK_HTTP_REJECTED',False)
+    if text=='TIKTOK_STOPPING':return Failure('stopping','TIKTOK_STOPPING',False)
     upper=text.upper()
     if 'TIMEOUT' in upper or 'TIMED OUT' in upper:
         return Failure('network','TIKTOK_NETWORK_FAILED',False)

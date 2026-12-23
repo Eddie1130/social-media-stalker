@@ -159,9 +159,28 @@ class SessionProvider:
         self.name = None
         self.manual_required = False
         self.opened_at = None
+        self.last_activity_at = None
         self.max_age = int(os.getenv("TIKTOK_CATALOG_BROWSER_MAX_AGE_SECONDS", "3600"))
         if self.max_age != 0 and not 300 <= self.max_age <= 86400:
             raise ValueError("TIKTOK_INVALID_BROWSER_MAX_AGE")
+        self.idle_release_seconds = int(os.getenv("CHROMIUM_IDLE_RELEASE_SECONDS", "180"))
+        if self.idle_release_seconds != 0 and not 30 <= self.idle_release_seconds <= 86400:
+            raise ValueError("TIKTOK_INVALID_IDLE_RELEASE_SECONDS")
+        self.page_idle_seconds = int(os.getenv("TIKTOK_CATALOG_PAGE_IDLE_SECONDS", "30"))
+        if not 0 <= self.page_idle_seconds <= 600:
+            raise ValueError("TIKTOK_INVALID_PAGE_IDLE_SECONDS")
+        self.max_rss_mb = int(os.getenv("TIKTOK_CATALOG_BROWSER_MAX_RSS_MB", "768"))
+        if self.max_rss_mb != 0 and not 256 <= self.max_rss_mb <= 4096:
+            raise ValueError("TIKTOK_INVALID_BROWSER_MAX_RSS_MB")
+
+    def _exceeds_rss_limit(self):
+        if not self.browser or not self.max_rss_mb:
+            return False
+        probe = getattr(self.browser, "memory_rss_mb", None)
+        if not callable(probe):
+            return False
+        rss_mb = probe()
+        return isinstance(rss_mb, (int, float)) and rss_mb >= self.max_rss_mb
 
     def __call__(self, name, kind, cursor="0", item_id=None):
         started = time.perf_counter()
@@ -213,8 +232,14 @@ class SessionProvider:
         try:
             if fresh_mode and self.browser is not None:
                 self.close()
-            if self.browser and self.max_age and time.monotonic() - self.opened_at >= self.max_age:
-                self.close()
+            now_mono = None
+            if self.browser is not None:
+                now_mono = time.monotonic()
+                if self.max_age and self.opened_at is not None and now_mono - self.opened_at >= self.max_age:
+                    self.close()
+                elif self._exceeds_rss_limit():
+                    self.close()
+                    record("browser_restart", 1, {"platform": "tt"})
             if self.browser is None:
                 extra = {"allow_relationship_assets": True} if relationship else {}
                 if trace_enabled:
@@ -228,8 +253,9 @@ class SessionProvider:
                 if relationship:
                     self.browser.relationship_scans = 1
                 self.name = name
-                self.opened_at = time.monotonic()
+                self.opened_at = self.last_activity_at = time.monotonic()
             else:
+                self.last_activity_at = now_mono
                 self.browser.allow_post_list = allow_post_list
                 self.browser.allow_relationship_assets = relationship
                 if trace_enabled:
@@ -311,7 +337,26 @@ class SessionProvider:
                         raise RuntimeError("TIKTOK_BROWSER_TRANSPORT_FAILED") from None
 
     def idle(self):
-        if self.browser and self.name is not None:
+        if not self.browser:
+            return
+        now = time.monotonic()
+        if (
+            self.idle_release_seconds
+            and self.last_activity_at is not None
+            and now - self.last_activity_at >= self.idle_release_seconds
+        ):
+            self.close()
+            return
+        if self.max_age and self.opened_at is not None and now - self.opened_at >= self.max_age:
+            self.close()
+            return
+        if self._exceeds_rss_limit():
+            self.close()
+            record("browser_restart", 1, {"platform": "tt"})
+            return
+        if self.name is not None and (
+            self.last_activity_at is None or now - self.last_activity_at >= self.page_idle_seconds
+        ):
             self.name = None
             try:
                 self.browser.park()
@@ -324,7 +369,7 @@ class SessionProvider:
                 self.browser.close()
         finally:
             self.browser = None
-            self.name = self.opened_at = None
+            self.name = self.opened_at = self.last_activity_at = None
 
 
 def safe_file(root, relative):

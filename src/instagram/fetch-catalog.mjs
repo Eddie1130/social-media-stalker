@@ -1,5 +1,6 @@
 import { chromium } from 'playwright-core';
 import fs from 'node:fs';
+import { INSTAGRAM_CHROMIUM_ARGS } from './chromium-args.mjs';
 import { makeRequest, decodeResponse, normalizeResponse, installCatalogGuard, instagramOfficialCounts } from './catalog-api.mjs';
 import { relationshipRequest, relationshipPage, relationshipProfileRequest, exactRelationshipCount, fetchRelationshipBatch } from './ig-relationships.mjs';
 import { fetchProfileEnrichmentBatch, validateEnrichmentPlan } from './ig-profile-enrichment.mjs';
@@ -26,7 +27,7 @@ try {
   const bootstrapPath=relationship ? '/'+config.username+'/' : '/accounts/edit/';
   if(!/^\d+$/.test(spec.doc || '0')) throw Error('CATALOG_INVALID_DOC_ID');
   stage='BROWSER_START';
-  context=await chromium.launchPersistentContext('/data/profile',{executablePath:'/usr/bin/chromium',headless:true,serviceWorkers:'block',args:['--no-sandbox','--disable-dev-shm-usage']});
+  context=await chromium.launchPersistentContext('/data/profile',{executablePath:'/usr/bin/chromium',headless:true,serviceWorkers:'block',args:[...INSTAGRAM_CHROMIUM_ARGS]});
   const guard=await installCatalogGuard(context,spec,{bootstrapPath,additionalQuery:profileQuery,
     relationshipBatch:relationship && plan.batchPages===true,profileQueries:queries.slice(1),profileDoc:config.profileDoc});
   const page=context.pages()[0] ?? await context.newPage();

@@ -1,6 +1,7 @@
 import { ensureTargetUserId } from './target-user.mjs';
 import { chromium } from 'playwright-core';
 import fs from 'node:fs';
+import { INSTAGRAM_CHROMIUM_ARGS } from './chromium-args.mjs';
 import { installNetworkGuard } from './network-guard.mjs';
 import { checkpointResponse } from './targets.mjs';
 
@@ -45,7 +46,7 @@ try {
     headless: true,
     serviceWorkers: 'block',
     viewport: { width: 1280, height: 900 },
-    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+    args: [...INSTAGRAM_CHROMIUM_ARGS],
   });
 
   const guard = await installNetworkGuard(context, log, {

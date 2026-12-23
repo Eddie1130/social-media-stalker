@@ -1,4 +1,5 @@
 import { chromium } from 'playwright-core';
+import { INSTAGRAM_CHROMIUM_ARGS } from './chromium-args.mjs';
 import { installNetworkGuard } from './network-guard.mjs';
 
 // Resolve once per worker lifetime, before opening any other persistent context.
@@ -16,7 +17,7 @@ export async function ensureTargetUserId(env = process.env, log = () => {}, brow
   try {
     context = await browser.launchPersistentContext('/data/profile', {
       executablePath: '/usr/bin/chromium', headless: true, serviceWorkers: 'block',
-      args: ['--no-sandbox', '--disable-dev-shm-usage'],
+      args: [...INSTAGRAM_CHROMIUM_ARGS],
     });
   } catch {
     throw Error('TARGET_BROWSER_START_ERROR');
@@ -100,7 +101,7 @@ export async function ensureAuthenticated(log = () => {}, browser = chromium) {
   try {
     context = await browser.launchPersistentContext('/data/profile', {
       executablePath: '/usr/bin/chromium', headless: true, serviceWorkers: 'block',
-      args: ['--no-sandbox', '--disable-dev-shm-usage'],
+      args: [...INSTAGRAM_CHROMIUM_ARGS],
     });
     const guard = await installNetworkGuard(context, log, { blockSubresources: true });
     const page = context.pages()[0] ?? await context.newPage();

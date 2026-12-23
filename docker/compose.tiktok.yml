@@ -49,6 +49,12 @@ services:
       - ${IG_DATA_DIR:-./data}/tiktok/cookies.json:/app/cookies.json:ro
       - ${IG_DATA_DIR:-./data}/watch:/app/state
       - tiktok-browser-profile:/data/profile
+    # Keep disposable Chromium cache off slow NAS disk layers.
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /data/profile/Default/Cache:size=32m,mode=700
+      - /data/profile/Default/Code Cache:size=16m,mode=700
+      - /data/profile/Safe Browsing:size=16m,mode=700
     shm_size: 512mb
     restart: unless-stopped
     healthcheck:
@@ -103,13 +109,20 @@ services:
   tiktok-catalog:
     shm_size: 512mb
     # Keep disposable Chromium cache and X11 sockets off slow NAS disk layers.
+    # Authentication (Default/Cookies, Preferences, Local Storage) remains on the profile volume.
     tmpfs:
       - /tmp:size=256m,mode=1777
-      - /data/catalog-profile/Default/Cache:size=32m,mode=700
+      - /data/catalog-profile/Default/Cache:size=64m,mode=700
       - /data/catalog-profile/Default/Code Cache:size=32m,mode=700
       - /data/catalog-profile/Default/GPUCache:size=8m,mode=700
       - /data/catalog-profile/Default/DawnGraphiteCache:size=8m,mode=700
       - /data/catalog-profile/Default/DawnWebGPUCache:size=8m,mode=700
+      - /data/catalog-profile/Default/Service Worker:size=8m,mode=700
+      - /data/catalog-profile/Default/Shared Dictionary:size=8m,mode=700
+      - /data/catalog-profile/Safe Browsing:size=24m,mode=700
+      - /data/catalog-profile/component_crx_cache:size=16m,mode=700
+      - /data/catalog-profile/CertificateRevocation:size=16m,mode=700
+      - /data/catalog-profile/segmentation_platform:size=8m,mode=700
       - /data/catalog-profile/ShaderCache:size=8m,mode=700
       - /data/catalog-profile/GrShaderCache:size=8m,mode=700
       - /data/catalog-profile/GraphiteDawnCache:size=8m,mode=700
@@ -145,6 +158,11 @@ services:
       TIKTOK_RELATIONSHIP_MAX_DAILY_SCANS: ${TIKTOK_RELATIONSHIP_MAX_DAILY_SCANS:-4}
       TIKTOK_CATALOG_BROWSER: ${TIKTOK_CATALOG_BROWSER:-1}
       TIKTOK_CATALOG_BROWSER_MAX_AGE_SECONDS: ${TIKTOK_CATALOG_BROWSER_MAX_AGE_SECONDS:-3600}
+      CHROMIUM_IDLE_RELEASE_SECONDS: ${CHROMIUM_IDLE_RELEASE_SECONDS:-180}
+      TIKTOK_CATALOG_PAGE_IDLE_SECONDS: ${TIKTOK_CATALOG_PAGE_IDLE_SECONDS:-30}
+      TIKTOK_CATALOG_BROWSER_MAX_RSS_MB: ${TIKTOK_CATALOG_BROWSER_MAX_RSS_MB:-768}
+      TIKTOK_CATALOG_EPHEMERAL_ANONYMOUS_CONTEXT: ${TIKTOK_CATALOG_EPHEMERAL_ANONYMOUS_CONTEXT:-1}
+      TIKTOK_CATALOG_BLOCK_STYLESHEET: ${TIKTOK_CATALOG_BLOCK_STYLESHEET:-1}
       TIKTOK_CATALOG_ANONYMOUS_POSTS: ${TIKTOK_CATALOG_ANONYMOUS_POSTS:-1}
       TIKTOK_CATALOG_POST_POLL_TEST_SECONDS: ${TIKTOK_CATALOG_POST_POLL_TEST_SECONDS:-0}
       TIKTOK_CATALOG_POST_REQUEST_GAP_SECONDS: ${TIKTOK_CATALOG_POST_REQUEST_GAP_SECONDS:-0}
