@@ -169,6 +169,13 @@ def normalize_page(rows, extractor):
     return result
 
 
+def checked_cursor(value):
+    if type(value) not in (int, str) or not re.fullmatch(r"[0-9]{1,30}", str(value)):
+        raise ProviderError("TIKTOK_CURSOR_INVALID")
+    # The extractor sends an integer, so leading zeros cannot advance the page.
+    return str(int(value))
+
+
 def checked_page(data, kind, cursor):
     if not isinstance(data, dict) or (
         "statusCode" not in data and "status_code" not in data
@@ -204,11 +211,13 @@ def checked_page(data, kind, cursor):
     more = bool(data[key])
     next_cursor = data.get("MaxCursor" if kind == "story" else "cursor")
     if kind == "repost":
-        next_cursor = int(cursor or 0) + len(rows)
-    if more and (
-        not rows or next_cursor is None or str(next_cursor) == str(cursor or 0)
-    ):
-        raise ProviderError("TIKTOK_PAGINATION_STALLED")
+        next_cursor = int(checked_cursor(cursor)) + len(rows)
+    if more:
+        if not rows or next_cursor is None:
+            raise ProviderError("TIKTOK_PAGINATION_STALLED")
+        next_cursor = checked_cursor(next_cursor)
+        if next_cursor == checked_cursor(cursor):
+            raise ProviderError("TIKTOK_PAGINATION_STALLED")
     return rows, str(next_cursor or 0), more
 
 
@@ -223,6 +232,7 @@ def fetch_page(request, transport=None):
         or kind not in ("post", "repost", "story", "profile", "like", "followers", "following")
     ):
         raise ProviderError("TIKTOK_REQUEST_INVALID")
+    raw_cursor = checked_cursor(request.get("cursor", "0"))
     config.clear()
     config.set(("extractor", "tiktok"), "cookies", request["cookies"])
     config.set(("extractor",), "cookies-update", False)
@@ -367,9 +377,6 @@ def fetch_page(request, transport=None):
         )
     cursor_type = req.cursor_type(query)
     cursor = cursor_type()
-    raw_cursor = request.get("cursor") or "0"
-    if not re.fullmatch(r"\d{1,30}", raw_cursor):
-        raise ProviderError("TIKTOK_CURSOR_INVALID")
     cursor.cursor = int(raw_cursor)
     data, _ = req._request_data(ex, cursor, query)
     rows, next_cursor, more = checked_page(data, kind, raw_cursor)

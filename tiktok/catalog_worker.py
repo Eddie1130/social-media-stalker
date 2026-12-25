@@ -23,7 +23,7 @@ from catalog_relationships import DEFAULT_COOLDOWN_SECONDS, DEFAULT_MAX_DAILY_SC
 from catalog_relationship_trace import RelationshipTrace
 from catalog_errors import classify_failure, safe_diagnostic, sqlite_busy
 from catalog_metrics import record, snapshot as metrics_snapshot
-from catalog_provider import POST_REQUEST_GAP_MS, identifier, media_url
+from catalog_provider import POST_REQUEST_GAP_MS, checked_cursor, identifier, media_url
 from catalog_media import delivery_parts
 from catalog_layout import migrate_media_layout, account_media, find_media_file
 from archive_links import ensure_archive_link
@@ -124,16 +124,24 @@ def invoke_provider(request, timeout):
     return value
 
 
+def _anonymous_post(kind):
+    return kind == "post" and os.getenv("TIKTOK_CATALOG_ANONYMOUS_POSTS", "1") == "1"
+
+
 def provider(name, kind, cursor="0", item_id=None):
-    request = {"username": name, "kind": kind, "cursor": cursor, "cookies": cookies()}
+    anonymous = _anonymous_post(kind)
+    request = {
+        "username": name, "kind": kind, "cursor": cursor,
+        "cookies": {} if anonymous else cookies(),
+    }
     if item_id:
         request["itemId"] = item_id
-    browser_enabled = os.getenv("TIKTOK_CATALOG_BROWSER", "1") == "1"
-    saved_profile = (
+    # The subprocess browser always opens the persistent login profile.
+    browser_enabled = not anonymous and os.getenv("TIKTOK_CATALOG_BROWSER", "1") == "1"
+    prefer_browser = browser_enabled and (
         Path(os.getenv("TIKTOK_CATALOG_PROFILE", "/data/catalog-profile"))
         / ".cookie-version"
-    )
-    prefer_browser = browser_enabled and saved_profile.exists()
+    ).exists()
     request["browser"] = prefer_browser
     value = invoke_provider(request, 120 if prefer_browser else 90)
     if value.get("error") and browser_enabled:
@@ -238,7 +246,7 @@ class SessionProvider:
         from catalog_regular_browser import RegularBrowserTransport
         from catalog_provider import fetch_page
 
-        anonymous = kind == "post" and os.getenv("TIKTOK_CATALOG_ANONYMOUS_POSTS", "1") == "1"
+        anonymous = _anonymous_post(kind)
         relationship = kind in ("followers", "following")
         allow_post_list = kind == "post" and item_id is None
         session_cookies = {} if anonymous else cookies()
@@ -732,8 +740,10 @@ class Catalog:
                     and not rows
                 ):
                     raise RuntimeError("TIKTOK_PROVIDER_PAGE_INVALID")
-                if more and str(result["cursor"]) == state.get("cursor", "0"):
-                    raise RuntimeError("TIKTOK_PAGINATION_STALLED")
+                if more:
+                    next_cursor = checked_cursor(result.get("cursor"))
+                    if next_cursor == checked_cursor(state.get("cursor", "0")):
+                        raise RuntimeError("TIKTOK_PAGINATION_STALLED")
             monitor = all(r["monitorOnly"] for r in recipients) and kind in ("post", "repost", "like", "story")
             initial = monitor and not state["baseline"] and not state.get("backfill")
             frontier = set(state.get("head", []))
@@ -921,7 +931,7 @@ class Catalog:
                 state["backfill"] = False
             state.update(
                 userId=uid,
-                cursor="0" if finished else str(result["cursor"]),
+                cursor="0" if finished else next_cursor,
                 baseline=state["baseline"] or finished,
                 failures=0,
                 alerted=False,
