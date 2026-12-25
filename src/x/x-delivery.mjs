@@ -103,12 +103,18 @@ function validateState(state) {
 }
 
 export class XDelivery {
-  constructor({ root, dir, stateDir, settings, log = () => {} }) {
+  constructor({ backend = null, scope = 'x', root, dir, stateDir, settings, log = () => {} }) {
     Object.assign(this, { root, dir, stateDir, settings, log });
     this.badEvents = new Map();
     this.file = path.join(dir, 'x-delivery.json');
-    if (fs.existsSync(this.file + '.required') && !fs.existsSync(this.file)) throw Error('X_DELIVERY_HISTORY_MISSING');
-    this.state = validateState(load(this.file, { version: 1, receipts: {} }));
+    this.backend = backend;
+    this.scope = scope;
+    const fromJson = () => {
+      if (fs.existsSync(this.file + '.required') && !fs.existsSync(this.file)) throw Error('X_DELIVERY_HISTORY_MISSING');
+      return load(this.file, { version: 1, receipts: {} });
+    };
+    this.state = backend ? backend.read(scope, fromJson) : fromJson();
+    validateState(this.state);
     validateNotices(this.state);
     for (const entry of Object.values(this.state.receipts)) {
       if (entry.inflight) { entry.uncertain = true; delete entry.inflight; }
@@ -116,6 +122,7 @@ export class XDelivery {
     this.persist();
   }
   persist() {
+    if (this.backend) return this.backend.save(this.scope, this.state);
     atomic(this.file, this.state);
     if (!fs.existsSync(this.file + '.required')) fs.writeFileSync(this.file + '.required', 'required', { flag: 'wx', mode: 0o600 });
   }
@@ -322,7 +329,8 @@ export class XDelivery {
         for (const recipient of recipients) {
           if (stopping() || count >= limit) break;
           const key = createHash('sha256').update(`${event.id}:${recipient.userId}`).digest('hex');
-          const entry = this.state.receipts[key] ||= { nextText: 0, nextGroup: 0, failures: 0 };
+          this.state.receipts[key] ||= { nextText: 0, nextGroup: 0, failures: 0 };
+          const entry = this.state.receipts[key];
           if (entry.done) continue;
           if (Date.now() < (entry.retryAt || 0)) { ok = false; continue; }
           count++;

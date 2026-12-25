@@ -1,6 +1,6 @@
 import { adminStatus } from './admin-status.mjs';
 import {createPressurePublisher} from '../shared/archive-pressure.mjs';
-import { writeSnapshot } from '../shared/atomic-state-store.mjs';
+import { openStateBackend, writeSnapshot } from '../shared/atomic-state-store.mjs';
 import { DeliveryBroker } from './telegram-delivery-broker.mjs';
 import { TikTokEventDispatcher, resolveDispatcherMode } from './event-dispatcher.mjs';
 import { snapshot as performanceSnapshot, record } from '../shared/performance-metrics.mjs';
@@ -133,6 +133,10 @@ export async function run({ env = process.env, args = process.argv } = {}) {
   });
   const client = new TelegramClient({ token: env.TELEGRAM_BOT_TOKEN, baseUrl: telegramApiBase(env), dir, signal: signal.signal, sleep: wait });
   const isolated=!args.includes('--once');
+  if (!isolated) {
+    if (env.STATE_BACKEND_DELIVERY === 'sqlite') throw Error('STATE_DELIVERY_REQUIRES_WORKER');
+    openStateBackend(dir, 'delivery', env.STATE_BACKEND_DELIVERY);
+  }
   const delivery = isolated ? {state:{pending:{}},persist(){}} : new PersonalDelivery({ dir, stateDir, root: env.IG_ARCHIVE_DIR || '/downloads', settings: () => settings, log });
   const manual = isolated ? null : new ManualDelivery({ root: env.IG_ARCHIVE_DIR || '/downloads', dir, stateDir, settings: () => settings, log });
   const xDelivery = isolated || env.X_ENABLED === '0' ? null : new XDelivery({ root: env.IG_ARCHIVE_DIR || '/downloads', dir, stateDir, settings: () => settings, log });

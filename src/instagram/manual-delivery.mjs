@@ -49,16 +49,22 @@ export function albumPlan(files, limit = telegramFileLimit(), { root, fileResolv
   flush(); return { groups, oversized };
 }
 export class ManualDelivery {
-  constructor({ root, dir, stateDir, settings, log = () => {}, probe = videoAttributes, preview = videoPreview, fileResolver = validManualFile }) {
+  constructor({ backend = null, scope = 'manual', root, dir, stateDir, settings, log = () => {}, probe = videoAttributes, preview = videoPreview, fileResolver = validManualFile }) {
     Object.assign(this, { root, dir, stateDir, settings, log, probe, preview, fileResolver });
     this.file = path.join(dir, 'manual-delivery.json');
-    if (fs.existsSync(this.file + '.required') && !fs.existsSync(this.file)) throw Error('MANUAL_DELIVERY_HISTORY_MISSING');
-    this.state = load(this.file, { version: 1, jobs: {} });
+    this.backend = backend;
+    this.scope = scope;
+    const fromJson = () => {
+      if (fs.existsSync(this.file + '.required') && !fs.existsSync(this.file)) throw Error('MANUAL_DELIVERY_HISTORY_MISSING');
+      return load(this.file, { version: 1, jobs: {} });
+    };
+    this.state = backend ? backend.read(scope, fromJson) : fromJson();
     if (this.state?.version !== 1 || !this.state.jobs || typeof this.state.jobs !== 'object' || Array.isArray(this.state.jobs)) throw Error('MANUAL_DELIVERY_HISTORY_INVALID');
     for (const entry of Object.values(this.state.jobs)) if (entry.inflight) { entry.uncertain = true; delete entry.inflight; }
     this.persist();
   }
   persist() {
+    if (this.backend) return this.backend.save(this.scope, this.state);
     atomic(this.file, this.state);
     if (!fs.existsSync(this.file + '.required')) fs.writeFileSync(this.file + '.required', 'required', { flag: 'wx', mode: 0o600 });
   }
@@ -80,7 +86,8 @@ export class ManualDelivery {
         job = { status: 'failed', reason: 'MANUAL_JOB_HISTORY_INVALID', userId: request.userId, url: request.url };
       }
       if (!job || !['ready','failed'].includes(job.status)) continue;
-      const entry = this.state.jobs[request.id] ||= { next: 0, failures: 0 };
+      this.state.jobs[request.id] ||= { next: 0, failures: 0 };
+      const entry = this.state.jobs[request.id];
       if (entry.done || Date.now() < (entry.retryAt || 0)) continue;
       if (job.status === 'ready' && (!job.result || !Array.isArray(job.result.files) || !job.result.files.length ||
           typeof job.result.username !== 'string' || !/^[a-z0-9_.]{1,30}$/.test(job.result.username) || typeof job.result.caption !== 'string' ||
@@ -181,7 +188,8 @@ export class ManualDelivery {
     if (prior?.noticeDone === jobs.length || prior?.noticeClosed) return;
     const done = jobs.filter(id => id.includes(':') ? externalDone(id, batch.userId) : this.state.jobs[id]?.done).length;
     if (!done) return;
-    const entry = this.state.jobs[jobs[0]] ||= { next: 0, failures: 0 };
+    this.state.jobs[jobs[0]] ||= { next: 0, failures: 0 };
+    const entry = this.state.jobs[jobs[0]];
     if (entry.noticeDone === done || entry.noticeClosed || Date.now() < (entry.noticeRetryAt || 0)) return;
     const body = { chat_id: batch.userId, message_id: messageId };
     const finished = done === jobs.length;

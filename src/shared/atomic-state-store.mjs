@@ -1,3 +1,4 @@
+import { SqliteState } from './sqlite-state.mjs';
 import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
@@ -269,4 +270,16 @@ export class AtomicStateStore {
     void this.tail.catch(() => {});
     return this.tail;
   }
+}
+
+// Synchronous barriers are required before delivery requests and payload reclamation.
+
+export function openStateBackend(dir, kind, backend = 'json') {
+  const file = path.join(dir, kind + '.sqlite');
+  if (backend === 'sqlite') return new SqliteState(file, kind);
+  if (backend !== 'json') throw Error('STATE_BACKEND_INVALID');
+  if (existsSync(file) || existsSync(file + '.required') || existsSync(file + '.importing')) {
+    throw Error('STATE_EXPORT_REQUIRED');
+  }
+  return null;
 }

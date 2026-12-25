@@ -1,4 +1,6 @@
 """Telegram-controlled TikTok recording using the imported recorder/API implementation."""
+from contextlib import closing
+import sqlite3
 import hashlib
 import errno
 import json
@@ -93,8 +95,16 @@ def configure_logging(stream=None):
 def has_unresolved_notice(notice_key):
     """Read-only check of stalker-telegram notice state to clear pre-restart stale alerts."""
     try:
-        data = json.loads((CONTROL / 'tiktok' / 'x-delivery.json').read_text())
-    except Exception:
+        database = CONTROL / 'delivery.sqlite'
+        if database.exists() or (CONTROL / 'delivery.sqlite.required').exists():
+            with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+                row = db.execute("SELECT value FROM roots WHERE scope='tiktok'").fetchone()
+                if not row:
+                    return False
+                data = json.loads(row[0])
+        else:
+            data = json.loads((CONTROL / 'tiktok' / 'x-delivery.json').read_text())
+    except (OSError, sqlite3.Error, ValueError):
         return False
     notices = data.get('notices') if isinstance(data, dict) else None
     if not isinstance(notices, dict):

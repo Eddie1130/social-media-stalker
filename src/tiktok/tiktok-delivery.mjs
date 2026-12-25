@@ -26,7 +26,7 @@ function asDocuments(method, body) {
 // Reuse the established durable, per-recipient acknowledgement/uncertainty logic.
 export class TikTokDelivery extends XDelivery {
   constructor(options) {
-    super({ ...options, dir: path.join(options.dir, 'tiktok') });
+    super({ ...options, scope: 'tiktok', dir: path.join(options.dir, 'tiktok') });
     this.uploadTimeoutMs = 3600000;
     this.probe = options.probe || videoAttributes;
     this.preview = options.preview || videoPreview;
@@ -135,7 +135,8 @@ export class TikTokDelivery extends XDelivery {
       let items;
       for (const recipient of event.recipients) {
         const key = createHash('sha256').update(`${name}:${recipient.userId}:${recipient.generation}`).digest('hex');
-        const entry = this.state.receipts[key] ||= { nextText: 0, nextGroup: 0, failures: 0 };
+        this.state.receipts[key] ||= { nextText: 0, nextGroup: 0, failures: 0 };
+        const entry = this.state.receipts[key];
         if (entry.done) continue;
         if (Date.now() < (entry.retryAt || 0)) { ok = false; continue; }
         if (!this.eligible(event, recipient)) { entry.done = true; this.persist(); continue; }

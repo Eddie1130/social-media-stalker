@@ -1,3 +1,4 @@
+import { openStateBackend } from '../shared/atomic-state-store.mjs';
 import { prepareUploads } from './telegram-upload.mjs';
 import { eligibilityFingerprint } from './telegram-delivery-broker.mjs';
 import { snapshot as metricsSnapshot } from '../shared/performance-metrics.mjs';
@@ -93,7 +94,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
           stopping = true;
           log('TELEGRAM_WORKER_FATAL', { reason: 'WORKER_STATE_OR_IO_ERROR' });
           process.exitCode = 1;
-          if (process.connected) process.disconnect();
+          backend?.close();
+  if (process.connected) process.disconnect();
         });
       }
     } else if (m.type === 'prepare') {
@@ -111,9 +113,25 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   process.on('SIGTERM', () => { stopping = true; for (const job of pending.values()) job.reject(Error('TELEGRAM_NETWORK_OR_RESPONSE_ERROR')); });
 }
 
+export function createDeliveries(options, xEnabled, mode) {
+  const backend = openStateBackend(options.dir, 'delivery', mode);
+  try {
+    const args = { ...options, backend };
+    const personal = new PersonalDelivery(args);
+    const manual = new ManualDelivery(args);
+    const x = xEnabled || backend ? new XDelivery(args) : null;
+    const tt = new TikTokDelivery(args);
+    backend?.finish();
+    return { personal, manual, x: xEnabled ? x : null, tt, backend };
+  } catch (error) {
+    backend?.close();
+    throw error;
+  }
+}
+
 async function run() {
   const options = { dir: config.dir, stateDir: config.stateDir, root: config.root, settings: () => settings, log };
-  const personal = new PersonalDelivery(options), manual = new ManualDelivery(options), x = config.xEnabled ? new XDelivery(options) : null, tt = new TikTokDelivery(options);
+  const { personal, manual, x, tt, backend } = createDeliveries(options, config.xEnabled, process.env.STATE_BACKEND_DELIVERY);
   const ttDispatcher = resolveDispatcherMode(process.env) === 'unified'
     ? new TikTokEventDispatcher(path.join(config.stateDir, 'tiktok/events'), { logFn: log })
     : null;
@@ -143,5 +161,6 @@ async function run() {
     ...(x ? [loop('x', () => x.drain(client, { stopping: () => stopping }))] : []),
     ...['notice', 'video', 'content', 'story'].map(lane => loop(lane, () => tt.drain(client, { stopping: () => stopping, lane, dispatcher: ttDispatcher }))),
   ]);
+  backend?.close();
   if (process.connected) process.disconnect();
 }

@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-25｜修正 X 事件驅動排程於關係掃描延後時觸發 100ms 忙等高 CPU
+
+- **排除不可執行之關係掃描與過期計時器喚醒（`src/x/x-watch.mjs`、`test/node/x-scheduler.test.mjs`）**：
+  - `XWatcher.nextWakeDelayMs()` 僅在追蹤關係實際可執行（無執行中子程序、無可執行歷史任務、帳號池非 `error`／非空池且未處於退避期）時納入 `relationshipDue`，並僅納入未來的 `poolNextAt`（限啟用歷史或關係掃描）與 `relationshipPoolRetryAt`，同時補齊停用頭像／橫幅時不掃描其未完成紀錄。
+  - 修正 NAS 啟用 `X_EVENT_DRIVEN=1` 且 X 帳號池 `active=0` 時，因延後中的過期 `relationshipDue` 造成每 100ms 持續喚醒（`wakesLastHour=4096`、`x-watch` CPU ~76%）的問題，並新增對應回歸測試。
+
+## 2026-12-24｜X 與 Telegram SQLite 增量狀態（#36–38）
+
+- 新增 [ADR 001](docs/architecture/adr-001-incremental-state.md)、[實際後端基準](bench/incremental-state.mjs) 與 [切換、匯出和回滾指引](docs/operations/sqlite-state.md)。兩個開關獨立，預設維持 JSON。
+- X 以 WAL 交易保存 pending、seen、歷史工作及封存鍵，保留排程順序與來源 JSON 引用。配送子程序分隔四個來源，以主鍵查詢收據，恢復未確認的 inflight。TikTok LIVE 唯讀查詢告警。
+- 增加 JSON 與 SQLite 差異比對、匯出、損庫、寫入互斥、匯入中斷與配送 SIGKILL 測試，避免重複事件覆蓋尚未確認的配送狀態。
+- NAS 五份唯讀來源在隔離容器內匯入再匯出均相符。實測 10 萬筆時 X 程序寫入量減少 96.22%，個人配送減少 87.82%，1 千筆配送則增加 11.07%，暫不切換正式後端。唯讀容器缺少可寫暫存目錄時，以記憶體暫存避免 SQLite 排序失敗。
+
 ## 2026-12-23｜修正 Archive Viewer 唯讀容器建立頭像覆蓋索引時觸發 SQLite `disk I/O error`
 
 - **頭像 SQLite 改用記憶體暫存排序並補齊失敗連線清理（`viewer/avatar_store.py`、`test/python/test_viewer_avatar_store.py`）**：

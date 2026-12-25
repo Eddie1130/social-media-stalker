@@ -157,3 +157,63 @@ test('WakeCounter tracks rolling 1-hour wakeups and prunes expired timestamps', 
   // At 3_601_001, the first wakeup at 1_000 is older than 1 hour and pruned
   assert.deepEqual(counter.snapshot(3_601_001), { wakesLastHour: 2, totalWakes: 3, lastWakeReason: 'settings' });
 });
+
+test('nextWakeDelayMs avoids 100ms busy-wake when relationships are deferred or timers are expired', t => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'x-sched-rel-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const stateDir = path.join(base, 'state');
+  const root = path.join(base, 'downloads');
+  fs.mkdirSync(root);
+
+  const sub = { generation: 'g1', joinedAt: 1, notifications: Object.fromEntries(['post', 'repost', 'reply', 'quote'].map(k => [k, { enabled: true, since: 1 }])) };
+  const settings = { ownerId: '100', allowedIds: ['100'], users: { 100: { xTargets: { alice: sub } } }, xRequests: {} };
+  const watcher = new XWatcher({
+    stateDir,
+    root,
+    settings: () => settings,
+    fetchImpl: async () => new Response('{"code":200,"results":[]}'),
+    archive: { save: async () => ({ files: [], errors: [] }) },
+    env: {
+      X_CHECK_INTERVAL_SECONDS: '300',
+      X_SCHEDULER: 'indexed',
+      X_EVENT_DRIVEN: '1',
+      X_RELATIONSHIPS_ENABLED: '1',
+      X_AVATAR_ENABLED: '0',
+      X_HEADER_ENABLED: '0',
+    },
+  });
+
+  const now = 1_000_000;
+  watcher.account('alice').nextAt = now + 300_000;
+  watcher.account('alice').avatar = { nextAt: now - 5_000, records: { a1: { archiveDone: false, retryAt: now - 1_000 } } };
+  watcher.account('alice').header = { nextAt: now - 5_000, records: { h1: { archiveDone: false, retryAt: now - 1_000 } } };
+  watcher.relationshipDue.set('alice', now - 60_000);
+  watcher.state.poolNextAt = now + 30_000;
+
+  // 1. Pool empty (active=0): deferred overdue relationship must sleep until poolNextAt (30s), not 100ms
+  watcher.state.pool = { status: 'unavailable', active: 0, locked: 0, available: 0, checkedAt: now };
+  assert.equal(watcher.nextWakeDelayMs(now), 30_000);
+
+  // 2. Expired relationshipPoolRetryAt while pool empty must not trigger 100ms busy-wake
+  watcher.relationshipPoolRetryAt = now - 5_000;
+  assert.equal(watcher.nextWakeDelayMs(now), 30_000);
+
+  // 3. Pool error: also sleeps until poolNextAt
+  watcher.state.pool = { status: 'error', active: null, locked: null, available: null, checkedAt: now };
+  assert.equal(watcher.nextWakeDelayMs(now), 30_000);
+
+  // 4. Pool recovered but relationshipProcess is already running: does not busy-wake
+  watcher.state.pool = { status: 'ready', active: 1, locked: 0, available: 1, checkedAt: now };
+  watcher.relationshipPoolRetryAt = 0;
+  watcher.relationshipProcess = { kill() {} };
+  assert.equal(watcher.nextWakeDelayMs(now), 30_000);
+
+  // 5. Pool recovered and backed off by future relationshipPoolRetryAt: wakes at retryAt (12s)
+  watcher.relationshipProcess = null;
+  watcher.relationshipPoolRetryAt = now + 12_000;
+  assert.equal(watcher.nextWakeDelayMs(now), 12_000);
+
+  // 6. Pool recovered and ready with no backoff: wakes promptly (100ms) for overdue relationship
+  watcher.relationshipPoolRetryAt = 0;
+  assert.equal(watcher.nextWakeDelayMs(now), 100);
+});

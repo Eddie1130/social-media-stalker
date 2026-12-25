@@ -1,3 +1,4 @@
+import { openStateBackend } from '../shared/atomic-state-store.mjs';
 import { createHealthWriter } from '../shared/health-writer.mjs';
 import { archiveLimits } from '../shared/archive-pressure.mjs';
 import { mergeOfficialCounts } from '../shared/official-counts.mjs';
@@ -113,8 +114,20 @@ export class XWatcher {
     this.relationshipDue = new Map();
     this.relationshipPoolRetryAt = 0;
     this.relationshipState = null;
-    if (fs.existsSync(this.file+'.required') && !fs.existsSync(this.file)) throw Error('X_WORKER_HISTORY_MISSING');
-    this.state = load(this.file,{version:1,accounts:{},history:{},requests:{},pool:{active:0,locked:0}});
+    this.backend = openStateBackend(this.dir, 'worker', env.STATE_BACKEND_X);
+    try {
+      this.initializeState();
+    } catch (error) {
+      this.backend?.close();
+      throw error;
+    }
+  }
+  initializeState() {
+    const fromJson = () => {
+      if (fs.existsSync(this.file+'.required') && !fs.existsSync(this.file)) throw Error('X_WORKER_HISTORY_MISSING');
+      return load(this.file,{version:1,accounts:{},history:{},requests:{},pool:{active:0,locked:0}});
+    };
+    this.state = this.backend ? this.backend.read('worker', fromJson) : fromJson();
     if (![1,2].includes(this.state?.version) || !this.state.accounts || !this.state.history || !this.state.requests ||
         [this.state.accounts,this.state.history,this.state.requests].some(v=>typeof v!=='object'||Array.isArray(v))) throw Error('X_WORKER_HISTORY_INVALID');
     if (this.state.relationshipDue && typeof this.state.relationshipDue === 'object' && !Array.isArray(this.state.relationshipDue)) {
@@ -132,20 +145,24 @@ export class XWatcher {
       if (!/^[a-f0-9-]{36}$/.test(id) || !j || j.id!==id || !validXUsername(j.username) || !Array.isArray(j.requestIds) || !Array.isArray(j.userIds)) throw Error('X_WORKER_HISTORY_INVALID');
       if (['working','importing'].includes(j.status)) j.status='queued';
     }
+    this.protectedRefs = this.backend?.originalRefs(this.state) ?? new Set();
     this.pendingStore=new XPendingStore(path.join(this.dir,'pending'));
     for(const [name,a] of Object.entries(this.state.accounts))for(const [key,p] of Object.entries(a.pending)) {
       if(!p||typeof p!=='object'||Array.isArray(p))throw Error('X_WORKER_HISTORY_INVALID');
       if(p.event) {
         p.eventRef=this.pendingStore.put(name,key,p.event);
         delete p.event;
-      } else this.pendingStore.file(p.eventRef);
+      } else if (this.backend) this.pendingStore.read(p.eventRef);
+      else this.pendingStore.file(p.eventRef);
     }
     const startupNow = Date.now();
     for (const a of Object.values(this.state.accounts)) this.clampFailedRetry(a, startupNow);
     this.state.poolNextAt = 0;
     this.state.version=2;
     this.persist();
-    this.pendingStore.collect(new Set(Object.values(this.state.accounts).flatMap(a=>Object.values(a.pending).map(p=>p.eventRef))));
+    this.backend?.finish();
+    const active = Object.values(this.state.accounts).flatMap(a => Object.values(a.pending).map(p => p.eventRef));
+    this.pendingStore.collect(new Set([...this.protectedRefs, ...active]));
     this.pendingIndex = new XPendingIndex();
     this.historyKeyIndex = new XHistoryKeyIndex();
     if (this.schedulerMode === 'indexed') {
@@ -154,8 +171,10 @@ export class XWatcher {
     }
   }
   addPending(name, key, record) {
-    this.account(name).pending[key] = record;
-    if (this.schedulerMode === 'indexed') this.pendingIndex.add(name, key, record);
+    const account = this.account(name);
+    this.backend?.attachMap('worker', name, account, 'pending');
+    account.pending[key] = record;
+    if (this.schedulerMode === 'indexed') this.pendingIndex.add(name, key, account.pending[key]);
   }
   pendingRecord(name,key,event,metadata) {
     return {...metadata,eventRef:this.pendingStore.put(name,key,event)};
@@ -172,9 +191,12 @@ export class XWatcher {
       return;
     }
     this.pendingStore?.flush();
-    atomic(this.file,this.state);
-    syncDirectory(this.dir);
-    if (!fs.existsSync(this.file+'.required')) fs.writeFileSync(this.file+'.required','required',{flag:'wx',mode:0o600});
+    if (this.backend) this.backend.save('worker', this.state);
+    else {
+      atomic(this.file,this.state);
+      syncDirectory(this.dir);
+      if (!fs.existsSync(this.file+'.required')) fs.writeFileSync(this.file+'.required','required',{flag:'wx',mode:0o600});
+    }
     this.persistedPoolCheckpoint=poolCheckpoint(this.state);this.poolDirty=false;
     this.stateDirty = false;
   }
@@ -890,7 +912,7 @@ export class XWatcher {
       // A crash before this checkpoint replays at most 50 idempotent saves.
       // Never unlink payloads until the durable queue no longer references them.
       if(changed)this.persist();
-      for(const ref of completed)this.pendingStore.remove(ref);
+      for(const ref of completed)if(!this.protectedRefs.has(ref))this.pendingStore.remove(ref);
     }
   }
   async retainLegacyManualRequests(now) {
@@ -1496,19 +1518,25 @@ export class XWatcher {
         if (task?.retryAt && task.retryAt > now) dueTimestamps.push(task.retryAt);
       }
     }
+    const relationshipsRunnable = this.env.X_RELATIONSHIPS_ENABLED === '1'
+      && !this.relationshipProcess
+      && !this.hasRunnableHistory(now)
+      && this.state.pool.status !== 'error'
+      && !this.poolKnownEmpty()
+      && now >= (this.relationshipPoolRetryAt || 0);
     for (const name of names) {
       const a = this.account(name);
       if (a.nextAt) dueTimestamps.push(a.nextAt);
       if (this.avatarEnabled && a.avatar?.nextAt) dueTimestamps.push(a.avatar.nextAt);
       if (this.headerEnabled && a.header?.nextAt) dueTimestamps.push(a.header.nextAt);
-      if (!hasReadyPending && a.avatar?.records && Object.values(a.avatar.records).some(rec => !rec.archiveDone && now >= (rec.retryAt || 0))) {
+      if (this.avatarEnabled && !hasReadyPending && a.avatar?.records && Object.values(a.avatar.records).some(rec => !rec.archiveDone && now >= (rec.retryAt || 0))) {
         hasReadyPending = true;
       }
-      if (!hasReadyPending && a.header?.records && Object.values(a.header.records).some(rec => !rec.archiveDone && now >= (rec.retryAt || 0))) {
+      if (this.headerEnabled && !hasReadyPending && a.header?.records && Object.values(a.header.records).some(rec => !rec.archiveDone && now >= (rec.retryAt || 0))) {
         hasReadyPending = true;
       }
       const relDue = this.relationshipDue.get(name);
-      if (this.env.X_RELATIONSHIPS_ENABLED === '1' && relDue) dueTimestamps.push(relDue);
+      if (relationshipsRunnable && relDue) dueTimestamps.push(relDue);
     }
     // Account for queued/retry/running history jobs
     if (this.historyTask) {
@@ -1526,8 +1554,11 @@ export class XWatcher {
         }
       }
     }
-    if (this.state.poolNextAt) dueTimestamps.push(this.state.poolNextAt);
-    if (this.relationshipPoolRetryAt) dueTimestamps.push(this.relationshipPoolRetryAt);
+    const poolEnabled = this.env.X_HISTORY_ENABLED === '1' || this.env.X_RELATIONSHIPS_ENABLED === '1';
+    if (poolEnabled && this.state.poolNextAt > now) dueTimestamps.push(this.state.poolNextAt);
+    if (this.env.X_RELATIONSHIPS_ENABLED === '1' && this.relationshipPoolRetryAt > now) {
+      dueTimestamps.push(this.relationshipPoolRetryAt);
+    }
     return computeNextWakeMs({ now, hasReadyPending, dueTimestamps });
   }
   async stop() {

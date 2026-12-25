@@ -44,11 +44,16 @@ async function archivedAlbum(root, folder, media, assets) {
 }
 
 export class PersonalDelivery {
-  constructor({ dir, stateDir, root, settings, log = () => {} }) {
+  constructor({ backend = null, scope = 'personal', dir, stateDir, root, settings, log = () => {} }) {
     Object.assign(this, { dir, stateDir, root, settings, log });
     this.file = path.join(dir, 'delivery.json');
-    if (fs.existsSync(this.file + '.required') && !fs.existsSync(this.file)) throw Error('TELEGRAM_DELIVERY_HISTORY_MISSING');
-    this.state = load(this.file, { version: 1, pending: {}, seen: {}, firstSeen: {}, initialized: {}, summaries: {}, legacyImported: false });
+    this.backend = backend;
+    this.scope = scope;
+    const fromJson = () => {
+      if (fs.existsSync(this.file + '.required') && !fs.existsSync(this.file)) throw Error('TELEGRAM_DELIVERY_HISTORY_MISSING');
+      return load(this.file, { version: 1, pending: {}, seen: {}, firstSeen: {}, initialized: {}, summaries: {}, legacyImported: false });
+    };
+    this.state = backend ? backend.read(scope, fromJson) : fromJson();
     validateNotices(this.state);
     const s = this.state;
     if (s.version !== 1 || ![s.pending, s.seen, s.firstSeen, s.initialized, s.summaries].every(object) || typeof s.legacyImported !== 'boolean') throw Error('TELEGRAM_DELIVERY_HISTORY_INVALID');
@@ -66,6 +71,9 @@ export class PersonalDelivery {
     this.dirty = false;
     this.persist();
   }
+  hasSeen(key) {
+    return Object.hasOwn(this.state.seen, key) || Boolean(this.backend?.hasSeen(key));
+  }
   markDirty() {
     this.dirty = true;
   }
@@ -75,6 +83,11 @@ export class PersonalDelivery {
   persist({ barrier = true } = {}) {
     if (!barrier) {
       this.dirty = true;
+      return;
+    }
+    if (this.backend) {
+      this.backend.save(this.scope, this.state);
+      this.dirty = false;
       return;
     }
     const content = JSON.stringify(this.state);
@@ -87,8 +100,9 @@ export class PersonalDelivery {
   }
   key(id, sub, name, kind, mediaId) { return `${id}:${sub.generation}:${name}:${kind}:${mediaId}`; }
   enqueue(key, task) {
-    if (Object.hasOwn(this.state.seen, key)) return;
+    if (this.hasSeen(key)) return;
     const old = this.state.pending[key];
+    if (old?.inflight || old?.uncertain) return;
     this.state.pending[key] = { ...task, at: old?.at ?? task.at ?? Date.now(), eligibilityAt: old?.eligibilityAt ?? task.eligibilityAt, failures: old?.failures || 0, retryAt: old?.retryAt || 0 };
   }
   ingest(event) {
@@ -144,7 +158,7 @@ export class PersonalDelivery {
         if (!sub || !mediaEnabled(s.users[id], event.at) || !pref.enabled || event.at < Math.max(sub.joinedAt, pref.since)) continue;
         const key = this.key(id, sub, name, event.kind, event.id);
         const receiptKeys=ids.map(mediaId=>this.key(id,sub,name,event.kind,mediaId));
-        const indexes=media.map((_,i)=>i).filter(i=>times[i]>=sub.joinedAt&&!Object.hasOwn(this.state.seen,receiptKeys[i])&&!Object.entries(this.state.pending).some(([pendingKey,task])=>pendingKey!==key&&pendingKey!==receiptKeys[i]&&task.receiptKeys?.includes(receiptKeys[i])));
+        const indexes=media.map((_,i)=>i).filter(i=>times[i]>=sub.joinedAt&&!this.hasSeen(receiptKeys[i])&&!Object.entries(this.state.pending).some(([pendingKey,task])=>pendingKey!==key&&pendingKey!==receiptKeys[i]&&task.receiptKeys?.includes(receiptKeys[i])));
         if(!indexes.length)continue;
         const selected=indexes.map(i=>({...media[i]}));
         // If an older delivery already sent part of this post, do not repeat its caption.

@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import queue
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,23 @@ class TikTokWorkerTests(unittest.TestCase):
         for p in self.patches:
             p.start()
             self.addCleanup(p.stop)
+
+    def test_notice_prefers_live_delivery_wal_over_stale_json(self):
+        with patch.object(w, 'CONTROL', self.root):
+            database = self.root / 'delivery.sqlite'
+            db = sqlite3.connect(database)
+            self.addCleanup(db.close)
+            db.execute('PRAGMA journal_mode=WAL')
+            db.execute('CREATE TABLE roots(scope TEXT PRIMARY KEY, value TEXT)')
+            notices = {json.dumps(['1', 'issue']): {'resolved': False}}
+            db.execute('INSERT INTO roots VALUES (?,?)', ('tiktok', json.dumps({'notices': notices})))
+            db.commit()
+            self.assertTrue(w.has_unresolved_notice('issue'))
+            (self.root / 'tiktok').mkdir()
+            (self.root / 'tiktok/x-delivery.json').write_text(json.dumps({'notices': notices}))
+            db.execute("UPDATE roots SET value='{}'")
+            db.commit()
+            self.assertFalse(w.has_unresolved_notice('issue'))
 
     def test_subscription_union_and_revocation(self):
         s = {'allowedIds': ['100', '200'], 'users': {uid: {'tiktokTargets': {'alice': {'generation': uid}}} for uid in ['100', '200']}}
