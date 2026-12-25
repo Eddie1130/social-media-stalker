@@ -3,22 +3,75 @@ import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { recordStateWrite } from './performance-metrics.mjs';
 
-export async function writeSnapshot(file, value, preSerialized) {
-  if (!(await fs.stat(path.dirname(file))).isDirectory()) throw Error('STATE_DIRECTORY_MISSING');
-  const tmp = `${file}.${randomUUID()}.tmp`;
+export async function writeSnapshot(file, value, preSerialized, meta = null) {
+  const started = performance.now();
+  const externalStringifyMs = preSerialized !== undefined && Number.isFinite(meta?.stringifyMs)
+    ? Math.max(0, meta.stringifyMs)
+    : 0;
+  let outcome = 'error';
+  let bytes = 0;
+  let stringifyMs = externalStringifyMs;
+  let fsyncMs = 0;
+  let tmp = null;
   let handle;
   let renamed = false;
+  let primaryError = null;
   try {
+    if (!(await fs.stat(path.dirname(file))).isDirectory()) throw Error('STATE_DIRECTORY_MISSING');
+    let payload;
+    if (preSerialized !== undefined) {
+      payload = preSerialized;
+    } else {
+      const stringifyStarted = performance.now();
+      try {
+        payload = JSON.stringify(value);
+      } finally {
+        stringifyMs = performance.now() - stringifyStarted;
+      }
+    }
+    if (typeof payload !== 'string') throw Error('STATE_SERIALIZATION_UNDEFINED');
+    bytes = Buffer.byteLength(payload, 'utf8');
+    tmp = `${file}.${randomUUID()}.tmp`;
     handle = await fs.open(tmp, 'wx', 0o600);
-    await handle.writeFile(preSerialized !== undefined ? preSerialized : JSON.stringify(value));
-    await handle.sync();
-    await handle.close(); handle = null;
+    await handle.writeFile(payload);
+    const syncStarted = performance.now();
+    try {
+      await handle.sync();
+    } finally {
+      fsyncMs = performance.now() - syncStarted;
+    }
+    const closing = handle;
+    handle = null;
+    await closing.close();
     await fs.rename(tmp, file);
     renamed = true;
+    outcome = 'ok';
+  } catch (error) {
+    primaryError = error;
+    throw error;
   } finally {
-    if (handle) await handle.close();
-    if (!renamed) await fs.rm(tmp, { force: true });
+    if (handle) {
+      const closing = handle;
+      handle = null;
+      try { await closing.close(); } catch (closeError) { if (!primaryError) primaryError = closeError; }
+    }
+    if (tmp && !renamed) {
+      try { await fs.rm(tmp, { force: true }); } catch {}
+    }
+    try {
+      const ioMs = Math.max(0, performance.now() - started);
+      recordStateWrite({
+        file,
+        mode: 'snapshot',
+        bytes,
+        stringifyMs,
+        fsyncMs,
+        totalMs: ioMs + externalStringifyMs,
+        outcome,
+      });
+    } catch {}
   }
 }
 
@@ -74,9 +127,18 @@ function deepCloneUnwrap(val) {
  */
 function createCowDraft(root) {
   if (!isCopyable(root)) {
-    return { draft: root, isDirty: () => false, finalize: () => root };
+    return { draft: root, isDirty: () => false, finalize: () => root, revoke: () => {} };
   }
+  const owner = Symbol('cowDraftOwner');
   let anyDirty = false;
+  let finalized = false;
+
+  const isOwnedProxy = val => val !== null && typeof val === 'object' && RAW_NODE in val && val[RAW_NODE].owner === owner;
+  const prepareValue = val => (isOwnedProxy(val) ? val : deepCloneUnwrap(val));
+  const unwrapIfProxy = val => (val !== null && typeof val === 'object' && RAW_NODE in val ? val[RAW_NODE].materialize() : val);
+  const assertActive = () => {
+    if (finalized) throw new TypeError('COW_DRAFT_FINALIZED');
+  };
 
   function makeNode(base, onDirty) {
     const isArr = Array.isArray(base);
@@ -92,10 +154,11 @@ function createCowDraft(root) {
     const ensureCopy = () => {
       if (copy) return copy;
       if (isArr) {
-        // Materialize array eagerly on any write so index shifts never desync child drafts.
+        // Materialize array eagerly on any write so index shifts never desync child drafts,
+        // while keeping existing child proxies live in-place so prior references stay connected.
         copy = base.map((item, idx) => {
           const child = children.get(String(idx));
-          return child ? child.materialize() : deepCloneUnwrap(item);
+          return child ? child.proxy : deepCloneUnwrap(item);
         });
         children.clear();
         arrayMaterialized = true;
@@ -107,14 +170,25 @@ function createCowDraft(root) {
     };
 
     const materialize = () => {
-      if (arrayMaterialized) return copy;
+      if (arrayMaterialized) {
+        return copy.map(deepCloneUnwrap);
+      }
       if (!copy && children.size === 0) return base;
       let dirtyChild = false;
       for (const child of children.values()) {
         if (child.isDirty()) { dirtyChild = true; break; }
       }
       if (!copy && !dirtyChild) return base;
-      const out = copy || (isArr ? base.slice() : Object.assign(Object.getPrototypeOf(base) === null ? Object.create(null) : {}, base));
+      // Snapshotting a nested assignment must not detach live aliases in the draft.
+      const source = copy ?? base;
+      const out = isArr ? source.slice() : Object.assign(Object.create(Object.getPrototypeOf(source)), source);
+      if (copy) {
+        if (isArr) {
+          for (let i = 0; i < out.length; i++) out[i] = unwrapIfProxy(out[i]);
+        } else {
+          for (const k of Object.keys(out)) out[k] = unwrapIfProxy(out[k]);
+        }
+      }
       for (const [k, child] of children.entries()) {
         if (child.isDirty()) out[k] = child.materialize();
       }
@@ -122,6 +196,7 @@ function createCowDraft(root) {
     };
 
     const node = {
+      owner,
       isDirty: () => {
         if (copy) return true;
         for (const child of children.values()) {
@@ -138,12 +213,20 @@ function createCowDraft(root) {
         if (key === RAW_NODE) return node;
         if (arrayMaterialized) {
           const val = Reflect.get(copy, key, copy);
-          return typeof val === 'function' ? val.bind(copy) : val;
+          if (Object.hasOwn(copy, key) && isCopyable(val) && !isOwnedProxy(val)) {
+            // Array mutators must move the same draft that callers may still hold.
+            copy[key] = makeNode(val, markDirty).proxy;
+            return copy[key];
+          }
+          return typeof val === 'function' ? val.bind(receiver) : val;
         }
         const cur = copy ?? base;
         const val = Reflect.get(cur, key, cur);
         if (typeof val === 'function') {
           return val.bind(receiver);
+        }
+        if (isOwnedProxy(val)) {
+          return val;
         }
         if (typeof key === 'string' && isCopyable(val)) {
           let child = children.get(key);
@@ -156,11 +239,13 @@ function createCowDraft(root) {
         return val;
       },
       set(_orig, key, value) {
+        assertActive();
         const target = ensureCopy();
         if (!arrayMaterialized && typeof key === 'string') children.delete(key);
-        return Reflect.set(target, key, deepCloneUnwrap(value), target);
+        return Reflect.set(target, key, prepareValue(value), target);
       },
       deleteProperty(_orig, key) {
+        assertActive();
         const cur = copy ?? base;
         if (!Reflect.has(cur, key)) return true;
         const target = ensureCopy();
@@ -168,9 +253,10 @@ function createCowDraft(root) {
         return Reflect.deleteProperty(target, key);
       },
       defineProperty(_orig, key, descriptor) {
+        assertActive();
         const target = ensureCopy();
         if (!arrayMaterialized && typeof key === 'string') children.delete(key);
-        const nextDesc = 'value' in descriptor ? { ...descriptor, value: deepCloneUnwrap(descriptor.value) } : descriptor;
+        const nextDesc = 'value' in descriptor ? { ...descriptor, value: prepareValue(descriptor.value) } : descriptor;
         return Reflect.defineProperty(target, key, nextDesc);
       },
       has(_orig, key) {
@@ -194,7 +280,14 @@ function createCowDraft(root) {
   return {
     draft: rootNode.proxy,
     isDirty: () => anyDirty,
-    finalize: () => rootNode.materialize(),
+    finalize: () => {
+      const out = rootNode.materialize();
+      finalized = true;
+      return out;
+    },
+    revoke: () => {
+      finalized = true;
+    },
   };
 }
 
@@ -217,26 +310,53 @@ export class AtomicStateStore {
   transact(mutator, { cloneResult = false } = {}) {
     const run = async () => {
       if (this.failed) throw this.failed;
-      const { draft, isDirty, finalize } = createCowDraft(this.value);
-      const replacement = await mutator(draft);
-      const usedDraft = replacement === undefined || replacement === draft;
-      if (usedDraft && !isDirty() && this.persisted) {
-        try {
-          await fs.stat(this.file);
-          return cloneResult ? this.current() : this.value;
-        } catch (error) {
-          this.failed = error;
-          throw error;
+      const { draft, isDirty, finalize, revoke } = createCowDraft(this.value);
+      let replacement;
+      let usedDraft;
+      let next;
+      try {
+        replacement = await mutator(draft);
+        usedDraft = replacement === undefined || replacement === draft;
+        if (usedDraft && !isDirty() && this.persisted) {
+          try {
+            await fs.stat(this.file);
+            return cloneResult ? this.current() : this.value;
+          } catch (error) {
+            this.failed = error;
+            throw error;
+          }
         }
+        next = usedDraft ? finalize() : deepCloneUnwrap(replacement);
+      } finally {
+        revoke();
       }
-      const next = usedDraft ? finalize() : deepCloneUnwrap(replacement);
-      const nextSerialized = JSON.stringify(next);
+      const stringifyStarted = performance.now();
+      let nextSerialized;
+      let stringifyMs = 0;
+      try {
+        nextSerialized = JSON.stringify(next);
+        stringifyMs = performance.now() - stringifyStarted;
+      } catch (error) {
+        stringifyMs = performance.now() - stringifyStarted;
+        try {
+          recordStateWrite({
+            file: this.file,
+            mode: 'snapshot',
+            bytes: 0,
+            stringifyMs,
+            fsyncMs: 0,
+            totalMs: stringifyMs,
+            outcome: 'error',
+          });
+        } catch {}
+        throw error;
+      }
       try {
         if (this.persisted && nextSerialized === this.serialized) {
           await fs.stat(this.file);
           return cloneResult ? this.current() : this.value;
         }
-        await this.writer(this.file, next, nextSerialized);
+        await this.writer(this.file, next, nextSerialized, { stringifyMs });
         this.value = deepFreeze(next);
         this.serialized = nextSerialized;
         this.persisted = true;

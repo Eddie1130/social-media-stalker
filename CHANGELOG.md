@@ -13,6 +13,69 @@
 - 增加 JSON 與 SQLite 差異比對、匯出、損庫、寫入互斥、匯入中斷與配送 SIGKILL 測試，避免重複事件覆蓋尚未確認的配送狀態。
 - NAS 五份唯讀來源在隔離容器內匯入再匯出均相符。實測 10 萬筆時 X 程序寫入量減少 96.22%，個人配送減少 87.82%，1 千筆配送則增加 11.07%，暫不切換正式後端。唯讀容器缺少可寫暫存目錄時，以記憶體暫存避免 SQLite 排序失敗。
 
+## 2026-12-24｜第一階段離線整合與故障復原測試（#30、#40、#45）
+
+- 修復狀態草稿建立巢狀快照及陣列排序時遺失後續寫入的問題，交易結束後拒絕透過保留的元素修改狀態。
+- 修正 TikTok 退避事件占滿批次、配送拋錯造成空轉，以及不確定收據漏記重試期限。X 配送拋錯也會短暫退避。
+- 新增輪詢與目錄監看配送順序比對、12 項寫入故障及 16 項程序中斷測試。CI 增加 10 萬筆 X 待辦壓測。離線結果與限制見[量測手冊](docs/performance/rollout-runbook.md)。
+
+## 2026-12-24｜複核 #46、#47 量測程序
+
+- 分開採樣窗口，補充健康檔缺樣、PSS 採集與容器重載檢查。依實際基準腳本修正輪數、規模、RSS 和延遲統計口徑。
+
+## 2026-12-23｜TikTok Catalog 身分切換錯誤與冷啟動回收（#42）
+
+- 身分切換失敗時保留原始錯誤分類，避免清理例外掩蓋傳輸中斷。瀏覽器關閉訊息經包裝後仍可辨識，重啟指標加入原因。
+- 初次導覽完成後等待 30 秒再確認 PSS。讀取彙總檔時找到有效欄位即停止，舊核心仍累加完整 `smaps`。
+
+## 2026-12-23｜TikTok Catalog 瀏覽器回收與身分切換（#42）
+
+- 匿名頁面停放後重新套用登入頁防護，下一次登入查詢先還原 Cookie。切換失敗時關閉瀏覽器，避免沿用未完成初始化的頁面。
+- 頁面與瀏覽器閒置時間從查詢收尾後起算。RSS 達門檻後以 PSS 確認，略過損壞或消失的行程資料。新增模擬身分切換、時鐘與 Linux `/proc` 測試。
+
+## 2026-12-23｜Telegram 事件目錄 `fs.watch` 喚醒與定期對帳（#40）
+
+- **檔案事件喚醒＋定期對帳＋自動降級輪詢（`src/telegram/event-wake.mjs`、`src/telegram/event-dispatcher.mjs`、`src/telegram/telegram-delivery-worker.mjs`、`src/telegram/telegram-delivery-broker.mjs`、`src/x/x-delivery.mjs`、`src/tiktok/tiktok-delivery.mjs`、`.env.example`、`docker/compose.watch.yml`、`docs/operations/telegram.md`、`test/node/event-wake.test.mjs`）**：
+  - 新增 `DirectoryWakeSource`，以 `fs.watch` 作為 IG 個人事件（`telegram-events`）、手動下載任務（`manual/jobs`）、X 事件（`x/events`）與 TikTok 事件（`tiktok/events`）目錄的低延遲喚醒訊號，不作為唯一投遞來源。
+  - 保留定期全量對帳（`TELEGRAM_RECONCILE_INTERVAL_MS`，預設 `30000` ms）以防遺漏事件，並在 `fs.watch` 同步拋錯或非同步錯誤事件時立即關閉 watcher 並自動降級為 `1000` ms 純輪詢（可透過 `TELEGRAM_EVENT_WATCH=0` 一鍵回滾）。
+  - 以單調 `epoch` 防遺失喚醒、於設定變更與 X／TikTok 手動完成時即時喚醒對應迴圈、為 `TikTokEventDispatcher` 補上 `invalidate()` 避免節流吞掉新喚醒，並針對 `PersonalDelivery` 被 `blockedPosts` 阻擋的任務避免忙迴圈；維持原有持久化收據、復原邊界與白名單／Broker 隔離。
+
+## 2026-12-23｜#35 審查後修正配送準備失敗與 X 恢復通知
+
+- 個人、X 及手動配送在收據替換後同步目錄，首次建立 `.required` 時同步標記與目錄。送出準備失敗立即補寫，補寫也失敗時拒絕傳送，重啟仍依磁碟標記保守處理。
+- X 保留週期原始例外，另記寫回失敗。恢復通知隨完整輪詢結果保存為選填的 `pendingRecovery`，可用相同事件 ID 重播。新增雙重故障、重啟及傳送準備相關測試，詳見[復原邊界](docs/performance/persistence-barriers.md)。
+
+## 2026-12-23｜X 與 Telegram 合併寫入復原（#35）
+
+- X 提交失敗保留待寫標記，發布事件前重試，週期內合併 coverage 更新。事件目錄新建時才額外同步上層，失敗會重試。
+- PersonalDelivery 在目錄同步成功後更新快取，送出準備失敗時允許重試，重播事件及相簿時保留結果不明的任務。新增暫存資料故障注入與 SIGKILL 測試，詳見[復原邊界](docs/performance/persistence-barriers.md)。
+
+## 2026-12-23｜修正 ig-watch 重複的 Chromium tmpfs 掛載
+
+- 移除覆蓋 `segmentation_platform` 的 8 MiB 設定，保留 32 MiB 與 `mode=700`，並加入掛載唯一性與規格回歸測試。
+- 補強掛載路徑比對，加入同一路徑省略選項時仍須計入重複掛載的合成測例。
+## 2026-12-23｜狀態檔寫入儀表化與靜態盤點文件（#30）
+
+- **共用狀態寫入匿名儀表化（`src/shared/performance-metrics.mjs`、`src/shared/atomic-state-store.mjs`、`src/shared/error-monitor.mjs`、`test/node/performance-metrics.test.mjs`）**：
+  - 於 `PerformanceMetrics` 新增 21 類唯讀白名單匿名分類器 `classifyStateFile()`（區分 `watchdog-state/delivery.json`、`tiktok/x-delivery.json`、`x-delivery.json`、`api-rate.json` 等實際路徑）、`recordStateWrite()`（驗證非負有限 `now` 時間戳與 `totalMs >= stringifyMs + fsyncMs`）與預設 1 秒快取節流且深層凍結回傳值之 `stateWriteSnapshot()`，隨 `snapshot().stateWrites` 輸出至健康檔（絕不輸出內容或真實路徑）。
+  - 在 `writeSnapshot()`（含 `AtomicStateStore.transact()` 預序列化耗時傳遞與失敗保護）與 `atomic()` 接入寫入量測；`< 1% CPU` 開銷門檻目前標記為尚未驗證（待等價工作負載 CPU 對照），並補齊合成路徑、故障注入與隱私／不可變防線回歸測試。
+  - 順帶修正 `AtomicStateStore` COW 草稿在父陣列變更（如 `push`／`shift`）後，先前已取得之陣列元素子 proxy 後續寫入遭 `ensureCopy()` 清空 `children` 而靜默遺失的正確性缺陷，並補齊巢狀 proxy 徹底解包與交易完成後草稿撤銷鎖定（`COW_DRAFT_FINALIZED`）以杜絕 `DataCloneError` 與交易後未落盤篡改（`test/node/atomic-state-store.test.mjs` 含 `test`／`production` 雙環境驗證）。
+- **狀態檔盤點表（`docs/performance/state-inventory.md`、`docs/README.md`）**：
+  - 靜態盤點全系統狀態檔並標記高頻小變更（`x_worker`、`telegram_delivery`、`ig_catalog`、`ig_story_*`、`ig_relationships` 等）vs 低頻設定（`settings`、`archive_layout`、`issues` 等保持 JSON），預留 NAS 24 小時實測欄位待部署後採樣填入。
+## 2026-12-23｜補齊 Epic #24 分階段量測回滾手冊與四層效能報告範本（#46、#47，離線文件準備）
+
+- **分階段量測與回滾手冊（`docs/performance/rollout-runbook.md`）**：
+  - 補齊 Stage A–G（#34/#35 → #31/#32 → #33 → #39/#40 → #37/#38 → #42 → #43/#44）的離線前置 Gate、24h／72h 唯讀匿名量測步驟、業務健康與零重複／零遺失對帳口徑、停損條件、三條獨立回滾路徑（Feature Flag、映像回退 tag 與 bind mount、待 #36–#38 驗證之 SQLite → JSON 匯出）及階段執行紀錄佔位符範本。
+- **最終效能對照報告範本與文件索引（`docs/performance/report-issue-24.md`、`docs/README.md`）**：
+  - 建立四層分開對照（Algorithm／Worker／End-to-end／Whole-system）、Stage A–G 彙總、未達標項與不可壓縮成本分析及回歸檢核範本（所有優化後欄位皆以 `TBD`／佔位符標示，尚待 #45 與 #46 實測完成後填入，不宣稱驗收或結案）。
+## 2026-12-23｜修正硬連結並行探測的換檔競態（#43）
+
+- 探測路徑被替換時，所有共用該工作的呼叫者都會捨棄結果。等待者另行檢查自己的路徑。TikTok 拒絕零秒時長，慢探測不再阻塞其他檔案。
+
+## 2026-12-23｜媒體探測與縮圖重用（#43）
+
+- Node 合併同檔並行探測與縮圖工作，縮圖快取上限由 256 張降至 32 張。TikTok LIVE 與 Catalog 分段各自在程序內重用影片時長。詳見[驗證範圍](docs/performance/media-reuse.md)。
+
 ## 2026-12-23｜修正 Archive Viewer 唯讀容器建立頭像覆蓋索引時觸發 SQLite `disk I/O error`
 
 - **頭像 SQLite 改用記憶體暫存排序並補齊失敗連線清理（`viewer/avatar_store.py`、`test/python/test_viewer_avatar_store.py`）**：

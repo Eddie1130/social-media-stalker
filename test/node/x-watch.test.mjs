@@ -1484,3 +1484,44 @@ test('confirmed pool recovery does not reset the daily relationship budget', asy
     assert.equal(watcher.relationshipProcess, null);
   }
 });
+
+test('X recovery publishes only after a complete poll checkpoint and replays failed publication', async t => {
+  const f = fixture(t), x = f.watcher;
+  const a = x.account('alice');
+  Object.assign(a, { baseline: true, lastSuccess: 1000, gapStart: 1000, failures: 1 });
+  x.persist();
+  const snapshots = [];
+  const persist = x.persist.bind(x);
+  x.persist = opts => {
+    persist(opts);
+    snapshots.push(JSON.parse(fs.readFileSync(x.file)).accounts.alice);
+  };
+  x.emit = () => { throw Object.assign(Error('PUBLISH_FAILED'), { code: 'EIO' }); };
+  await assert.rejects(x.pollAccount('alice', 62000), /PUBLISH_FAILED/);
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].failures, 0);
+  assert.equal(snapshots[0].lastSuccess, 62000);
+  assert.equal(snapshots[0].gapStart, undefined);
+  assert.ok(snapshots[0].pending['post:1'].eventRef);
+  const restarted = new XWatcher({ ...f, settings: () => f.settings });
+  await restarted.pollAccount('alice', 63000);
+  const [published] = events(f);
+  assert.equal(published.noticeKind, 'recovery');
+  assert.equal(published.at, snapshots[0].pendingRecovery.at);
+  assert.deepEqual(restarted.account('alice').pending['post:1'].recipients, []);
+  // Simulate a second restart before clearing the durable intent.
+  const replay = new XWatcher({ ...f, settings: () => f.settings });
+  await replay.pollAccount('alice', 64000);
+  assert.deepEqual(events(f), [published]);
+  replay.flushDirty();
+  assert.equal(JSON.parse(fs.readFileSync(x.file)).accounts.alice.pendingRecovery, undefined);
+});
+
+test('malformed pending recovery fails closed before worker state is replaced', t => {
+  const f = fixture(t), x = f.watcher;
+  x.account('alice').pendingRecovery = { since: 1, covered: true, at: 100, userIds: [null] };
+  x.persist();
+  const before = fs.readFileSync(x.file);
+  assert.throws(() => new XWatcher({ ...f, settings: () => f.settings }), /X_WORKER_HISTORY_INVALID/);
+  assert.deepEqual(fs.readFileSync(x.file), before);
+});

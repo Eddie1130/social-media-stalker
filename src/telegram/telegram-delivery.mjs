@@ -1,12 +1,14 @@
+import { persistDelivery, prepareDelivery } from './delivery-persistence.mjs';
 import { updateNotice, validateNotices } from './telegram-notices.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { atomic, isRelationshipAlertKey, load } from '../shared/error-monitor.mjs';
+import { isRelationshipAlertKey, load } from '../shared/error-monitor.mjs';
 import { userTarget, subscribed, alertRecipients, alertText, validUsername, mediaEnabled } from './telegram-settings.mjs';
 import { mediaRequest, validMediaUrl } from '../instagram/story-media.mjs';
 import { validMediaDimensions } from '../shared/video-attributes.mjs';
 
+const protectedTask = task => task?.inflight || task?.uncertain;
 const object = v => v && typeof v === 'object' && !Array.isArray(v);
 const MAX_EPHEMERAL_CLIENT_FAILURES = 5;
 // Validate every album member at the event boundary; never forward arbitrary URLs.
@@ -81,28 +83,27 @@ export class PersonalDelivery {
     if (this.dirty) this.persist({ barrier: true });
   }
   persist({ barrier = true } = {}) {
-    if (!barrier) {
-      this.dirty = true;
-      return;
-    }
+    this.markDirty();
+    if (!barrier) return;
     if (this.backend) {
       this.backend.save(this.scope, this.state);
       this.dirty = false;
       return;
     }
     const content = JSON.stringify(this.state);
-    if (content !== this.persistedContent || !fs.existsSync(this.file)) {
-      atomic(this.file, this.state);
+    if (content !== this.persistedContent || !fs.existsSync(this.file) || !fs.existsSync(this.file + '.required')) {
+      // A failed directory sync may already have replaced the previous snapshot.
+      this.persistedContent = undefined;
+      persistDelivery(this.file, this.state);
       this.persistedContent = content;
     }
     this.dirty = false;
-    if (!fs.existsSync(this.file + '.required')) fs.writeFileSync(this.file + '.required', 'required', { flag: 'wx', mode: 0o600 });
   }
   key(id, sub, name, kind, mediaId) { return `${id}:${sub.generation}:${name}:${kind}:${mediaId}`; }
   enqueue(key, task) {
     if (this.hasSeen(key)) return;
     const old = this.state.pending[key];
-    if (old?.inflight || old?.uncertain) return;
+    if (protectedTask(old)) return;
     this.state.pending[key] = { ...task, at: old?.at ?? task.at ?? Date.now(), eligibilityAt: old?.eligibilityAt ?? task.eligibilityAt, failures: old?.failures || 0, retryAt: old?.retryAt || 0 };
   }
   ingest(event) {
@@ -158,7 +159,9 @@ export class PersonalDelivery {
         if (!sub || !mediaEnabled(s.users[id], event.at) || !pref.enabled || event.at < Math.max(sub.joinedAt, pref.since)) continue;
         const key = this.key(id, sub, name, event.kind, event.id);
         const receiptKeys=ids.map(mediaId=>this.key(id,sub,name,event.kind,mediaId));
-        const indexes=media.map((_,i)=>i).filter(i=>times[i]>=sub.joinedAt&&!this.hasSeen(receiptKeys[i])&&!Object.entries(this.state.pending).some(([pendingKey,task])=>pendingKey!==key&&pendingKey!==receiptKeys[i]&&task.receiptKeys?.includes(receiptKeys[i])));
+        // Replayed albums must not replace a protected single or split an uncertain group.
+        if (protectedTask(this.state.pending[key])) continue;
+        const indexes=media.map((_,i)=>i).filter(i=>!protectedTask(this.state.pending[receiptKeys[i]])&&times[i]>=sub.joinedAt&&!this.hasSeen(receiptKeys[i])&&!Object.entries(this.state.pending).some(([pendingKey,task])=>pendingKey!==key&&pendingKey!==receiptKeys[i]&&task.receiptKeys?.includes(receiptKeys[i])));
         if(!indexes.length)continue;
         const selected=indexes.map(i=>({...media[i]}));
         // If an older delivery already sent part of this post, do not repeat its caption.
@@ -257,7 +260,9 @@ export class PersonalDelivery {
           }, () => this.persist());
         } else if (task.type !== 'alert' || task.scope.kind !== 'recovery') {
           const body = albumMedia ? { ...task.body, media: albumMedia } : task.body;
-          await guarded.call(task.method, body, { beforeRequest: () => { task.inflight = true; this.persist(); } });
+          await guarded.call(task.method, body, {
+            beforeRequest: () => prepareDelivery(task, () => this.persist()),
+          });
         }
       }
       catch (error) {

@@ -1,10 +1,12 @@
 """Telegram-controlled TikTok recording using the imported recorder/API implementation."""
+from collections import OrderedDict
 from contextlib import closing
 import sqlite3
 import hashlib
 import errno
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import queue
@@ -17,6 +19,7 @@ import time
 import traceback
 from datetime import datetime
 from types import SimpleNamespace
+from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
 STATE = Path(os.getenv('IG_STATE_DIR', '/app/state')) / 'tiktok'
@@ -213,6 +216,48 @@ def cleanup_recording_start(job):
          notice_key=f"recording-start:{job['username']}:{job['at']}", notice_kind='recovery')
 
 
+_durations = OrderedDict()
+_duration_lock = threading.Lock()
+_probe_locks = WeakValueDictionary()
+
+
+def _media_identity(file):
+    info = file.stat()
+    if not os.access(file, os.R_OK):
+        raise PermissionError(errno.EACCES, 'TIKTOK_MEDIA_UNREADABLE')
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def video_duration(file):
+    key = _media_identity(file)
+    # Only callers probing the same inode version wait for one another.
+    # The weak entry expires when the last caller releases its reference.
+    with _duration_lock:
+        probe_lock = _probe_locks.setdefault(key, threading.Lock())
+    with probe_lock:
+        if _media_identity(file) != key:
+            raise RuntimeError('TIKTOK_MEDIA_CHANGED')
+        with _duration_lock:
+            if key in _durations:
+                _durations.move_to_end(key)
+                return _durations[key]
+        duration = float(subprocess.check_output(
+            ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+             '-of', 'csv=p=0', str(file)],
+            stderr=subprocess.DEVNULL, timeout=60,
+        ))
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError('TIKTOK_INVALID_DURATION')
+        if _media_identity(file) != key:
+            raise RuntimeError('TIKTOK_MEDIA_CHANGED')
+        if key[1]:
+            with _duration_lock:
+                _durations[key] = duration
+                if len(_durations) > 256:
+                    _durations.popitem(last=False)
+        return duration
+
+
 def finalize(job, limit=1_900_000_000):
     source = Path(job['source'])
     dest = Path(job['dest'])
@@ -228,7 +273,7 @@ def finalize(job, limit=1_900_000_000):
     if dest.stat().st_size <= limit:
         parts = [dest]
     else:
-        duration = float(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', str(dest)], stderr=subprocess.DEVNULL, timeout=60))
+        duration = video_duration(dest)
         seconds = max(1, int(duration * limit / dest.stat().st_size * 0.8))
         folder = dest.parent / (dest.stem + '_parts')
         folder.mkdir(exist_ok=True)

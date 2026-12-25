@@ -1,12 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { atomic, load } from '../shared/error-monitor.mjs';
+import { atomic, load, syncDirectory } from '../shared/error-monitor.mjs';
 
-export function syncDirectory(dir) {
-  const fd=fs.openSync(dir,'r');
-  try {fs.fsyncSync(fd);} finally {fs.closeSync(fd);}
-}
+export { syncDirectory };
 
 // Immutable payloads are committed before worker.json references them. Only the
 // small retry/recipient records stay in memory while a history queue is waiting.

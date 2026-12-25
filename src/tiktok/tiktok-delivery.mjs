@@ -31,6 +31,8 @@ export class TikTokDelivery extends XDelivery {
     this.probe = options.probe || videoAttributes;
     this.preview = options.preview || videoPreview;
     this.badEvents = new Map();
+    this.lastDrainByLane = {};
+    this.failedUntil = new Map();
   }
   async enrichVideo(item, index, files, { kind = 'video' } = {}) {
     const media = item.video || item.media;
@@ -100,21 +102,32 @@ export class TikTokDelivery extends XDelivery {
     fs.mkdirSync(dir, { recursive: true });
     let ok = true;
     let processed = 0;
+    let nextRetryAt = 0;
+    const noteRetryAt = ts => {
+      if (Number.isFinite(ts) && ts > 0 && (nextRetryAt === 0 || ts < nextRetryAt)) nextRetryAt = ts;
+    };
     let entries;
     if (dispatcher) {
       entries = dispatcher.entriesForLane(lane);
-      if (dispatcher.hasBackedOffBadEvents) ok = false;
+      if (dispatcher.hasBackedOffBadEvents) {
+        ok = false;
+        for (const retryAt of dispatcher.badEvents.values()) noteRetryAt(retryAt);
+      }
     } else {
       const names = fs.readdirSync(dir).filter(n => /^[a-f0-9]{64}\.json$/.test(n)).sort();
       const present = new Set(names);
       for (const key of this.badEvents.keys()) if (!present.has(key)) this.badEvents.delete(key);
       entries = names.map(name => ({ name, event: null }));
     }
-    for (const itemEntry of entries) {
+    const startedAt = Date.now();
+    for (const [name, until] of this.failedUntil) {
+      if (until <= startedAt) this.failedUntil.delete(name);
+    }
+    events: for (const itemEntry of entries) {
       const name = itemEntry.name;
       if (stopping()) break;
       const now = Date.now();
-      if (!dispatcher && now < (this.badEvents.get(name) || 0)) { ok = false; continue; }
+      if (!dispatcher && now < (this.badEvents.get(name) || 0)) { ok = false; noteRetryAt(this.badEvents.get(name)); continue; }
       let event;
       let parsedValid = false;
       try {
@@ -129,7 +142,8 @@ export class TikTokDelivery extends XDelivery {
         this.badEvents.delete(name);
         if (lane !== 'all' && classifyTikTokLane(event.kind) !== lane) continue;
       }
-      if (++processed > 100) break;
+      // Backed-off events must not consume capacity ahead of ready work.
+      let counted = false;
       event.recipients = noticeRecipients(this.state, event);
       const content = tikTokContentKinds.includes(event.kind);
       let items;
@@ -138,8 +152,13 @@ export class TikTokDelivery extends XDelivery {
         this.state.receipts[key] ||= { nextText: 0, nextGroup: 0, failures: 0 };
         const entry = this.state.receipts[key];
         if (entry.done) continue;
-        if (Date.now() < (entry.retryAt || 0)) { ok = false; continue; }
-        if (!this.eligible(event, recipient)) { entry.done = true; this.persist(); continue; }
+        if (Date.now() < (entry.retryAt || 0)) { ok = false; noteRetryAt(entry.retryAt); continue; }
+        const eligible = this.eligible(event, recipient);
+        const until = this.failedUntil.get(name);
+        if (eligible && until > Date.now()) { ok = false; noteRetryAt(until); continue; }
+        if (!counted && ++processed > 100) break events;
+        counted = true;
+        if (!eligible) { entry.done = true; this.persist(); continue; }
         if ((event.kind === 'notice' && typeof event.noticeKey === 'string') || event.kind === 'start') {
           try {
             const noticeScope = event.kind === 'start' ? `recording-start:${event.username}:${event.at}` : event.noticeKey;
@@ -156,14 +175,14 @@ export class TikTokDelivery extends XDelivery {
             entry.done = true; delete entry.retryAt; this.persist();
           } catch (error) {
             if (!/^TELEGRAM_/.test(error.message)) throw error;
-            entry.failures++; entry.retryAt = Date.now() + 30000; this.persist(); ok = false;
+            entry.failures++; entry.retryAt = Date.now() + 30000; this.persist(); noteRetryAt(entry.retryAt); ok = false;
           }
           continue;
         }
         if (entry.uncertain) {
           const result = await this.send(client, entry, 'sendMessage', { chat_id: recipient.userId, text: `TikTok @${event.username} 傳送結果不確定，避免重複上傳；${event.kind === 'video' ? '本機錄影保留' : '本機檔案保留'}。` }, [], 1, () => this.eligible(event, recipient));
           if (result === 'sent' || result === 'uncertain') { entry.done = true; this.persist(); }
-          else ok = false;
+          else { ok = false; noteRetryAt(entry.retryAt); }
           continue;
         }
         items ??= content ? tikTokContentPlan(event, this.root) : [null, ...event.files];
@@ -232,8 +251,12 @@ export class TikTokDelivery extends XDelivery {
           entry.nextGroup = i + 1; delete entry.documents; this.persist();
         }
         if (entry.nextGroup === items.length) { entry.done = true; this.persist(); }
+        if (!entry.done && entry.retryAt) noteRetryAt(entry.retryAt);
       }
       if (event.recipients.every(r => this.state.receipts[createHash('sha256').update(`${name}:${r.userId}:${r.generation}`).digest('hex')]?.done)) {
+        const until = this.failedUntil.get(name);
+        if (!counted && until > Date.now()) { ok = false; noteRetryAt(until); continue; }
+        if (!counted && ++processed > 100) break;
         if (event.kind !== 'start' && !event.noticeKey) {
           let manualUpdated = false;
           for (const recipient of event.recipients) {
@@ -249,14 +272,25 @@ export class TikTokDelivery extends XDelivery {
         }
         try { fs.unlinkSync(path.join(dir, name)); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
         this.badEvents.delete(name);
+        this.failedUntil.delete(name);
         dispatcher?.markRemoved(name);
       }
       } catch {
         ok = false;
-        if (!parsedValid) this.badEvents.set(name, Date.now() + 60000);
+        if (parsedValid) {
+          // Recheck eligibility even during local file failures so unsubscribing still cancels.
+          const retryAt = Date.now() + 15000;
+          this.failedUntil.set(name, retryAt);
+          noteRetryAt(retryAt);
+        } else {
+          const retryAt = Date.now() + 60000;
+          this.badEvents.set(name, retryAt);
+          noteRetryAt(retryAt);
+        }
         this.log('TIKTOK_DELIVERY_FAILED', { event: name, reason: 'TIKTOK_EVENT_OR_FILE_UNAVAILABLE' });
       }
     }
+    this.lastDrainByLane[lane] = { limited: processed > 100, nextRetryAt };
     return ok;
   }
 }

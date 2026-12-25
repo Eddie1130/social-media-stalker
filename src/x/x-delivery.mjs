@@ -1,10 +1,11 @@
+import { persistDelivery, prepareDelivery } from '../telegram/delivery-persistence.mjs';
 import { updateNotice, noticeRecipients, validateNotices } from '../telegram/telegram-notices.mjs';
 import { mediaEnabled } from '../telegram/telegram-settings.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
-import { atomic, load } from '../shared/error-monitor.mjs';
+import { load } from '../shared/error-monitor.mjs';
 import { albumPlan, ManualDelivery } from '../instagram/manual-delivery.mjs';
 import { videoAttributes, videoPreview } from '../shared/video-attributes.mjs';
 import { xFile } from './x-archive.mjs';
@@ -123,8 +124,7 @@ export class XDelivery {
   }
   persist() {
     if (this.backend) return this.backend.save(this.scope, this.state);
-    atomic(this.file, this.state);
-    if (!fs.existsSync(this.file + '.required')) fs.writeFileSync(this.file + '.required', 'required', { flag: 'wx', mode: 0o600 });
+    persistDelivery(this.file, this.state);
   }
   eligible(event, recipient) {
     const settings = this.settings();
@@ -165,7 +165,7 @@ export class XDelivery {
       const response = await client.call(method, body, { files, timeoutMs: this.uploadTimeoutMs || (files?.length ? client.baseUrl && client.baseUrl !== 'https://api.telegram.org' ? 3600000 : 180000 : undefined),
         beforeRequest: () => {
           if (!eligible()) throw Error('X_DELIVERY_CANCELLED');
-          entry.inflight = { at: Date.now() }; this.persist();
+          prepareDelivery(entry, () => this.persist(), { at: Date.now() });
         } });
       const receipts = Array.isArray(response) ? response : [response];
       if (receipts.length !== expectedCount || receipts.some(r => !Number.isSafeInteger(r?.message_id) || r.message_id < 1)) throw Error('X_DELIVERY_UNCERTAIN');
@@ -297,8 +297,17 @@ export class XDelivery {
     const directory = path.join(this.stateDir, 'x/events');
     let names;
     try { names = fs.readdirSync(directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name)); }
-    catch (error) { if (error.code === 'ENOENT') return true; throw error; }
-    let count = 0, ok = true;
+    catch (error) {
+      if (error.code === 'ENOENT') {
+        this.lastDrain = { limited: false, nextRetryAt: 0, manualCompleted: false };
+        return true;
+      }
+      throw error;
+    }
+    let count = 0, ok = true, nextRetryAt = 0, manualCompleted = false;
+    const noteRetryAt = ts => {
+      if (Number.isFinite(ts) && ts > 0 && (nextRetryAt === 0 || ts < nextRetryAt)) nextRetryAt = ts;
+    };
     const now = Date.now();
     const present = new Set(names);
     for (const cached of this.badEvents.keys()) {
@@ -307,7 +316,7 @@ export class XDelivery {
     const events = [];
     for (const name of names) {
       const retryBadAt = this.badEvents.get(name) || 0;
-      if (now < retryBadAt) { ok = false; continue; }
+      if (now < retryBadAt) { ok = false; noteRetryAt(retryBadAt); continue; }
       const file = path.join(directory, name);
       try {
         if (fs.lstatSync(file).isSymbolicLink() || fs.statSync(file).size > 4000000) throw Error('X_EVENT_INVALID');
@@ -317,7 +326,9 @@ export class XDelivery {
       } catch (error) {
         if (error?.code === 'ENOENT') continue;
         ok = false;
-        this.badEvents.set(name, now + 60000);
+        const retryAt = now + 60000;
+        this.badEvents.set(name, retryAt);
+        noteRetryAt(retryAt);
         this.log('X_EVENT_INVALID', { file: name, reason: safeReason(error) });
       }
     }
@@ -332,9 +343,11 @@ export class XDelivery {
           this.state.receipts[key] ||= { nextText: 0, nextGroup: 0, failures: 0 };
           const entry = this.state.receipts[key];
           if (entry.done) continue;
-          if (Date.now() < (entry.retryAt || 0)) { ok = false; continue; }
+          if (Date.now() < (entry.retryAt || 0)) { ok = false; noteRetryAt(entry.retryAt); continue; }
           count++;
           ok = await this.deliver(client, event, recipient, entry, stopping) && ok;
+          if (entry.done && event.manual) manualCompleted = true;
+          if (!entry.done && entry.retryAt) noteRetryAt(entry.retryAt);
         }
         if (event.type === 'notice' && event.noticeKey && recipients.every(recipient =>
           this.state.receipts[createHash('sha256').update(`${event.id}:${recipient.userId}`).digest('hex')]?.done)) {
@@ -342,9 +355,13 @@ export class XDelivery {
         }
       } catch (error) {
         ok = false;
+        const retryAt = Date.now() + 15000;
+        this.badEvents.set(name, retryAt);
+        noteRetryAt(retryAt);
         this.log('X_DELIVERY_FAILED', { file: name, reason: safeReason(error) });
       }
     }
+    this.lastDrain = { limited: count >= limit, nextRetryAt, manualCompleted };
     return ok;
   }
 }

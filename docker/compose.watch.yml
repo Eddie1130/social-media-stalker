@@ -21,7 +21,6 @@ services:
       - /data/profile/ShaderCache:size=8m,mode=700
       - /data/profile/GrShaderCache:size=8m,mode=700
       - /data/profile/GraphiteDawnCache:size=8m,mode=700
-      - /data/profile/segmentation_platform:size=8m,mode=700
       - /data/profile/Default/Site Characteristics Database:size=8m,mode=700
       - /data/profile/Default/Sessions:size=8m,mode=700
       - /data/profile/Default/Sessions_Encrypted:size=8m,mode=700
@@ -33,6 +32,8 @@ services:
       TZ: Asia/Hong_Kong
       IG_TELEGRAM_CONTROL: ${IG_TELEGRAM_CONTROL:-1}
       TELEGRAM_DISPATCHER: ${TELEGRAM_DISPATCHER:-lanes}
+      TELEGRAM_EVENT_WATCH: ${TELEGRAM_EVENT_WATCH:-1}
+      TELEGRAM_RECONCILE_INTERVAL_MS: ${TELEGRAM_RECONCILE_INTERVAL_MS:-30000}
       IG_TARGET_USERNAMES: ${IG_TARGET_USERNAMES:-}
       IG_TARGET_USERNAME: ${IG_TARGET_USERNAME:-}
       IG_TARGET_USER_ID: ${IG_TARGET_USER_ID:-}
@@ -93,6 +94,8 @@ services:
       IG_TELEGRAM_CONTROL: ${IG_TELEGRAM_CONTROL:-1}
       STATE_BACKEND_DELIVERY: ${STATE_BACKEND_DELIVERY:-json}
       TELEGRAM_DISPATCHER: ${TELEGRAM_DISPATCHER:-lanes}
+      TELEGRAM_EVENT_WATCH: ${TELEGRAM_EVENT_WATCH:-1}
+      TELEGRAM_RECONCILE_INTERVAL_MS: ${TELEGRAM_RECONCILE_INTERVAL_MS:-30000}
       IG_TARGET_USERNAMES: ${IG_TARGET_USERNAMES:-}
       IG_TARGET_USERNAME: ${IG_TARGET_USERNAME:-}
       IG_TARGET_USER_ID: ${IG_TARGET_USER_ID:-}

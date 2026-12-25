@@ -55,6 +55,8 @@ flowchart LR
 | `TELEGRAM_ALLOWED_USER_IDS` | 其他核准使用者的數字 ID（逗號分隔）；修改後須重建 `stalker-telegram` |
 | `IG_TELEGRAM_CONTROL` | 位於 `.env`，Compose 預設 `1`。設為 `0` 會切回舊版單一目的地模式，此時 X 與 TikTok 控制停用，且選單設定不會回寫 `.env` |
 | `TELEGRAM_DISPATCHER` | 位於 `.env`，Compose 預設 `lanes`（四條 TikTok lane 各自掃描）。設為 `unified` 啟用單次掃描＋`(size, mtimeMs)` 快取的統一事件分派器（Epic #24 T12） |
+| `TELEGRAM_EVENT_WATCH` | 位於 `.env`，Compose 預設 `1`（使用 `fs.watch` 作為 IG／X／manual／TikTok 事件目錄喚醒訊號並搭配定期全量對帳，watch 失敗自動降級純輪詢；Epic #24 T13）。設為 `0` 可立即回滾為每秒純輪詢 |
+| `TELEGRAM_RECONCILE_INTERVAL_MS` | 位於 `.env`，Compose 預設 `30000`（單位 ms，允許範圍 `1000`～`300000`），決定 `fs.watch` 正常運作時的定期全量對帳間隔 |
 
 ### 多使用者與通知開關行為
 

@@ -432,3 +432,31 @@ test('X upload does not leak Instagram manualCaption when captionMode is false',
   assert.equal(f.calls[0].method, 'sendPhoto');
   assert.equal(f.calls[0].body.caption, undefined);
 });
+
+test('X retries broker preparation failure after receipt rename without uncertain quarantine', async t => {
+  const f = fixture(t);
+  f.event.recipients.length = 1;
+  f.publish();
+  const d = f.delivery(), sync = fs.fsyncSync;
+  let injected = false;
+  t.mock.method(fs, 'fsyncSync', fd => {
+    if (!injected && fs.fstatSync(fd).isDirectory() &&
+        Object.values(JSON.parse(fs.readFileSync(d.file)).receipts)[0]?.inflight) {
+      injected = true;
+      throw Error('SYNC_FAILED');
+    }
+    sync(fd);
+  });
+  await d.drain({ async call(method, body, opts) {
+    try { opts.beforeRequest(); }
+    catch { throw Error('TELEGRAM_BROKER_REQUEST_INVALID'); }
+    return f.client.call(method, body);
+  } });
+  assert.ok(injected);
+  assert.equal(f.calls.length, 0);
+  const resumed = f.delivery(), [entry] = Object.values(resumed.state.receipts);
+  assert.ok(!entry.uncertain && entry.retryAt > 0);
+  entry.retryAt = 0;
+  await resumed.drain(f.client);
+  assert.equal(f.calls.length, 1);
+});
