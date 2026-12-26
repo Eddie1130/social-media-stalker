@@ -56,6 +56,7 @@ flowchart LR
 | [Chromium 記憶體、洩漏與磁碟快取剖析報告（T14 / #41）](performance/chromium-profile.md) | `tiktok-catalog` 與 `ig-watch` 子程序 PSS／CPU 實測拆解、CDP／匿名 context 洩漏稽核、快取移出 HDD 規劃與可回收量估計 |
 | [NAS 效能分階段量測與回滾手冊（#46）](performance/rollout-runbook.md) | T19 分階段 24h／72h 部署順序、#45 壓測與故障注入結果、零重複／零遺失對帳、停損條件與開關／映像／SQLite→JSON 回滾程序（待實測） |
 | [Issue #24 最終效能對照報告範本（#47）](performance/report-issue-24.md) | T20 四層分開效能對照（Algorithm／Worker／End-to-end／Whole-system）、未達標項與不可壓縮成本報告範本（待實測填入） |
+| [瀏覽器效能彙總工具（#53、#60）](../scripts/analyze-browserless.py) | `python3 scripts/analyze-browserless.py --docker {容器樣本} --pss {程序樣本}` 分開讀取兩個 JSONL 時間窗。可只指定一項，檔名使用 `-` 時從標準輸入讀取。 |
 
 ## 歷史變更歸檔
 
