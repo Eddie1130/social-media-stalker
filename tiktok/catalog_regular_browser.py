@@ -380,11 +380,14 @@ class RegularBrowserTransport(BrowserTransport):
     def memory_rss_mb(self, proc_root=Path("/proc")):
         return self._memory_mb(proc_root, "status", b"VmRSS:")
 
+    def pss_cooling_down(self, now):
+        return now < getattr(self, "_next_pss_at", 0)
+
     def memory_pss_mb(self, proc_root=Path("/proc")):
         # Full smaps on older kernels is expensive. Never cache a positive
         # decision across queries or fall back to double-counted RSS.
         now = time.monotonic()
-        if now < getattr(self, "_next_pss_at", 0):
+        if self.pss_cooling_down(now):
             return None
         self._next_pss_at = now + PSS_INTERVAL_SECONDS
         return self._memory_mb(proc_root, "smaps_rollup", b"Pss:")

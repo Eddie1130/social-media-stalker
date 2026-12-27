@@ -45,3 +45,11 @@
 - `supervisor` 的 starts、startFailures、timeouts、disconnects、invalidSnapshots 屬於 Python 子程序與 IPC，不能再加到 Chromium 啟動數。子程序更換後，父程序保留先前已收到的累計值。
 - `navigation.goto_attempts` 與 `goto_successes` 分別代表導覽呼叫與正常返回，後者可能含錯誤 HTTP 狀態。以各串流 lastSuccess 核對內容擷取。
 - `queries` 依工作類型統計 count、errors、pageReuses、elapsedMs、pythonCpuMs。每個工作包含內部重試，CPU 只計 Python 子程序。需搭配程序 PSS、整體容器 CPU 與真實請求量判讀。
+
+正常停機時健康檔只保留時間與停止狀態，因此也可能缺少最後的關閉計數。以停止前的最後有效快照為準。
+
+## 閒置開銷（#62）
+
+閒置檢查先處理閒置釋放和最長生命週期。只有瀏覽器明確回報尚在 PSS 冷卻期時，才略過該次閒置 RSS 掃描。原本的查詢前檢查及 PSS 確認仍保留。合成測試中，冷啟動後每秒檢查一次、RSS 偏高且第一次 PSS 未達門檻時，前 60 次閒置檢查只需掃一次 RSS。第 60 秒再次確認 PSS，達到門檻仍正常回收。
+
+`TIKTOK_CATALOG_FREEZE_IDLE` 只控制目前頁面的腳本暫停及恢復，沒有釋放 Chromium 記憶體。離線計時器測試不能推估真站的 CPU 節省，不應與記憶體掃描調整同時試行。

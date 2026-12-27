@@ -492,7 +492,10 @@ class SessionProvider:
         if self.max_age and self.opened_at is not None and now - self.opened_at >= self.max_age:
             self.close("age")
             return
-        if self._exceeds_rss_limit():
+        # An idle RSS scan cannot trigger recycling until PSS is available.
+        cooling_down = getattr(self.browser, "pss_cooling_down", None)
+        skip_rss = callable(cooling_down) and cooling_down(now) is True
+        if not skip_rss and self._exceeds_rss_limit():
             self.close("memory")
             record("browser_restart", 1, {"platform": "tt", "reason": "memory"})
             return
