@@ -14,12 +14,19 @@ from contextlib import suppress
 
 from catalog_browser import BrowserTransport
 from catalog_profile import ProfileLease
-from catalog_relationship_trace import is_relationship_trace
 
 POST_LIST_HEADER = "x-local-catalog-post"
 RELATIONSHIP_HYDRATION_MS = 7000
 RELATIONSHIP_SCROLL_PAUSE_MS = 1200
 PSS_INTERVAL_SECONDS = 30
+
+# One sequential browser worker owns these counters. Keep them across browser
+# replacements, including launches that fail before a transport is returned.
+_navigation_counts = {"chrome_spawns": 0, "goto_attempts": 0, "goto_successes": 0}
+
+
+def nav_snapshot():
+    return _navigation_counts.copy()
 
 
 class RegularBrowserTransport(BrowserTransport):
@@ -132,6 +139,7 @@ class RegularBrowserTransport(BrowserTransport):
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        _navigation_counts["chrome_spawns"] += 1
         self.wait_for_cdp()
         links = self.lease.chromium_links(self.chrome, socket.gethostname())
         if links:
@@ -296,9 +304,12 @@ class RegularBrowserTransport(BrowserTransport):
 
     def navigate(self, name):
         self.profile_url = f"https://www.tiktok.com/@{name}"
+        _navigation_counts["goto_attempts"] += 1
         self.navigation = self.page.goto(
             self.profile_url, wait_until="domcontentloaded", timeout=120000
         )
+        # A completed goto is not evidence of a successful HTTP or catalog read.
+        _navigation_counts["goto_successes"] += 1
         self.page.wait_for_timeout(2000)
         trace = self._trace()
         if trace is not None:

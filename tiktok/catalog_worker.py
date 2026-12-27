@@ -173,6 +173,14 @@ class SessionProvider:
     """Reuse one browser across types/targets rather than creating a new identity per page."""
 
     def __init__(self):
+        from catalog_regular_browser import nav_snapshot
+
+        # One SessionProvider owns the worker process. Measure constructor
+        # completion separately from Chromium spawning before a failed startup.
+        self._nav_start = nav_snapshot()
+        self._launches = self._launch_failures = self._close_failures = 0
+        self._closes = {}
+        self._queries = {}
         self.policy = FetchPolicy.from_env()
         self.browser = None
         self.name = None
@@ -194,6 +202,30 @@ class SessionProvider:
         if self.max_rss_mb != 0 and not 256 <= self.max_rss_mb <= 4096:
             raise ValueError("TIKTOK_INVALID_BROWSER_MAX_RSS_MB")
 
+    def lifecycle_snapshot(self):
+        """Bounded worker-lifetime counters. CPU excludes Chromium and the driver."""
+        from catalog_regular_browser import nav_snapshot
+
+        return {
+            "launches": self._launches,
+            "launchFailures": self._launch_failures,
+            "closeFailures": self._close_failures,
+            "closes": self._closes.copy(),
+            "navigation": {
+                key: value - self._nav_start[key] for key, value in nav_snapshot().items()
+            },
+            "queries": {
+                kind: {
+                    "count": counts["count"],
+                    "errors": counts["errors"],
+                    "elapsedMs": counts["elapsedNs"] // 1_000_000,
+                    "pythonCpuMs": counts["cpuNs"] // 1_000_000,
+                    "pageReuses": counts["pageReuses"],
+                }
+                for kind, counts in self._queries.items()
+            },
+        }
+
     def _exceeds_rss_limit(self):
         if not self.browser or not self.max_rss_mb:
             return False
@@ -209,7 +241,13 @@ class SessionProvider:
         return isinstance(pss_mb, (int, float)) and pss_mb >= self.max_rss_mb
 
     def __call__(self, name, kind, cursor="0", item_id=None):
-        started = time.perf_counter()
+        if kind not in KINDS and kind not in ("followers", "following"):
+            raise ValueError("TIKTOK_QUERY_INVALID")
+        counts = self._queries.setdefault(kind, {
+            "count": 0, "errors": 0, "elapsedNs": 0, "cpuNs": 0, "pageReuses": 0,
+        })
+        started = time.perf_counter_ns()
+        cpu_started = time.process_time_ns()
         scheduled_post = kind == "post" and item_id is None
         single_attempt = scheduled_post and (POST_POLL_TEST_INTERVAL > 0 or POST_REQUEST_GAP_MS > 0)
         try:
@@ -232,8 +270,16 @@ class SessionProvider:
                         raise
                     if failure.category == "empty_response":
                         time.sleep(random.uniform(1, 3))
+        except Exception:
+            counts["errors"] += 1
+            raise
         finally:
-            record("browser_query", (time.perf_counter()-started)*1000, {"platform":"tt","kind":kind})
+            # Account once per scheduler job, including any internal retries.
+            elapsed = time.perf_counter_ns() - started
+            counts["count"] += 1
+            counts["elapsedNs"] += elapsed
+            counts["cpuNs"] += time.process_time_ns() - cpu_started
+            record("browser_query", elapsed / 1_000_000, {"platform": "tt", "kind": kind})
 
     def _candidate(self, name, kind, cursor, item_id):
         from catalog_provider import fetch_page
@@ -271,14 +317,14 @@ class SessionProvider:
                     self.manual_required = True
                 if self.browser and self.browser.anonymous is anonymous_identity:
                     with suppress(Exception):
-                        self.close()
+                        self.close("challenge")
             elif failure.category == "transport":
                 self.recover(failure)
             raise
 
     def recover(self, failure=None):
         try:
-            self.close()
+            self.close("transport" if failure else "park")
         except Exception:
             # The browser subprocess owner will reap the entire process group.
             pass
@@ -304,13 +350,13 @@ class SessionProvider:
         fresh_mode = relationship and os.getenv("TIKTOK_RELATIONSHIP_FRESH_BROWSER", "0") == "1"
         try:
             if fresh_mode and self.browser is not None:
-                self.close()
+                self.close("fresh")
             if self.browser is not None:
                 now_mono = time.monotonic()
                 if self.max_age and self.opened_at is not None and now_mono - self.opened_at >= self.max_age:
-                    self.close()
+                    self.close("age")
                 elif self._exceeds_rss_limit():
-                    self.close()
+                    self.close("memory")
                     record("browser_restart", 1, {"platform": "tt", "reason": "memory"})
             if self.browser is None:
                 extra = {"allow_relationship_assets": True} if relationship else {}
@@ -318,10 +364,15 @@ class SessionProvider:
                     extra["relationship_trace"] = RelationshipTrace(
                         fresh_browser=True, browser_age_s=0, scan_index=1
                     )
-                self.browser = RegularBrowserTransport(
-                    name, session_cookies, anonymous=anonymous, allow_post_list=allow_post_list,
-                    **extra,
-                )
+                try:
+                    self.browser = RegularBrowserTransport(
+                        name, session_cookies, anonymous=anonymous, allow_post_list=allow_post_list,
+                        **extra,
+                    )
+                except Exception:
+                    self._launch_failures += 1
+                    raise
+                self._launches += 1
                 if attempt is not None:
                     attempt.check_identity(self.browser.anonymous)
                 if relationship:
@@ -352,7 +403,7 @@ class SessionProvider:
                     # Discard even a live, partially guarded page. Cleanup must
                     # not mask the original failure before __call__ accounts for it.
                     with suppress(Exception):
-                        self.close()
+                        self.close("transport" if _browser_closed(error) else "identity")
                     if _browser_closed(error) and classify_failure(error).category in ("transport", "parse_contract"):
                         raise RuntimeError("TIKTOK_BROWSER_TRANSPORT_FAILED") from None
                     raise
@@ -373,6 +424,8 @@ class SessionProvider:
                     self.name = None
                     self.browser.navigate(name)
                     self.name = name
+                elif kind in self._queries:
+                    self._queries[kind]["pageReuses"] += 1
             request = {
                 "username": name,
                 "kind": kind,
@@ -388,10 +441,10 @@ class SessionProvider:
         except Exception as error:
             if str(error) == "TIKTOK_FETCH_IDENTITY_INVALID":
                 with suppress(Exception):
-                    self.close()
+                    self.close("identity")
             elif attempt is not None and str(error) in CHALLENGES:
                 with suppress(Exception):
-                    self.close()
+                    self.close("challenge")
             elif str(error) == "TIKTOK_CAPTCHA_REQUIRED":
                 self.manual_required = True
             elif self.browser:
@@ -402,7 +455,7 @@ class SessionProvider:
                     broken = True
                 if broken:
                     try:
-                        self.close()
+                        self.close("transport")
                     finally:
                         self.browser = self.name = None
                     raise RuntimeError("TIKTOK_BROWSER_TRANSPORT_FAILED") from None
@@ -410,7 +463,7 @@ class SessionProvider:
         finally:
             if self.browser:
                 if self.manual_required:
-                    self.close()
+                    self.close("challenge")
                 else:
                     try:
                         self.browser.allow_relationship_assets = False
@@ -422,7 +475,7 @@ class SessionProvider:
                             self.browser.pause()
                         self.last_activity_at = time.monotonic()
                     except Exception:
-                        self.close()
+                        self.close("transport")
                         raise RuntimeError("TIKTOK_BROWSER_TRANSPORT_FAILED") from None
 
     def idle(self):
@@ -434,13 +487,13 @@ class SessionProvider:
             and self.last_activity_at is not None
             and now - self.last_activity_at >= self.idle_release_seconds
         ):
-            self.close()
+            self.close("idle")
             return
         if self.max_age and self.opened_at is not None and now - self.opened_at >= self.max_age:
-            self.close()
+            self.close("age")
             return
         if self._exceeds_rss_limit():
-            self.close()
+            self.close("memory")
             record("browser_restart", 1, {"platform": "tt", "reason": "memory"})
             return
         if self.name is not None and (
@@ -452,10 +505,17 @@ class SessionProvider:
             except Exception:
                 self.recover()
 
-    def close(self):
+    def close(self, reason="shutdown"):
         try:
             if self.browser:
+                if reason not in ("idle", "age", "memory", "transport", "challenge",
+                                  "fresh", "shutdown", "identity", "park"):
+                    reason = "other"
+                self._closes[reason] = self._closes.get(reason, 0) + 1
                 self.browser.close()
+        except Exception:
+            self._close_failures += 1
+            raise
         finally:
             self.browser = None
             self.name = self.opened_at = self.last_activity_at = None
@@ -1470,7 +1530,9 @@ class Catalog:
             for value in kinds.values():
                 if value.get("unresolved") and value.get("phase"):
                     value["phase"] += f"（{value['unresolved']} 筆待補查）"
+        lifecycle = getattr(self.fetcher, "browser_lifecycle", None)
         self.health_snapshot = {
+            **({"browserLifecycle": lifecycle} if isinstance(lifecycle, dict) else {}),
             "targets": targets,
             "officialCounts": {name: json.loads(data) for name, data in self.db.execute(
                 "SELECT name,data FROM official_counts"

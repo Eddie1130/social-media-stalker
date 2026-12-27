@@ -11,6 +11,24 @@ SPEC.loader.exec_module(MOD)
 
 
 class CollectNasPerformanceTest(unittest.TestCase):
+    def test_only_trusted_numeric_lifecycle_counters_leave_health(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            health = root / 'state/tiktok/catalog/health.json'
+            health.parent.mkdir(parents=True)
+            counters = {'launches': 7, 'closes': {'memory': 5},
+                        'queries': {'story': {'count': 23, 'pageReuses': 4}},
+                        'supervisor': {'timeouts': 1}}
+            for value in (counters, {'closes': {'private_name': 1}}, {'launches': 'private_name'}):
+                health.write_text(json.dumps({'pending': 3, 'browserLifecycle': value}))
+                result = MOD.collect(root)['services']['tt']
+                self.assertEqual(result['pending'], 3)
+                if value is counters:
+                    self.assertEqual(result['browserLifecycle'], counters)
+                else:
+                    self.assertTrue(result['browserLifecycleInvalid'])
+                    self.assertNotIn('private_name', json.dumps(result))
+
     def test_collect_anonymizes_targets_and_summarizes_x_and_tt(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

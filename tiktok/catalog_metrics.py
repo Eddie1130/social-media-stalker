@@ -39,3 +39,77 @@ class PerformanceMetrics:
 metrics=PerformanceMetrics()
 record=metrics.record
 snapshot=metrics.snapshot
+
+
+_MAX_COUNTER = 2**53 - 1
+_LIFECYCLE_FIELDS = {
+    "launches": None, "launchFailures": None, "closeFailures": None,
+    "closes": dict.fromkeys(("idle", "age", "memory", "transport", "challenge",
+                             "fresh", "shutdown", "identity", "park", "other")),
+    "navigation": dict.fromkeys(("chrome_spawns", "goto_attempts", "goto_successes")),
+    "queries": {
+        kind: dict.fromkeys(("count", "errors", "elapsedMs", "pythonCpuMs", "pageReuses"))
+        for kind in DIMENSIONS["kind"]
+    },
+    "supervisor": dict.fromkeys(("starts", "startFailures", "timeouts", "disconnects",
+                                 "invalidSnapshots")),
+}
+
+
+def validated_browser_lifecycle(data):
+    """Copy only anonymous, bounded counters. Shared by IPC and the NAS sampler."""
+    def checked(value, schema):
+        if schema is None:
+            if type(value) is int and 0 <= value <= _MAX_COUNTER:
+                return value
+        elif isinstance(value, dict) and value.keys() <= schema.keys():
+            return {key: checked(item, schema[key]) for key, item in value.items()}
+        raise ValueError("TIKTOK_INVALID_BROWSER_LIFECYCLE")
+
+    return checked(data, _LIFECYCLE_FIELDS)
+
+
+def _add_snapshot(base, current, previous):
+    """Reject regressions inside one epoch and never change published dictionaries."""
+    if not isinstance(current, dict):
+        if current < previous or base + current > _MAX_COUNTER:
+            raise ValueError("TIKTOK_INVALID_BROWSER_LIFECYCLE")
+        return base + current
+    if not previous.keys() <= current.keys():
+        raise ValueError("TIKTOK_INVALID_BROWSER_LIFECYCLE")
+    result = base.copy()
+    for key, value in current.items():
+        empty = {} if isinstance(value, dict) else 0
+        result[key] = _add_snapshot(base.get(key, empty), value, previous.get(key, empty))
+    return result
+
+
+class BrowserLifecycle:
+    """Accumulate absolute child snapshots once per worker epoch."""
+    def __init__(self):
+        self._supervisor = dict.fromkeys(_LIFECYCLE_FIELDS["supervisor"], 0)
+        self._total = {}
+        self._base = {}
+        self._previous = {}
+
+    def increment(self, key):
+        self._supervisor[key] += 1
+
+    def new_epoch(self):
+        self.increment("starts")
+        self._base = self._total
+        self._previous = {}
+
+    def observe(self, data):
+        try:
+            current = validated_browser_lifecycle(data)
+            if "supervisor" in current:
+                raise ValueError("TIKTOK_INVALID_BROWSER_LIFECYCLE")
+            self._total = _add_snapshot(self._base, current, self._previous)
+            self._previous = current
+        except ValueError:
+            # Telemetry must never discard an otherwise valid query or its error.
+            self.increment("invalidSnapshots")
+
+    def snapshot(self):
+        return validated_browser_lifecycle({**self._total, "supervisor": self._supervisor})

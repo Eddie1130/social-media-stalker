@@ -35,3 +35,13 @@
 2. 真實試行必須沿用既有登入授權及平台請求間隔，不能與同一排程重複輪詢。記錄版本、時間窗、工作量、缺樣、請求頻率、回退分母及成功時間。使用[彙總工具](../../scripts/analyze-browserless.py)分開比較容器資源與 PSS，並對照[部署及回滾手冊](rollout-runbook.md)。
 3. 每類至少穩定觀察 72 小時，登入路徑另需 2–4 週觀察。未經證實者維持 browser。核對資料與媒體完全一致、無錯誤游標、關係誤報、重複通知及唯讀違規。回退率以回退作業除以 auto 作業計算，須低於 5%，無樣本不能判定通過。
 4. 發現異常就停止該試行，將該類設定還原 browser，在隔離環境重建相應試行程序。保留狀態、收據與鎖，檢查 lastSuccess 恢復、佇列持續前進及無重複配送。驗證前不合併 main 或替換 NAS 正式服務。
+
+## 如何判讀 TikTok 瀏覽器重啟（#61）
+
+在相同主程序的兩筆健康樣本間計算 `browserLifecycle` 各欄差值。主程序重啟時須另開窗口，不能直接扣除前一筆。新欄位也會出現在 NAS 採樣的 `services.tt.browserLifecycle`。舊版缺欄位代表未知。若出現 `browserLifecycleInvalid`，捨棄該筆生命週期數值，保留其他健康指標。
+
+- `navigation.chrome_spawns` 計算成功建立的 Chromium 程序，`launches` 計算完成初始化的傳輸層。另看 `launchFailures`。一次啟動失敗仍可能已建立 Chromium。
+- `closes` 按閒置、年齡、記憶體、傳輸、身分切換及其他原因記錄關閉嘗試。另看 `closeFailures`。被強制終止的程序可能來不及送出最後一筆。
+- `supervisor` 的 starts、startFailures、timeouts、disconnects、invalidSnapshots 屬於 Python 子程序與 IPC，不能再加到 Chromium 啟動數。子程序更換後，父程序保留先前已收到的累計值。
+- `navigation.goto_attempts` 與 `goto_successes` 分別代表導覽呼叫與正常返回，後者可能含錯誤 HTTP 狀態。以各串流 lastSuccess 核對內容擷取。
+- `queries` 依工作類型統計 count、errors、pageReuses、elapsedMs、pythonCpuMs。每個工作包含內部重試，CPU 只計 Python 子程序。需搭配程序 PSS、整體容器 CPU 與真實請求量判讀。

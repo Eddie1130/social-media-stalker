@@ -5,11 +5,24 @@ Never calls Telegram, never writes service state, never reads credentials,
 and never emits real target usernames (only anonymized aggregate counts).
 """
 import argparse
+import importlib.util
+from functools import lru_cache
 import json
 import os
 import pathlib
 import subprocess
 import time
+
+
+@lru_cache(maxsize=1)
+def _lifecycle_validator():
+    # The sampler may also run standalone. Only load code relative to this
+    # script, never from the user-supplied data root.
+    path = pathlib.Path(__file__).resolve().parents[1] / 'tiktok/catalog_metrics.py'
+    spec = importlib.util.spec_from_file_location('nas_catalog_metrics', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.validated_browser_lifecycle
 
 
 def _read_mem_swap(proc=pathlib.Path('/proc')):
@@ -132,6 +145,11 @@ def collect(root, *, include_docker=False, include_system=False, proc=pathlib.Pa
                 if k in h
             }
             s['ageMs'] = now_ms - h.get('at', 0)
+            if name == 'tt' and 'browserLifecycle' in h:
+                try:
+                    s['browserLifecycle'] = _lifecycle_validator()(h['browserLifecycle'])
+                except (ValueError, OSError, AttributeError, ImportError):
+                    s['browserLifecycleInvalid'] = True
             if name == 'tt' and isinstance(h.get('targets'), dict):
                 s['streams'] = [
                     {

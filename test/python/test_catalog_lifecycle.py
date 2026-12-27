@@ -8,9 +8,97 @@ import tempfile
 import time
 import threading
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tiktok'))
 from catalog_query import BrowserWorker
+from catalog_worker import SessionProvider
+
+
+class SessionCountersTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {
+            "TIKTOK_CATALOG_BROWSER": "1",
+            "TIKTOK_CATALOG_BROWSER_MAX_RSS_MB": "768",
+            "TIKTOK_CATALOG_BROWSER_MAX_AGE_SECONDS": "3600",
+            "CHROMIUM_IDLE_RELEASE_SECONDS": "180",
+            "TIKTOK_RELATIONSHIP_FRESH_BROWSER": "1",
+        }))
+        self.enterContext(patch("catalog_worker.cookies", return_value={}))
+        self.launch = self.enterContext(patch("catalog_regular_browser.RegularBrowserTransport"))
+        self.browser = self.launch.return_value
+        self.browser.select_anonymous.return_value = False
+        self.browser.page.is_closed.return_value = False
+        self.fetch = self.enterContext(patch("catalog_provider.fetch_page", return_value={}))
+        self.session = SessionProvider()
+
+    def test_warm_page_reuse_and_times_are_bounded_per_kind(self):
+        with patch("catalog_worker.time.perf_counter_ns", side_effect=[0, 1_200_000, 2_000_000, 3_800_000]), patch(
+            "catalog_worker.time.process_time_ns", side_effect=[0, 500_000, 900_000, 1_400_000]
+        ):
+            self.session("alice", "story")
+            self.session("alice", "story")
+        snapshot = self.session.lifecycle_snapshot()
+        self.assertEqual(snapshot["queries"]["story"], {
+            "count": 2, "errors": 0, "elapsedMs": 3, "pythonCpuMs": 1, "pageReuses": 1,
+        })
+        snapshot["queries"]["story"]["count"] = 99
+        self.session("alice", "profile")
+        self.session("bob", "story")
+        self.session.close()
+        self.session.close()
+        current = self.session.lifecycle_snapshot()
+        self.assertEqual(current["queries"]["story"]["count"], 3)
+        self.assertEqual(current["queries"]["story"]["pageReuses"], 1)
+        self.assertEqual(current["queries"]["profile"]["pageReuses"], 0)
+        self.assertEqual(current["closes"], {"shutdown": 1})
+        self.assertEqual(current["launches"], 1)
+        self.assertNotIn("alice", repr(current))
+
+    def test_failed_launch_and_broken_page_do_not_invent_restarts(self):
+        self.launch.side_effect = [RuntimeError("TIKTOK_BROWSER_START_FAILED"), self.browser]
+        with self.assertRaisesRegex(RuntimeError, "START_FAILED"):
+            self.session("alice", "post")
+        self.browser.page.is_closed.return_value = True
+        self.fetch.side_effect = RuntimeError("private")
+        with self.assertRaisesRegex(RuntimeError, "TRANSPORT_FAILED"):
+            self.session("alice", "post")
+        snapshot = self.session.lifecycle_snapshot()
+        self.assertEqual((snapshot["launchFailures"], snapshot["launches"]), (1, 1))
+        self.assertEqual(snapshot["closes"], {"transport": 1})
+        self.assertEqual(snapshot["queries"]["post"]["errors"], 2)
+        self.assertNotIn("private", repr(snapshot))
+
+    def test_idle_age_and_confirmed_pressure_count_only_real_closes(self):
+        self.session("alice", "story")
+        self.session.last_activity_at -= 180
+        self.session.idle()
+        self.session.idle()
+        self.session("alice", "story")
+        self.session.opened_at -= 3600
+        self.session("alice", "story")
+        self.browser.memory_rss_mb.return_value = 900
+        self.browser.memory_pss_mb.side_effect = [None, 800]
+        self.session.idle()
+        self.session.idle()
+        self.assertEqual(self.session.lifecycle_snapshot()["closes"], {"idle": 1, "age": 1, "memory": 1})
+        self.assertEqual(self.browser.close.call_count, 3)
+
+    def test_relationship_refresh_and_challenge_are_separate(self):
+        self.session("alice", "story")
+        self.fetch.return_value = {"diagnostics": {"reason": "captcha_required"}}
+        self.session("alice", "followers")
+        self.assertEqual(self.session.lifecycle_snapshot()["closes"], {"fresh": 1, "challenge": 1})
+
+    def test_failed_cleanup_has_a_reason_and_retains_no_error_text(self):
+        self.session("alice", "story")
+        self.browser.close.side_effect = RuntimeError("private")
+        with self.assertRaises(RuntimeError):
+            self.session.close("unexpected private reason")
+        snapshot = self.session.lifecycle_snapshot()
+        self.assertEqual(snapshot["closeFailures"], 1)
+        self.assertEqual(snapshot["closes"], {"other": 1})
+        self.assertNotIn("private", repr(snapshot))
 
 
 class LifecycleTests(unittest.TestCase):
