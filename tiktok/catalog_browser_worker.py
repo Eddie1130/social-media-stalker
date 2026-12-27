@@ -21,6 +21,9 @@ def serve(reader,writer,session,idle_seconds=1):
                 retry=getattr(error,'retry_after',None)
                 if isinstance(retry,(int,float)) and 0<retry<=604800:row['retryAfter']=retry
             row['manualRequired']=session.manual_required
+            row['anonymousManualRequired']=getattr(session, 'anonymous_manual_required', False) is True
+            if hasattr(session, 'policy'):
+                row['fetchCounters'] = session.policy.snapshot()
             print(json.dumps(row),file=writer,flush=True)
     finally:session.close()
 

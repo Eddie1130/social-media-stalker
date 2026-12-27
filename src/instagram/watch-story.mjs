@@ -2,12 +2,23 @@ import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { atomic } from '../shared/error-monitor.mjs';
 import { checkpointRequired } from './targets.mjs';
+import { runFetchPolicy } from './fetch-policy.mjs';
 
 export function save(file, state) {
   atomic(file, state);
 }
 
-export function fetchStories(script, onChild = () => {}, timeoutMs = 120000, env = process.env) {
+export function fetchStories(script, onChild = () => {}, timeoutMs = 120000, env = process.env, signal) {
+  return runFetchPolicy({
+    kind: 'story', env, signal,
+    run: childEnv => {
+      signal?.throwIfAborted();
+      return fetchStoriesChild(script, onChild, timeoutMs, childEnv);
+    },
+  });
+}
+
+function fetchStoriesChild(script, onChild, timeoutMs, env) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [script], { detached: true, stdio: ['ignore', 'pipe', 'pipe'], env });
     onChild(child);

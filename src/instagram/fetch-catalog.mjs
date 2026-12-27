@@ -2,6 +2,8 @@ import { chromium } from 'playwright-core';
 import fs from 'node:fs';
 import { INSTAGRAM_CHROMIUM_ARGS } from './chromium-args.mjs';
 import { makeRequest, decodeResponse, normalizeResponse, installCatalogGuard, instagramOfficialCounts } from './catalog-api.mjs';
+import { checkTrialResponse, fetchCatalogHttp } from './catalog-http.mjs';
+import { fetchMode, readTestSession, launchFallbackContext } from './fetch-policy.mjs';
 import { relationshipRequest, relationshipPage, relationshipProfileRequest, exactRelationshipCount, fetchRelationshipBatch } from './ig-relationships.mjs';
 import { fetchProfileEnrichmentBatch, validateEnrichmentPlan } from './ig-profile-enrichment.mjs';
 const log=(event,data={})=>{
@@ -26,8 +28,37 @@ try {
   const profileQuery=relationship ? relationshipProfileRequest(config.target,config.profileDoc) : null;
   const bootstrapPath=relationship ? '/'+config.username+'/' : '/accounts/edit/';
   if(!/^\d+$/.test(spec.doc || '0')) throw Error('CATALOG_INVALID_DOC_ID');
+  const mode = ['posts', 'tray', 'highlight'].includes(plan.kind) ? fetchMode(plan.kind) : 'browser';
+  const result = mode === 'http' || mode === 'auto'
+    ? await requestHttp()
+    : await requestBrowser({ plan, config, relationship, enrichment, queries, spec, profileQuery, bootstrapPath, mode });
+  const { guard } = result;
+  const minQueries=relationship ? result.pages.length : enrichment ? result.attempted.length : 1;
+  const maxQueries=relationship ? 3 : minQueries;
+  // Both transports must prove the expected read count before publishing a result.
+  if(guard.blockedReadReceipt !== 0 || !Number.isInteger(guard.allowedQuery) ||
+      guard.allowedQuery<minQueries || guard.allowedQuery>maxQueries) throw Error('CATALOG_GUARD_INVARIANT_FAILED');
+  fs.writeFileSync(process.env.IG_CATALOG_RESULT_FILE,JSON.stringify(result),{mode:0o600,flag:'wx'});
+  log('CATALOG_FETCH_SUCCESS',{kind:plan.kind,itemCount:enrichment ? Object.keys(result.profiles).length : (result.highlights||result.media||result.posts||result.reels||(result.post?[result.post]:result.avatar?[result.avatar]:[])).length,guard});
+
+  async function requestHttp() {
+    stage = 'HTTP';
+    // Keep scheduler metadata (retry timers, titles) out of the transport contract.
+    const query = { kind: plan.kind };
+    if (plan.kind === 'posts') query.cursor = plan.cursor;
+    if (plan.kind === 'highlight') query.id = plan.id;
+    return fetchCatalogHttp({ plan: query, config, session: readTestSession() });
+  }
+
+}catch(e){log('CATALOG_FETCH_ERROR',{reason:/^CATALOG_[A-Z0-9_]+$/.test(e.message)?e.message:`CATALOG_${stage}_BROWSER_OR_NETWORK_ERROR`});process.exitCode=1;}
+finally{if(context)try{await context.close();}catch{if(!process.exitCode)log('CATALOG_FETCH_ERROR',{reason:'CATALOG_BROWSER_CLOSE_ERROR'});process.exitCode=1;}}
+
+async function requestBrowser({ plan, config, relationship, enrichment, queries, spec, profileQuery, bootstrapPath, mode }) {
   stage='BROWSER_START';
-  context=await chromium.launchPersistentContext('/data/profile',{executablePath:'/usr/bin/chromium',headless:true,serviceWorkers:'block',args:[...INSTAGRAM_CHROMIUM_ARGS]});
+  const options = {executablePath:'/usr/bin/chromium',headless:true,serviceWorkers:'block',args:[...INSTAGRAM_CHROMIUM_ARGS]};
+  context = mode === 'fallback'
+    ? await launchFallbackContext(chromium, options)
+    : await chromium.launchPersistentContext('/data/profile', options);
   const guard=await installCatalogGuard(context,spec,{bootstrapPath,additionalQuery:profileQuery,
     relationshipBatch:relationship && plan.batchPages===true,profileQueries:queries.slice(1),profileDoc:config.profileDoc});
   const page=context.pages()[0] ?? await context.newPage();
@@ -41,6 +72,7 @@ try {
   const pathname=new URL(page.url()).pathname;
   if(/^\/(?:challenge|checkpoint)(?:\/|$)/i.test(pathname)) throw Error('CATALOG_SESSION_INVALID_CHECKPOINT_REQUIRED');
   if(/^\/accounts\/login(?:\/|$)/i.test(pathname)) throw Error('CATALOG_SESSION_INVALID');
+  if(mode === 'fallback' && status === 401) throw Error('CATALOG_SESSION_INVALID');
   if(status!==200) throw Error(Number.isInteger(status)?`CATALOG_BOOTSTRAP_HTTP_${status}`:'CATALOG_BOOTSTRAP_HTTP_ERROR');
   if(pathname.toLowerCase()!==bootstrapPath.toLowerCase()) throw Error('CATALOG_BOOTSTRAP_UNEXPECTED_REDIRECT');
   if((relationship || enrichment) && !(await context.cookies('https://www.instagram.com')).some(cookie=>cookie.name==='sessionid' && cookie.value)) {
@@ -148,12 +180,13 @@ try {
     } else {
       const result=await request(spec);
       stage='RESPONSE';
+      if (mode === 'fallback') checkTrialResponse(result.status, result.text);
       decoded=decodeResponse(result,{allowPostLocationImageError:plan.kind==='posts'});
       normalized=normalizeResponse(decoded,plan,config.target);
     }
   }
   catch (error) {
-    if (error.message === 'CATALOG_OWNER_MISMATCH' && plan.kind === 'posts') {
+    if (mode === 'browser' && error.message === 'CATALOG_OWNER_MISMATCH' && plan.kind === 'posts') {
       const numeric = value => /^\d+$/.test(String(value || '')) ? String(value) : null;
       log('CATALOG_OWNER_DIAGNOSTIC', { target: config.target, username: config.username,
         paginated: !!plan.cursor, owners: (decoded.data?.xdt_api__v1__feed__user_timeline_graphql_connection?.edges || []).slice(0, 12).map(edge => { const p=edge?.node; return ({
@@ -165,13 +198,5 @@ try {
     }
     throw error;
   }
-  const minQueries=relationship ? normalized.pages.length : enrichment ? normalized.attempted.length : 1;
-  const maxQueries=relationship ? 3 : minQueries;
-  // installCatalogGuard aborts all non-allowlisted requests (including Instagram's own /accounts/edit/ telemetry POSTs);
-  // keep guard.blockedWrite for diagnostics without failing enrichment on blocked background telemetry.
-  if(guard.blockedReadReceipt || !Number.isInteger(guard.allowedQuery) ||
-      guard.allowedQuery<minQueries || guard.allowedQuery>maxQueries) throw Error('CATALOG_GUARD_INVARIANT_FAILED');
-  fs.writeFileSync(process.env.IG_CATALOG_RESULT_FILE,JSON.stringify({version:1,...(!enrichment ? {target:config.target} : {}),guard,...normalized}),{mode:0o600,flag:'wx'});
-  log('CATALOG_FETCH_SUCCESS',{kind:plan.kind,itemCount:enrichment ? Object.keys(normalized.profiles).length : (normalized.highlights||normalized.media||normalized.posts||normalized.reels||(normalized.post?[normalized.post]:normalized.avatar?[normalized.avatar]:[])).length,guard});
-}catch(e){log('CATALOG_FETCH_ERROR',{reason:/^CATALOG_[A-Z0-9_]+$/.test(e.message)?e.message:`CATALOG_${stage}_BROWSER_OR_NETWORK_ERROR`});process.exitCode=1;}
-finally{if(context)try{await context.close();}catch{if(!process.exitCode)log('CATALOG_FETCH_ERROR',{reason:'CATALOG_BROWSER_CLOSE_ERROR'});process.exitCode=1;}}
+  return {version:1,...(!enrichment ? {target:config.target} : {}),guard,...normalized};
+}

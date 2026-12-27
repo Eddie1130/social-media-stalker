@@ -21,11 +21,13 @@ def classify_failure(error,response_meta=None):
     if isinstance(error,json.JSONDecodeError):return Failure('parse_contract','TIKTOK_RESPONSE_INVALID',False)
     text=str(error)
     if (
-        isinstance(error,TimeoutError)
+        text == "TIKTOK_NETWORK_FAILED"
+        or isinstance(error,TimeoutError)
         or any('timeout' in cls.__name__.lower() for cls in type(error).__mro__)
         or 'net::ERR_' in text
     ):
         return Failure('network','TIKTOK_NETWORK_FAILED',False)
+    if text == 'TIKTOK_WAF_CHALLENGE':return Failure('captcha',text,False)
     if 'CAPTCHA' in text:return Failure('captcha','TIKTOK_CAPTCHA_REQUIRED',False)
     if any(x in text for x in ('LOGIN','COOKIE','SESSION_INVALID','AUTH')):return Failure('auth','TIKTOK_AUTH_REQUIRED',False)
     if (response_meta or {}).get('status')==429 or 'RATE_LIMIT' in text:return Failure('rate_limit','TIKTOK_RATE_LIMITED',False)

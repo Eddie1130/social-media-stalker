@@ -221,7 +221,61 @@ def checked_page(data, kind, cursor):
     return rows, str(next_cursor or 0), more
 
 
-def fetch_page(request, transport=None):
+def _check_http_response(response, url):
+    # gallery-dl 1.32.19 returns NullResponse for a failed send with fatal=...
+    if response.status_code == 900:
+        raise ProviderError("TIKTOK_NETWORK_FAILED")
+    if 300 <= response.status_code < 400:
+        location = urlparse(response.headers.get("Location", ""))
+        if location.path.startswith(("/login", "/verify", "/captcha", "/checkpoint")):
+            raise ProviderError("TIKTOK_AUTH_REQUIRED")
+    if response.history or response.url != url or 300 <= response.status_code < 400:
+        raise ProviderError("TIKTOK_REDIRECT_REJECTED")
+    body = response.text[:16384].lower()
+    if not body.lstrip().startswith("{") and (
+        "wafchallengeid" in body or "<title>please wait" in body
+    ):
+        raise ProviderError("TIKTOK_WAF_CHALLENGE")
+    if response.status_code in (401, 403):
+        raise ProviderError("TIKTOK_AUTH_REQUIRED")
+    if response.status_code != 200 or not response.text.strip():
+        return
+    is_api = urlparse(url).path.startswith("/api/")
+    # Captions and profile descriptions are user input, never challenge signals.
+    if body.lstrip().startswith("{"):
+        try:
+            payload = json.loads(response.text)
+        except ValueError:
+            raise ProviderError("TIKTOK_RESPONSE_INVALID") from None
+        body = " ".join(str(payload.get(key, "")) for key in (
+            "statusMsg", "status_msg", "message", "error",
+        )).lower()
+    elif not is_api:
+        marker = '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">'
+        _, found, tail = response.text.partition(marker)
+        if found:
+            encoded, closing, _ = tail.partition("</script>")
+            try:
+                scope = json.loads(encoded)["__DEFAULT_SCOPE__"]
+            except (ValueError, KeyError, TypeError):
+                raise ProviderError("TIKTOK_RESPONSE_INVALID") from None
+            keys = {"webapp.video-detail"} if "/video/" in url else {
+                "webapp.user-detail", "webapp.app-context",
+            }
+            if closing and isinstance(scope, dict) and keys <= scope.keys():
+                return
+            raise ProviderError("TIKTOK_RESPONSE_INVALID")
+    if any(token in body for token in (
+        "verify to continue", "complete the puzzle", "verify you are human",
+        "drag the slider", "captcha-verify-container", "captcha_required",
+        "checkpoint_required", "two_factor_required", "login_required",
+    )):
+        raise ProviderError("TIKTOK_CAPTCHA_REQUIRED")
+    if not is_api or not response.text.lstrip().startswith("{"):
+        raise ProviderError("TIKTOK_RESPONSE_INVALID")
+
+
+def fetch_page(request, transport=None, *, attempt=None):
     from gallery_dl import config, extractor, output
     from gallery_dl.extractor import tiktok
 
@@ -233,11 +287,22 @@ def fetch_page(request, transport=None):
     ):
         raise ProviderError("TIKTOK_REQUEST_INVALID")
     raw_cursor = checked_cursor(request.get("cursor", "0"))
+    if attempt is not None:
+        if transport is not None or not isinstance(request["cookies"], dict):
+            raise ProviderError("TIKTOK_FETCH_IDENTITY_INVALID")
+        anonymous = not request["cookies"]
+        attempt.check_identity(anonymous)
+        if not anonymous and not any(request["cookies"].get(k) for k in ("sessionid", "sessionid_ss")):
+            raise ProviderError("TIKTOK_AUTH_REQUIRED")
+        if request.get("itemId") is not None:
+            allowed_paths = [f"/@{name}/video/{identifier(request['itemId'])}"]
+        else:
+            allowed_paths = [f"/@{name}", f"/api/{kind}/item_list/"]
     config.clear()
     config.set(("extractor", "tiktok"), "cookies", request["cookies"])
     config.set(("extractor",), "cookies-update", False)
     config.set(("extractor",), "timeout", 20)
-    config.set(("extractor",), "retries", 1)
+    config.set(("extractor",), "retries", 0 if attempt is not None else 1)
     ex = extractor.find(f"https://www.tiktok.com/@{name}/posts")
     # gallery-dl normally installs this adapter through its CLI Job. Its raw
     # diagnostics can contain private request data, so keep this logger silent.
@@ -246,6 +311,12 @@ def fetch_page(request, transport=None):
         SimpleNamespace(_logger_extra={}),
     )
     ex.initialize()
+    if attempt is not None:
+        # gallery-dl may attempt a challenge even with zero retries.
+        def reject_challenge(_html):
+            raise ProviderError("TIKTOK_WAF_CHALLENGE")
+
+        ex._solve_challenge = reject_challenge
     ex.rehydration_data_cache = {}
     original = ex.request
     user_agent = (
@@ -286,6 +357,14 @@ def fetch_page(request, transport=None):
                 raise ProviderError("TIKTOK_RESPONSE_INVALID")
             post_list_requested = True
         kwargs["allow_redirects"] = False
+        if attempt is not None:
+            if (args or parsed.netloc != "www.tiktok.com" or parsed.params or parsed.fragment
+                    or not allowed_paths or parsed.path != allowed_paths[0]):
+                raise ProviderError("TIKTOK_READ_GUARD_REJECTED")
+            allowed_paths.pop(0)
+            # Return 429 to our scheduler instead of gallery-dl's internal handler.
+            kwargs.update(retries=0, fatal=...)
+            attempt.before_request(anonymous)
         response = (
             transport.request(url) if transport else original(url, *args, **kwargs)
         )
@@ -294,6 +373,8 @@ def fetch_page(request, transport=None):
             try:error.retry_after=max(1,min(604800,int(float(getattr(response,"headers",{}).get("Retry-After") or 60))))
             except (ValueError,TypeError):error.retry_after=60
             raise error
+        if attempt is not None:
+            _check_http_response(response, url)
         if response.status_code != 200:
             raise ProviderError("TIKTOK_HTTP_REJECTED")
         if not response.text.strip():
@@ -319,6 +400,8 @@ def fetch_page(request, transport=None):
     detail = ex._extract_rehydration_data_user(f"https://www.tiktok.com/@{name}")
     user_info = detail["userInfo"]
     profile = user_info["user"]
+    if attempt is not None and str(profile.get("uniqueId", "")).lower() != name:
+        raise ProviderError("TIKTOK_PROVIDER_IDENTITY_INVALID")
     uid = identifier(profile.get("id"))
     sec_uid = profile.get("secUid")
     if not isinstance(sec_uid, str) or not sec_uid:

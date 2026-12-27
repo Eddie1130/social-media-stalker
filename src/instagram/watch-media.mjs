@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { save, fetchStories } from './watch-story.mjs';
+import { trialPaused } from './fetch-policy.mjs';
 import { mediaRequest, validMediaUrl, enqueue, deliver, mediaFailureReason } from './story-media.mjs';
 
 const emit = (event, data = {}) => console.log(JSON.stringify({ ts: new Date().toISOString(), event, ...data }));
@@ -257,7 +258,9 @@ export async function main({ env = process.env, args = process.argv, dir = '/app
           if (reason === (entry.notifiedReason || null)) continue;
           try {
             await telegram('sendMessage', { text: reason
-              ? `IG 帳號監看異常：@${entry.config.username}\n${reason}\n此帳號將獨立重試，其他帳號繼續檢查。`
+              ? `IG 帳號監看異常：@${entry.config.username}\n${reason}\n${trialPaused(Error(reason))
+                ? '試行已暫停，請人工確認試行登入與設定。其他帳號繼續檢查。'
+                : '此帳號將獨立重試，其他帳號繼續檢查。'}`
               : `IG 帳號監看已恢復：@${entry.config.username}` });
             entry.notifiedReason = reason;
           } catch (error) { emit('TELEGRAM_DELIVERY_FAILED', { username: entry.config.username, reason: error.message }); }
@@ -338,7 +341,7 @@ export function createTargetWatcher({ target, username, dir, root, interval, con
     reelsInterval: Number(env.IG_REELS_INTERVAL_SECONDS || env.IG_POSTS_INTERVAL_SECONDS || 900),
     avatarEnabled: env.IG_AVATAR_ENABLED !== '0',
     avatarInterval: Number(env.IG_AVATAR_INTERVAL_SECONDS || 3600),
-    fetcher: (plan, options) => fetchCatalog(plan, { ...options, env: { ...env, IG_TARGET_USERNAMES: '', IG_TARGET_USERNAME: username, IG_TARGET_USER_ID: target } }),
+    fetcher: (plan, options) => fetchCatalog(plan, { ...options, env: { ...env, IG_STATE_DIR: dir, IG_TARGET_USERNAMES: '', IG_TARGET_USERNAME: username, IG_TARGET_USER_ID: target } }),
     highlightsInterval: Number(env.IG_HIGHLIGHTS_INTERVAL_SECONDS || 900),
   }) : null;
   const relationships = root && env.IG_RELATIONSHIPS_ENABLED === '1'
@@ -355,7 +358,10 @@ export function createTargetWatcher({ target, username, dir, root, interval, con
 
         let archiveStories = null;
         try {
-          const summary = await fetcher('/app/src/instagram/fetch-story.mjs', control.onChild, 120000, { ...env, IG_TARGET_USERNAMES: '', IG_TARGET_USERNAME: username, IG_TARGET_USER_ID: target, IG_STORY_RESULT_FILE: resultFile });
+          const summary = await fetcher('/app/src/instagram/fetch-story.mjs', control.onChild, 120000, {
+            ...env, IG_STATE_DIR: dir, IG_TARGET_USERNAMES: '', IG_TARGET_USERNAME: username,
+            IG_TARGET_USER_ID: target, IG_STORY_RESULT_FILE: resultFile,
+          }, control.signal);
           if (control.stopping) return;
           const media = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
           if (String(summary.targetUserId) !== target || summary.guard?.blockedReadReceipt !== 0 ||
@@ -381,6 +387,7 @@ export function createTargetWatcher({ target, username, dir, root, interval, con
             skippedCount: media.skippedIds.length, skippedIds: media.skippedIds, mediaIds: media.stories.map(s => s.id), pendingCount: Object.keys(state.pending).length });
         } catch (error) {
           if (control.stopping) return;
+          if (trialPaused(error)) throw error;
           state.failures++;
           state.lastError = mediaFailureReason(error);
           if (checkpointRequired(error)) throw error;

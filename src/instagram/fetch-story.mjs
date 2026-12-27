@@ -3,7 +3,9 @@ import { chromium } from 'playwright-core';
 import fs from 'node:fs';
 import { INSTAGRAM_CHROMIUM_ARGS } from './chromium-args.mjs';
 import { installNetworkGuard } from './network-guard.mjs';
-import { checkpointResponse } from './targets.mjs';
+import { fetchMode, readTestSession, launchFallbackContext } from './fetch-policy.mjs';
+import { checkTrialResponse } from './catalog-http.mjs';
+import { requestStoryHttp, parseStoryResponse, StoryFailure } from './story-http.mjs';
 
 const PROFILE_DIR = '/data/profile';
 const LOG_FILE = '/app/logs/audit.log';
@@ -16,13 +18,15 @@ const STORY_FRIENDLY_NAME = 'PolarisStoriesV3ReelPageStandaloneQuery';
 const STORY_DOC_ID = '29184890191114309';
 
 fs.mkdirSync('/app/logs', { recursive: true });
-fs.mkdirSync(PROFILE_DIR, { recursive: true });
 
 function log(event, data = {}) {
   const row = { ts: new Date().toISOString(), event, ...data };
   const line = JSON.stringify(row);
   console.log(line);
-  fs.appendFileSync(LOG_FILE, line + '\n');
+  // The parent needs the ID manifest for IPC. Keep it out of the audit file.
+  const audit = event === 'STORY_FETCH_SUCCESS'
+    ? JSON.stringify({ ts: row.ts, event, storyCount: row.storyCount, guard: row.guard }) : line;
+  fs.appendFileSync(LOG_FILE, audit + '\n');
 }
 
 function fail(code, event, data = {}) {
@@ -32,24 +36,22 @@ function fail(code, event, data = {}) {
 
 let context;
 
-try {
-  TARGET_USER_ID = await ensureTargetUserId(process.env, log);
-
-  log('REQUEST_PATCH_VERSION', { version: 'HAR_AUTH_V2' });
-  log('STORY_FETCH_START', {
-    targetUsername: TARGET_USERNAME || null,
-    targetUserId: TARGET_USER_ID,
-  });
-
-  context = await chromium.launchPersistentContext(PROFILE_DIR, {
+async function requestStoryBrowser(mode) {
+  const options = {
     executablePath: CHROMIUM,
     headless: true,
     serviceWorkers: 'block',
     viewport: { width: 1280, height: 900 },
     args: [...INSTAGRAM_CHROMIUM_ARGS],
-  });
+  };
+  if (mode === 'fallback') {
+    context = await launchFallbackContext(chromium, options, process.env);
+  } else {
+    fs.mkdirSync(PROFILE_DIR, { recursive: true });
+    context = await chromium.launchPersistentContext(PROFILE_DIR, options);
+  }
 
-  const guard = await installNetworkGuard(context, log, {
+  const guard = await installNetworkGuard(context, event => log(event), {
     mode: 'runtime',
     allowedGraphqlRules: [
       {
@@ -73,17 +75,17 @@ try {
   const finalUrl = page.url();
 
   if (/\/(?:challenge|checkpoint)(?:\/|$)/i.test(finalUrl)) {
-    fail(2, 'SESSION_INVALID_CHECKPOINT_REQUIRED', { status, finalUrl, guard });
+    fail(2, 'SESSION_INVALID_CHECKPOINT_REQUIRED', { status, guard });
     throw new Error('Instagram checkpoint required');
   }
 
-  if (/\/accounts\/login(?:\/|$)/i.test(finalUrl)) {
-    fail(2, 'SESSION_INVALID', { status, finalUrl, guard });
+  if (/\/accounts\/login(?:\/|$)/i.test(finalUrl) || (mode === 'fallback' && status === 401)) {
+    fail(2, mode === 'fallback' ? 'STORY_HTTP_SESSION_ERROR' : 'SESSION_INVALID', { status, guard });
     throw new Error('Instagram session invalid/challenge');
   }
 
-  if (status !== 200) {
-    fail(4, 'BOOTSTRAP_HTTP_ERROR', { status, finalUrl, guard });
+  if (status !== 200 || finalUrl !== 'https://www.instagram.com/accounts/edit/') {
+    fail(4, 'BOOTSTRAP_HTTP_ERROR', { status, guard });
     throw new Error(`Bootstrap HTTP ${status}`);
   }
 
@@ -140,7 +142,7 @@ try {
   log('BOOTSTRAP_TOKENS', {
     csrfPresent: Boolean(tokens.csrf),
     lsdPresent: Boolean(tokens.lsd),
-      fbDtsgPresent: Boolean(tokens.fbDtsg),
+    fbDtsgPresent: Boolean(tokens.fbDtsg),
   });
 
   if (!tokens.csrf || !tokens.lsd || !tokens.fbDtsg) {
@@ -225,196 +227,68 @@ try {
     },
   );
 
-  log('STORY_HTTP_RESULT', {
-    status: result.status,
-    url: result.url,
-    contentType: result.contentType,
-    redirected: result.redirected,
-    guard,
+  return { result, guard };
+}
+
+let mode;
+try {
+  mode = fetchMode('story');
+  const direct = mode === 'http' || mode === 'auto';
+  // Direct and isolated fallback trials must never launch a profile to resolve an ID.
+  TARGET_USER_ID = mode === 'browser'
+    ? await ensureTargetUserId(process.env, event => log(event))
+    : process.env.IG_TARGET_USER_ID;
+  if (!/^[1-9]\d{0,29}$/.test(TARGET_USER_ID || '')) throw new StoryFailure('CONFIG_ERROR', 1);
+  log('STORY_FETCH_START', { mode });
+  const { result, guard } = direct
+    ? {
+        result: await requestStoryHttp({ target: TARGET_USER_ID, session: readTestSession() }),
+        guard: { allowed: 1, allowedGraphql: 1, blockedReadReceipt: 0 },
+      }
+    : await requestStoryBrowser(mode);
+  log('STORY_HTTP_RESULT', { status: result.status, guard });
+  if (guard.blockedReadReceipt > 0) throw new StoryFailure('CRITICAL_GUARD_INVARIANT_FAILURE', 10);
+  if (guard.allowedGraphql !== 1) throw new StoryFailure('CRITICAL_GUARD_INVARIANT_FAILURE', 10);
+  if (mode === 'fallback') checkTrialResponse(result.status, result.text);
+  const { media, stories, owner } = parseStoryResponse(result, TARGET_USER_ID, TARGET_USERNAME, {
+    requireAllMedia: mode !== 'browser',
   });
 
-  if (checkpointResponse(result)) {
-    fail(6, 'SESSION_INVALID_CHECKPOINT_REQUIRED', { status: result.status });
-    throw Error('Instagram checkpoint required');
-  }
-
-  if (result.status !== 200) {
-    fail(6, 'STORY_HTTP_ERROR', {
-      status: result.status,
-      url: result.url,
-      contentType: result.contentType,
-      bodyLength: result.text.length,
-      guard,
-    });
-    throw new Error(`Story GraphQL HTTP ${result.status}`);
-  }
-
-  const trimmed = result.text.trim();
-
-  if (
-    /text\/html/i.test(result.contentType) ||
-    /^\s*(?:<!doctype\b|<html\b)/i.test(trimmed)
-  ) {
-    // Inspect text only; never navigate to or execute the returned HTML.
-    const title = trimmed.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1]
-      ?.replace(/\s+/g, ' ').trim().slice(0, 300) ?? '';
-
-    const linkTags = trimmed.match(/<link\b[^>]*>/gi) ?? [];
-    let canonical = '';
-
-    for (const tag of linkTags) {
-      const rel = tag.match(/\brel\s*=\s*(["'])(.*?)\1/i)?.[2] ?? '';
-      if (!rel.split(/\s+/).some(value => value.toLowerCase() === 'canonical')) {
-        continue;
-      }
-
-      const href = tag.match(/\bhref\s*=\s*(["'])(.*?)\1/i)?.[2] ?? '';
-
-      try {
-        const parsed = new URL(href.replace(/&amp;/gi, '&'), result.url);
-        // Omit query strings and fragments from the canonical diagnostic.
-        canonical = `${parsed.origin}${parsed.pathname}`;
-      } catch {
-        canonical = '(unparseable)';
-      }
-      break;
-    }
-
-    fail(7, 'STORY_HTML_REDIRECT_OR_FALLBACK', {
-      status: result.status,
-      url: result.url,
-      redirected: result.redirected,
-      title,
-      canonical,
-      contentType: result.contentType,
-      bodyLength: result.text.length,
-      guard,
-    });
-
-    throw new Error('Instagram returned HTML instead of GraphQL JSON');
-  }
-
-  let payload;
-  try {
-    const jsonText = result.text.replace(
-      /^\s*for\s*\(\s*;\s*;\s*\)\s*;\s*/,
-      '',
-    );
-    payload = JSON.parse(jsonText);
-  } catch (err) {
-    fail(8, 'STORY_JSON_PARSE_ERROR', {
-      errorType: err?.name || 'SyntaxError',
-      bodyLength: result.text.length,
-      guard,
-    });
-    throw err;
-  }
-
-  if (payload?.error) {
-    fail(12, 'STORY_SERVER_ERROR', {
-      errorCode: payload.error,
-      errorSummary: payload.errorSummary ?? null,
-      errorDescription: payload.errorDescription ?? null,
-      guard,
-    });
-    throw new Error('Instagram returned a server error');
-  }
-
-  if (Array.isArray(payload?.errors) && payload.errors.length) {
-    const errorCodes = payload.errors
-      .map(item => item?.code ?? item?.extensions?.code)
-      .filter(code => Number.isSafeInteger(code) || (typeof code === 'string' && /^[A-Z0-9_]{1,40}$/.test(code)))
-      .slice(0, 10);
-    fail(9, 'STORY_GRAPHQL_ERROR', {
-      errorCount: payload.errors.length,
-      errorCodes,
-      guard,
-    });
-    throw new Error('GraphQL returned errors');
-  }
-
-  const reels =
-    payload?.data?.xdt_api__v1__feed__reels_media?.reels_media;
-
-  if (!Array.isArray(reels)) {
-    fail(11, 'STORY_SCHEMA_ERROR', {
-      topLevelKeys: Object.keys(payload || {}),
-      guard,
-    });
-    throw new Error('Unexpected Story response schema');
-  }
-
-  const reel = reels.find(r =>
-    String(r?.id ?? r?.user?.pk ?? '') === String(TARGET_USER_ID)
-  ) ?? null;
-
-  // RELIABILITY_FETCH_V1
-  if ((reels.length > 0 && !reel) || (reel && !Array.isArray(reel.items))) {
-    fail(11, 'STORY_REEL_SCHEMA_OR_TARGET_ERROR', { guard });
-    throw new Error('Story target or items schema mismatch');
-  }
-  const items = reel ? reel.items : [];
-
-  const summary = items.map(item => ({
-    id: String(item?.pk ?? item?.id ?? ''),
-    takenAt: item?.taken_at ?? null,
-    expiringAt: item?.expiring_at ?? null,
-    mediaType: item?.media_type ?? null,
-    hasAudio: item?.has_audio ?? null,
-    videoCount: Array.isArray(item?.video_versions)
-      ? item.video_versions.length
-      : 0,
-    imageCount: Array.isArray(item?.image_versions2?.candidates)
-      ? item.image_versions2.candidates.length
-      : 0,
-  }));
-
-  if (guard.blockedReadReceipt > 0) {
-    fail(10, 'CRITICAL_GUARD_INVARIANT_FAILURE', {
-      message: 'A read-receipt request was attempted and blocked.',
-      guard,
-    });
-    throw new Error('Read-receipt attempt detected');
-  }
-
-  // STORY_MEDIA_EXPORT_V1
-  // A private IPC file keeps signed CDN URLs out of console/audit logs.
-  // The parent accepts this file only after successful process exit.
+  // The parent accepts this private file only after successful process exit.
   if (process.env.IG_STORY_RESULT_FILE) {
-    const { buildMediaResult } = await import('./story-media.mjs');
-    const media = buildMediaResult(
-      items, TARGET_USER_ID, reel?.user?.username || TARGET_USERNAME,
-      String(reel?.id ?? reel?.user?.pk ?? ''),
-    );
     fs.writeFileSync(process.env.IG_STORY_RESULT_FILE, JSON.stringify(media), {
       mode: 0o600, flag: 'wx',
     });
   }
-
   log('STORY_FETCH_SUCCESS', {
-    targetUsername:
-      reel?.user?.username || TARGET_USERNAME || null,
+    targetUsername: owner || null,
     targetUserId: TARGET_USER_ID,
-    storyCount: items.length,
-    stories: summary,
+    storyCount: stories.length,
+    stories,
     guard,
   });
-
-} catch (err) {
+} catch (error) {
   if (!process.exitCode) {
-    fail(1, 'STORY_FETCH_FATAL', {
-      message: err?.message ?? String(err),
-      stack: err?.stack,
-    });
+    if (error instanceof StoryFailure) {
+      // The normal session recovery probe uses the shared profile. It cannot
+      // revalidate the independently supplied test session.
+      const event = error.message === 'SESSION_INVALID' && mode !== 'browser'
+        ? 'STORY_HTTP_SESSION_ERROR' : error.message;
+      fail(error.exitCode, event, { status: error.status });
+    }
+    else if (error?.message === 'TARGET_SESSION_INVALID_CHECKPOINT_REQUIRED') fail(2, 'SESSION_INVALID_CHECKPOINT_REQUIRED');
+    else if (error?.message === 'TARGET_SESSION_INVALID') fail(2, 'SESSION_INVALID');
+    else if (error?.message === 'CATALOG_SESSION_INVALID_CHECKPOINT_REQUIRED') fail(6, 'SESSION_INVALID_CHECKPOINT_REQUIRED');
+    else if (['CATALOG_HTTP_SESSION_UNAVAILABLE', 'CATALOG_HTTP_SESSION_INVALID', 'CATALOG_SESSION_INVALID'].includes(error?.message)) fail(1, 'STORY_HTTP_SESSION_ERROR');
+    else if (/^CATALOG_HTTP_\d{3}$/.test(error?.message)) fail(6, 'STORY_HTTP_ERROR', { status: Number(error.message.slice(-3)) });
+    else fail(1, 'STORY_FETCH_FATAL');
   }
 } finally {
   if (context) {
     try {
       await context.close();
-    } catch (err) {
-      log('BROWSER_CLOSE_ERROR', {
-        message: err?.message ?? String(err),
-      });
+    } catch {
+      log('BROWSER_CLOSE_ERROR');
       if (!process.exitCode) process.exitCode = 1;
     }
   }

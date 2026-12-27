@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-27｜IG 與 TikTok 逐類試行 HTTP 擷取（#50）
+
+- IG 貼文、精選、限時動態與 TikTok 貼文、Story、Repost 可限定單一目標試行，預設沿用原有瀏覽器路徑。失敗時依身分暫停或退避，只有確認尚未發送的傳輸失敗才可受控回退。
+- 補上 TikTok 子程序計數、匿名身分與登入身分隔離、IG 試行憑證暫停及離線驗證。操作限制與驗收方式見[試行手冊](docs/performance/browserless-trial.md)。
+
 ## 2026-12-26｜NAS 瀏覽器量測彙總（#53、#60）
 
 - 新增 `scripts/analyze-browserless.py`，分開計算容器與程序樣本的時間範圍、缺值、分位數、觀測到的啟動次數下限與 PSS 斜率。量測跨度與業務驗收分開判斷。

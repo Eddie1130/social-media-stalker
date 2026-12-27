@@ -1,9 +1,12 @@
 """Single browser subprocess; the SQLite owner cooperatively pumps media IO."""
 import json,os,queue,signal,subprocess,sys,tempfile,threading,time,uuid
+from catalog_fetch_policy import validated_snapshot
 from pathlib import Path
 MAX_MESSAGE=24*1024*1024
 class BrowserWorker:
     def __init__(self,command=None,pump=None,timeout=None,stop=None):
+        self.fetch_counters = {}
+        self.anonymous_manual_required = False
         if timeout is None:
             timeout=float(os.getenv('TIKTOK_CATALOG_QUERY_TIMEOUT_SECONDS','180'))
             if not 30<=timeout<=600:raise ValueError('TIKTOK_INVALID_QUERY_TIMEOUT')
@@ -11,6 +14,7 @@ class BrowserWorker:
         self.scratch=None
         self.pump=pump or (lambda:None);self.timeout=timeout;self.stop=stop;self.proc=None;self.epoch=None;self.results=queue.Queue(maxsize=8);self.manual_required=False;self.pending=None
     def _start(self):
+        self.fetch_counters = {}
         self.epoch=uuid.uuid4().hex;self.results=queue.Queue(maxsize=8)
         # The coordinator owns scratch space: a killed browser cannot run its
         # TemporaryDirectory finalizers, so cleanup must outlive that process.
@@ -60,7 +64,9 @@ class BrowserWorker:
                 if row.get('workerClosed'):
                     self.close();raise RuntimeError('TIKTOK_BROWSER_TRANSPORT_FAILED')
                 if row.get('requestId')!=rid or row.get('epoch')!=self.epoch:continue
+                self.fetch_counters = validated_snapshot(row.get('fetchCounters', {}))
                 self.manual_required=row.get('manualRequired',False)
+                self.anonymous_manual_required = row.get('anonymousManualRequired') is True
                 if row.get('error'):
                     error=RuntimeError(row['error']);retry=row.get('retryAfter')
                     error.browser_diagnostic=row.get('diagnostic')

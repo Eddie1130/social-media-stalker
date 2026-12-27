@@ -19,6 +19,7 @@ import { splitCaption } from '../telegram/telegram-text.mjs';
 import { validMediaDimensions } from '../shared/video-attributes.mjs';
 import { checkpointRequired, sessionInvalid } from './targets.mjs';
 import { idOK, avatarIdOK, validAvatarUrl, highlightId, REELS_MAX_PAGES } from './catalog-api.mjs';
+import { runFetchPolicy, trialPaused } from './fetch-policy.mjs';
 
 export function dateJST(seconds) {
   const d=new Date(Number(seconds)*1000+9*3600000);
@@ -33,6 +34,10 @@ const obj=v=>v && typeof v==='object' && !Array.isArray(v);
 const safeReason=e=>/^CATALOG_[A-Z0-9_]+$/.test(e?.message||'')?e.message:archiveReason(e);
 const sequence=n=>String(n).padStart(5,'0');
 export async function fetchCatalog(plan,{signal,onChild=()=>{},script='/app/src/instagram/fetch-catalog.mjs',env=process.env}={}) {
+  return runFetchPolicy({ kind: plan.kind, env, signal,
+    run: childEnv => fetchCatalogChild(plan, { signal, onChild, script, env: childEnv }) });
+}
+async function fetchCatalogChild(plan, { signal, onChild, script, env }) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ig-catalog-')),result=path.join(dir,'result.json');
   try {
     await new Promise((resolve,reject)=>{
@@ -356,7 +361,7 @@ export class CatalogWatcher {
       try {const result=await this.fetcher(plan,{signal,onChild});this.ingest(plan,result);}
       catch(e){
         this.state=JSON.parse(snapshot);if(signal.aborted)return;
-        if(checkpointRequired(e))throw e;
+        if(checkpointRequired(e) || trialPaused(e))throw e;
         if(sessionInvalid(e))throw Error('SHARED_SESSION_INVALID');
         const failed=latest?this.state[group].latestScan:this.state[group];failed.failures++;
         failed.nextAt=Date.now()+Math.min(3600,300*2**Math.min(failed.failures,4))*1000;

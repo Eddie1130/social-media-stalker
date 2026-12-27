@@ -57,6 +57,7 @@ flowchart LR
 | [NAS 效能分階段量測與回滾手冊（#46）](performance/rollout-runbook.md) | T19 分階段 24h／72h 部署順序、#45 壓測與故障注入結果、零重複／零遺失對帳、停損條件與開關／映像／SQLite→JSON 回滾程序（待實測） |
 | [Issue #24 最終效能對照報告範本（#47）](performance/report-issue-24.md) | T20 四層分開效能對照（Algorithm／Worker／End-to-end／Whole-system）、未達標項與不可壓縮成本報告範本（待實測填入） |
 | [瀏覽器效能彙總工具（#53、#60）](../scripts/analyze-browserless.py) | `python3 scripts/analyze-browserless.py --docker {容器樣本} --pss {程序樣本}` 分開讀取兩個 JSONL 時間窗。可只指定一項，檔名使用 `-` 時從標準輸入讀取。 |
+| [IG 與 TikTok HTTP 擷取試行（#50）](performance/browserless-trial.md) | 單一目標、身分隔離、回退、量測與停用條件 |
 
 ## 歷史變更歸檔
 

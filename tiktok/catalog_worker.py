@@ -22,6 +22,7 @@ import traceback
 from catalog_relationships import DEFAULT_COOLDOWN_SECONDS, DEFAULT_MAX_DAILY_SCANS, TikTokRelationships
 from catalog_relationship_trace import RelationshipTrace
 from catalog_errors import classify_failure, safe_diagnostic, sqlite_busy
+from catalog_fetch_policy import CHALLENGES, FetchPolicy
 from catalog_metrics import record, snapshot as metrics_snapshot
 from catalog_provider import POST_REQUEST_GAP_MS, checked_cursor, identifier, media_url
 from catalog_media import delivery_parts
@@ -172,9 +173,11 @@ class SessionProvider:
     """Reuse one browser across types/targets rather than creating a new identity per page."""
 
     def __init__(self):
+        self.policy = FetchPolicy.from_env()
         self.browser = None
         self.name = None
         self.manual_required = False
+        self.anonymous_manual_required = False
         self.opened_at = None
         self.last_activity_at = None
         self.auth_restore_pending = False
@@ -210,6 +213,10 @@ class SessionProvider:
         scheduled_post = kind == "post" and item_id is None
         single_attempt = scheduled_post and (POST_POLL_TEST_INTERVAL > 0 or POST_REQUEST_GAP_MS > 0)
         try:
+            if self.manual_required or (self.anonymous_manual_required and _anonymous_post(kind)):
+                raise RuntimeError("TIKTOK_CAPTCHA_REQUIRED")
+            if self.policy.mode_for(kind, name) != "browser":
+                return self._candidate(name, kind, cursor, item_id)
             for attempt in range(2):
                 try:
                     return self._query(name, kind, cursor, item_id)
@@ -228,6 +235,47 @@ class SessionProvider:
         finally:
             record("browser_query", (time.perf_counter()-started)*1000, {"platform":"tt","kind":kind})
 
+    def _candidate(self, name, kind, cursor, item_id):
+        from catalog_provider import fetch_page
+
+        anonymous_identity = _anonymous_post(kind)
+
+        def http(attempt):
+            anonymous = _anonymous_post(kind)
+            attempt.check_identity(anonymous)
+            request = {
+                "username": name, "kind": kind, "cursor": cursor,
+                "cookies": {} if anonymous else cookies(),
+            }
+            if item_id is not None:
+                request["itemId"] = item_id
+            return fetch_page(request, attempt=attempt)
+
+        def browser(attempt):
+            attempt.check_identity(_anonymous_post(kind))
+            if os.getenv("TIKTOK_CATALOG_BROWSER", "1") != "1":
+                raise RuntimeError("TIKTOK_BROWSER_DISABLED")
+            return self._query(name, kind, cursor, item_id, attempt=attempt)
+
+        try:
+            return self.policy.run(
+                kind, name=name, anonymous=anonymous_identity, http=http, browser=browser,
+                cursor=cursor, item_id=item_id,
+            )
+        except Exception as error:
+            failure = classify_failure(error)
+            if str(error) in CHALLENGES or failure.category in ("captcha", "auth"):
+                if anonymous_identity:
+                    self.anonymous_manual_required = True
+                else:
+                    self.manual_required = True
+                if self.browser and self.browser.anonymous is anonymous_identity:
+                    with suppress(Exception):
+                        self.close()
+            elif failure.category == "transport":
+                self.recover(failure)
+            raise
+
     def recover(self, failure=None):
         try:
             self.close()
@@ -238,7 +286,7 @@ class SessionProvider:
             self.browser = self.name = self.opened_at = None
         record("browser_restart", 1, {"platform": "tt", "reason": "transport" if failure else "park"})
 
-    def _query(self, name, kind, cursor="0", item_id=None):
+    def _query(self, name, kind, cursor="0", item_id=None, *, attempt=None):
         if os.getenv("TIKTOK_CATALOG_BROWSER", "1") != "1":
             return provider(name, kind, cursor, item_id)
         if self.manual_required:
@@ -247,6 +295,8 @@ class SessionProvider:
         from catalog_provider import fetch_page
 
         anonymous = _anonymous_post(kind)
+        if attempt is not None:
+            attempt.check_identity(anonymous)
         relationship = kind in ("followers", "following")
         allow_post_list = kind == "post" and item_id is None
         session_cookies = {} if anonymous else cookies()
@@ -272,6 +322,8 @@ class SessionProvider:
                     name, session_cookies, anonymous=anonymous, allow_post_list=allow_post_list,
                     **extra,
                 )
+                if attempt is not None:
+                    attempt.check_identity(self.browser.anonymous)
                 if relationship:
                     self.browser.relationship_scans = 1
                 self.name = name
@@ -294,6 +346,8 @@ class SessionProvider:
                 self.browser.resume()
                 try:
                     switched = self.browser.select_anonymous(anonymous)
+                    if attempt is not None:
+                        attempt.check_identity(self.browser.anonymous)
                 except Exception as error:
                     # Discard even a live, partially guarded page. Cleanup must
                     # not mask the original failure before __call__ accounts for it.
@@ -332,7 +386,13 @@ class SessionProvider:
                 self.manual_required = True
             return result
         except Exception as error:
-            if str(error) == "TIKTOK_CAPTCHA_REQUIRED":
+            if str(error) == "TIKTOK_FETCH_IDENTITY_INVALID":
+                with suppress(Exception):
+                    self.close()
+            elif attempt is not None and str(error) in CHALLENGES:
+                with suppress(Exception):
+                    self.close()
+            elif str(error) == "TIKTOK_CAPTCHA_REQUIRED":
                 self.manual_required = True
             elif self.browser:
                 broken = _browser_closed(error)
@@ -1418,6 +1478,10 @@ class Catalog:
             "pending": pending,
             "unresolved": unresolved,
             "manualRequired": getattr(self.fetcher, "manual_required", False) is True,
+            "anonymousManualRequired": getattr(self.fetcher, "anonymous_manual_required", False) is True,
+            "fetchCounters": self.fetcher.fetch_counters if isinstance(
+                getattr(self.fetcher, "fetch_counters", None), dict
+            ) else {},
             "phase": "running",
         }
         if not getattr(self,"coordinator",None):self.heartbeat()
