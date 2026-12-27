@@ -25,7 +25,8 @@
 ### TikTok
 
 - `TIKTOK_CATALOG_HTTP_TEST_TARGET` 只接受一個小寫目標名稱，其他目標沿用舊路徑。保留 `TIKTOK_CATALOG_BROWSER=1` 與 `TIKTOK_CATALOG_ANONYMOUS_POSTS=1`。匿名貼文不讀取登入憑證，登入工作使用原有唯讀 Cookie 來源。驗證挑戰交由人工處理，不自動解答。
-- 每輪直接請求最多讀取一次目標頁和一次清單，單筆詳情最多一次。已進入送出階段的失敗一律不回退。`TIKTOK_CATALOG_FALLBACK_COOLDOWN_SECONDS` 預設 300，範圍 1 至 86400。保留 VPN 與 profile 互斥鎖。
+- 試行中的匿名請求遇到驗證挑戰時，`anonymousManualRequired` 會暫停該工作階段的匿名貼文，登入工作可繼續。登入身分遇到挑戰時，`manualRequired` 會暫停同一 SessionProvider 的所有工作，包括其他目標的匿名貼文，避免透過切換身分繞過驗證。兩者均需人工處理。
+- 每輪直接請求最多讀取一次目標頁和一次清單，單筆詳情最多一次。HTTP 在交給網路函式庫前就扣除請求額度，因此實際 DNS 解析失敗、連線中斷或逾時都不回退。只有扣額前明確辨識的傳輸錯誤可觸發 auto 回退。`TIKTOK_CATALOG_FALLBACK_COOLDOWN_SECONDS` 預設 300，範圍 1 至 86400。保留 VPN 與 profile 互斥鎖。
 - 核對健康檔的 `fetchCounters`、`manualRequired`、`anonymousManualRequired`。計數隨子程序重啟歸零，跨程序須分段統計。HTTP 計數不包含瀏覽器內部資源。關係掃描須另查完整性、部分結果和收據，不能從一般串流健康推論。
 
 ## 驗證及回滾

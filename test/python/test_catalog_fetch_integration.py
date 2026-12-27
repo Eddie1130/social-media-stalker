@@ -65,6 +65,24 @@ class CandidateTests(unittest.TestCase):
                 session("bob", "repost")
             query.assert_not_called()
 
+    def test_login_challenge_also_pauses_anonymous_work_in_shared_session(self):
+        with patch.dict(os.environ, {
+            "TIKTOK_CATALOG_ANONYMOUS_POSTS": "1",
+            "TIKTOK_CATALOG_POST_FETCH_MODE": "auto",
+        }), patch("catalog_worker.cookies", return_value={"sessionid": "fixture"}), patch(
+            "catalog_provider.fetch_page", side_effect=RuntimeError("TIKTOK_AUTH_REQUIRED")
+        ) as fetch:
+            session = candidate("story")
+            with self.assertRaisesRegex(RuntimeError, "AUTH_REQUIRED"):
+                session("alice", "story")
+            with patch.object(session, "_query") as browser:
+                for name in ("alice", "bob"):
+                    with self.assertRaisesRegex(RuntimeError, "CAPTCHA_REQUIRED"):
+                        session(name, "post")
+                browser.assert_not_called()
+            fetch.assert_called_once()
+            self.assertNotIn("post", session.policy.snapshot())
+
     def test_other_target_keeps_existing_transport(self):
         session = candidate()
         with patch.object(session, "_query", return_value={}) as query:
