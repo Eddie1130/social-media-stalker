@@ -12,6 +12,7 @@
 | TikTok | 貼文 | `TIKTOK_CATALOG_POST_FETCH_MODE` |
 | TikTok | 限時動態 | `TIKTOK_CATALOG_STORY_FETCH_MODE` |
 | TikTok | 轉發 | `TIKTOK_CATALOG_REPOST_FETCH_MODE` |
+| TikTok | 個人檔案 | `TIKTOK_CATALOG_PROFILE_FETCH_MODE` |
 
 各欄預設 `browser`。使用 `http` 時只走直接請求，`auto` 僅限可確認尚未送出的錯誤回退一次。已送出、逾時而狀態不明、限流、驗證挑戰及資料不完整時不可切換路徑重試。Compose 讀取 `.env` 的同名設定。TikTok 關係繼續由原有 `TIKTOK_RELATIONSHIP_MODE` 管理，LIVE 與 X 不受此表控制。
 
@@ -23,6 +24,8 @@
 - 核對 `IG_FETCH_TRANSPORT` 的種類、模式、結果、回退與耗時，另對照實際 API 請求量。Story 缺少有效發佈或到期時間、遺漏媒體時，試行路徑拒絕發佈結果。
 
 ### TikTok
+
+Profile 僅以登入身分讀取一次指定目標的個人頁，禁止分頁、單筆媒體參數與跨身分回退。必須核對使用者 ID、名稱、暱稱、簡介及頭像路徑。驗證時比對兩條路徑的內容與可用統計，排除採集時間欄位。取得個人頁不代表公開貼文或轉發清單可用。
 
 - `TIKTOK_CATALOG_HTTP_TEST_TARGET` 只接受一個小寫目標名稱，其他目標沿用舊路徑。保留 `TIKTOK_CATALOG_BROWSER=1` 與 `TIKTOK_CATALOG_ANONYMOUS_POSTS=1`。匿名貼文不讀取登入憑證，登入工作使用原有唯讀 Cookie 來源。驗證挑戰交由人工處理，不自動解答。
 - 試行中的匿名請求遇到驗證挑戰時，`anonymousManualRequired` 會暫停該工作階段的匿名貼文，登入工作可繼續。登入身分遇到挑戰時，`manualRequired` 會暫停同一 SessionProvider 的所有工作，包括其他目標的匿名貼文，避免透過切換身分繞過驗證。兩者均需人工處理。

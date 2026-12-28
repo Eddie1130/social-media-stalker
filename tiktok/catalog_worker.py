@@ -434,7 +434,10 @@ class SessionProvider:
             }
             if item_id:
                 request["itemId"] = item_id
-            result = fetch_page(request, self.browser)
+            if kind == "profile" and attempt is not None:
+                result = fetch_page(request, self.browser, profile_trial=True)
+            else:
+                result = fetch_page(request, self.browser)
             if relationship and result["diagnostics"]["reason"] == "captcha_required":
                 self.manual_required = True
             return result

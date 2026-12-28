@@ -7,16 +7,17 @@ import os
 import re
 import time
 from typing import Callable
+from urllib.parse import urlparse
 
 if __package__:
     from .catalog_errors import classify_failure
-    from .catalog_provider import checked_cursor, identifier
+    from .catalog_provider import checked_cursor, identifier, media_url
 else:
     from catalog_errors import classify_failure
-    from catalog_provider import checked_cursor, identifier
+    from catalog_provider import checked_cursor, identifier, media_url
 
 
-KINDS = ("post", "story", "repost")
+KINDS = ("post", "story", "repost", "profile")
 MODES = ("browser", "http", "auto")
 # Failure.retryable also includes empty responses and storage contention.
 TRANSPORT_ERRORS = frozenset({
@@ -70,6 +71,27 @@ class Attempt:
         self._debit()
 
 
+def _validate_profile(result):
+    """Check the fields used for profile hashing and avatar delivery."""
+    profile = result.get("profile")
+    if (not isinstance(profile, dict) or result["items"] or result["hasMore"]
+            or result["cursor"] != "0"
+            or not isinstance(profile.get("nickname"), str)
+            or not isinstance(profile.get("bio"), str)):
+        raise RuntimeError("TIKTOK_PROVIDER_PROFILE_INVALID")
+    username = profile.get("username")
+    if (not isinstance(username, str) or not username.isascii()
+            or username.lower() != result["username"]
+            or profile.get("id") != result["userId"]):
+        raise RuntimeError("TIKTOK_PROVIDER_IDENTITY_INVALID")
+    avatar = result.get("avatar")
+    if not isinstance(avatar, str):
+        raise RuntimeError("TIKTOK_MEDIA_URL_MISSING")
+    path = urlparse(media_url(avatar)).path
+    if not path.strip("/") or profile.get("avatarKey") != path:
+        raise RuntimeError("TIKTOK_PROFILE_AVATAR_INVALID")
+
+
 def _validate(kind, name, result, cursor, item_id):
     """Reject incomplete normalized pages before reporting HTTP success."""
     if not isinstance(result, dict) or "error" in result:
@@ -92,6 +114,8 @@ def _validate(kind, name, result, cursor, item_id):
             or (name is not None and result["username"] != name)
             or type(more) is not bool or "cursor" not in result):
         raise RuntimeError("TIKTOK_PROVIDER_PAGE_INVALID")
+    if kind == "profile":
+        _validate_profile(result)
     if more and (not items or checked_cursor(result["cursor"]) == checked_cursor(cursor)):
         raise RuntimeError("TIKTOK_PAGINATION_STALLED")
 
@@ -163,6 +187,8 @@ class FetchPolicy:
         """
         if kind not in KINDS or type(anonymous) is not bool or (anonymous and kind != "post"):
             raise ValueError("TIKTOK_REQUEST_INVALID")
+        if kind == "profile" and (item_id is not None or cursor != "0"):
+            raise ValueError("TIKTOK_REQUEST_INVALID")
         if type(request_budget) is not int or not 1 <= request_budget <= 2:
             raise ValueError("TIKTOK_FETCH_BUDGET_INVALID")
         if anonymous in self._manual:
@@ -178,7 +204,7 @@ class FetchPolicy:
         counts[mode + "_jobs"] += 1
         key = (kind, anonymous)
         sent = 0
-        limit = 1 if item_id is not None else request_budget
+        limit = 1 if item_id is not None or kind == "profile" else request_budget
 
         def debit():
             nonlocal sent

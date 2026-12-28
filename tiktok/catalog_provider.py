@@ -275,7 +275,26 @@ def _check_http_response(response, url):
         raise ProviderError("TIKTOK_RESPONSE_INVALID")
 
 
-def fetch_page(request, transport=None, *, attempt=None):
+def _trial_profile_detail(extractor, url):
+    # The pinned helper accepts missing/falsy status and some nonzero responses.
+    # Validate before normalizing so absent text never becomes a profile edit.
+    scope = extractor._extract_rehydration_data(
+        url, has_keys=["webapp.user-detail", "webapp.app-context"]
+    )
+    detail = scope.get("webapp.user-detail") if isinstance(scope, dict) else None
+    status = detail.get("statusCode") if isinstance(detail, dict) else None
+    if type(status) is not int or status != 0:
+        raise ProviderError("TIKTOK_PROVIDER_PROFILE_INVALID")
+    info = detail.get("userInfo")
+    user = info.get("user") if isinstance(info, dict) else None
+    if not isinstance(user, dict) or any(
+        not isinstance(user.get(key), str) for key in ("uniqueId", "nickname", "signature")
+    ):
+        raise ProviderError("TIKTOK_PROVIDER_PROFILE_INVALID")
+    return detail
+
+
+def fetch_page(request, transport=None, *, attempt=None, profile_trial=False):
     from gallery_dl import config, extractor, output
     from gallery_dl.extractor import tiktok
 
@@ -373,7 +392,7 @@ def fetch_page(request, transport=None, *, attempt=None):
             try:error.retry_after=max(1,min(604800,int(float(getattr(response,"headers",{}).get("Retry-After") or 60))))
             except (ValueError,TypeError):error.retry_after=60
             raise error
-        if attempt is not None:
+        if attempt is not None or profile_trial:
             _check_http_response(response, url)
         if response.status_code != 200:
             raise ProviderError("TIKTOK_HTTP_REJECTED")
@@ -397,10 +416,14 @@ def fetch_page(request, transport=None, *, attempt=None):
         if item["id"] != iid:
             raise ProviderError("TIKTOK_ITEM_IDENTITY_INVALID")
         return {"version": 1, "items": [item]}
-    detail = ex._extract_rehydration_data_user(f"https://www.tiktok.com/@{name}")
+    profile_url = f"https://www.tiktok.com/@{name}"
+    if kind == "profile" and (attempt is not None or profile_trial):
+        detail = _trial_profile_detail(ex, profile_url)
+    else:
+        detail = ex._extract_rehydration_data_user(profile_url)
     user_info = detail["userInfo"]
     profile = user_info["user"]
-    if attempt is not None and str(profile.get("uniqueId", "")).lower() != name:
+    if (attempt is not None or profile_trial) and str(profile.get("uniqueId", "")).lower() != name:
         raise ProviderError("TIKTOK_PROVIDER_IDENTITY_INVALID")
     uid = identifier(profile.get("id"))
     sec_uid = profile.get("secUid")

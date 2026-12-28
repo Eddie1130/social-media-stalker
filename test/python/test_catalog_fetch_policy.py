@@ -205,3 +205,48 @@ class FetchPolicyTests(unittest.TestCase):
                 ValueError, "TIKTOK_INVALID_FETCH_METRICS"
             ):
                 validated_snapshot(invalid)
+
+    def test_profile_accepts_only_one_authenticated_request_without_pagination(self):
+        policy = FetchPolicy.from_env({
+            "TIKTOK_CATALOG_PROFILE_FETCH_MODE": "auto", "TIKTOK_CATALOG_HTTP_TEST_TARGET": "alice",
+        })
+        self.assertEqual(policy.mode_for("profile", "alice"), "auto")
+        self.assertEqual(policy.mode_for("profile", "bob"), "browser")
+        self.assertEqual(policy.mode_for("post", "alice"), "browser")
+        for invalid in ({"anonymous": True}, {"item_id": "1"}, {"cursor": "2"}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "REQUEST_INVALID"):
+                policy.run("profile", name="alice", http=self.http, browser=self.browser,
+                           **{"anonymous": False, **invalid})
+        self.http.assert_not_called()
+
+        def over_budget(attempt):
+            attempt.before_request(False)
+            attempt.before_request(False)
+
+        with self.assertRaisesRegex(RuntimeError, "BUDGET_EXHAUSTED"):
+            policy.run("profile", name="alice", anonymous=False, http=over_budget, browser=self.browser)
+        self.browser.assert_not_called()
+        self.assertEqual(validated_snapshot(policy.snapshot())["profile"]["http_requests"], 1)
+
+    def test_profile_rejects_bad_identity_avatar_or_incomplete_metadata(self):
+        policy = FetchPolicy({"profile": "auto"}, test_target="alice")
+        profile = {
+            "id": "9", "username": "Alice", "nickname": "", "bio": "", "avatarKey": "/avatar",
+        }
+        valid = dict(page("profile"), profile=profile, avatar="https://p.tiktokcdn.com/avatar")
+        for change in (
+            {"items": [{"id": "9"}]}, {"cursor": "1"}, {"profile": None},
+            {"profile": dict(profile, id="10")}, {"profile": dict(profile, username="bob")},
+            {"profile": dict(profile, nickname=None)}, {"profile": dict(profile, bio=[])},
+            {"profile": dict(profile, avatarKey="/other")}, {"avatar": None},
+            {"avatar": "https://example.com/avatar"}, {"avatar": "http://p.tiktokcdn.com/avatar"},
+            {"avatar": "https://p.tiktokcdn.com/", "profile": dict(profile, avatarKey="/")},
+        ):
+            def reply(attempt):
+                attempt.before_request(False)
+                return {**valid, **change}
+
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                policy.run("profile", name="alice", anonymous=False, http=reply, browser=self.browser)
+        self.browser.assert_not_called()
+        self.assertNotIn("http_successes", policy.snapshot()["profile"])
