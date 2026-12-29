@@ -17,9 +17,11 @@ class CollectNasPerformanceTest(unittest.TestCase):
             health = root / 'state/tiktok/catalog/health.json'
             health.parent.mkdir(parents=True)
             counters = {'launches': 7, 'closes': {'memory': 5},
+                        'reclaim': {'triggers': 3, 'parks': 2, 'failures': 1},
                         'queries': {'story': {'count': 23, 'pageReuses': 4}},
                         'supervisor': {'timeouts': 1}}
-            for value in (counters, {'closes': {'private_name': 1}}, {'launches': 'private_name'}):
+            for value in (counters, {'closes': {'private_name': 1}}, {'launches': 'private_name'},
+                          {'reclaim': {'private_name': 1}}):
                 health.write_text(json.dumps({'pending': 3, 'browserLifecycle': value}))
                 result = MOD.collect(root)['services']['tt']
                 self.assertEqual(result['pending'], 3)

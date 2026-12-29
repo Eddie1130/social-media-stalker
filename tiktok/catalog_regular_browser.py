@@ -197,6 +197,8 @@ class RegularBrowserTransport(BrowserTransport):
         cdp.send("Network.setBypassServiceWorker", {"bypass": True})
 
     def _leave_ephemeral_context(self):
+        self._reuse_scope = self._reader_page = None
+        self._reuse_ready = False
         old_lifecycle = getattr(self, "lifecycle", None)
         self.lifecycle = None
         if old_lifecycle is not None:
@@ -302,7 +304,71 @@ class RegularBrowserTransport(BrowserTransport):
             )
             self._worker_guard_contexts.add(self.context)
 
+    def _on_frame_navigated(self, frame):
+        # A reload can keep the same URL but replace the verified document.
+        if self.page is not None and frame is self.page.main_frame:
+            self._reuse_ready = False
+
+    def _check_document(self, name, anonymous):
+        expected = f"https://www.tiktok.com/@{name}"
+        context = self.anonymous_context if anonymous else self.authenticated_context
+        if (self.anonymous is not anonymous or context is None or self.context is not context
+                or self.page is None or self.page.is_closed() or self.page.context is not context
+                or self.page is not getattr(self, "_reader_page", None) or self.profile_url != expected
+                or (anonymous and context is self.authenticated_context)):
+            raise RuntimeError("TIKTOK_FETCH_IDENTITY_INVALID")
+        path = urlparse(self.page.url).path.lower()
+        if path.startswith(("/captcha", "/verify", "/login", "/checkpoint")):
+            raise RuntimeError("TIKTOK_CAPTCHA_REQUIRED")
+        if (not self._reuse_ready or self.page.url != expected or self.navigation is None
+                or self.navigation.url != expected or self.navigation.status != 200
+                or self.navigation.request.redirected_from is not None):
+            raise RuntimeError("TIKTOK_FETCH_IDENTITY_INVALID")
+
+    def verify_reuse(self, name, anonymous, *, item_id=None):
+        """Check the live document without issuing a navigation or reusing results."""
+        self._check_document(name, anonymous)
+        # List reads check the body in BrowserTransport.request. Individual
+        # item refreshes bypass that step and must check before sending.
+        if item_id is not None:
+            try:
+                body = self.page.locator("body").inner_text(timeout=5000).lower()
+            except Exception as error:
+                if str(error) == "TIKTOK_CAPTCHA_REQUIRED":
+                    raise
+                self._check_document(name, anonymous)
+                raise RuntimeError("TIKTOK_BROWSER_TRANSPORT_FAILED") from None
+            if any(marker in body for marker in (
+                "verify to continue", "complete the puzzle", "verify you are human", "drag the slider",
+            )):
+                raise RuntimeError("TIKTOK_CAPTCHA_REQUIRED")
+            self._check_document(name, anonymous)
+        self._reuse_scope = name, anonymous
+
+    def request(self, url):
+        scope = getattr(self, "_reuse_scope", None)
+        if not scope:
+            return super().request(url)
+        self._check_document(*scope)
+        try:
+            response = super().request(url)
+        except Exception as error:
+            if str(error) == "TIKTOK_CAPTCHA_REQUIRED":
+                raise
+            # A challenge redirect can destroy the execution context mid-read.
+            self._check_document(*scope)
+            if url != self.profile_url:
+                raise
+            raise RuntimeError("TIKTOK_BROWSER_TRANSPORT_FAILED") from None
+        self._check_document(*scope)
+        return response
+
     def navigate(self, name):
+        self._reuse_scope = None
+        verify = os.getenv("TIKTOK_CATALOG_VERIFY_REUSE", "0") == "1"
+        if verify and getattr(self, "_reader_page", None) is not self.page:
+            self.page.on("framenavigated", self._on_frame_navigated)
+            self._reader_page = self.page
         self.profile_url = f"https://www.tiktok.com/@{name}"
         _navigation_counts["goto_attempts"] += 1
         self.navigation = self.page.goto(
@@ -310,6 +376,7 @@ class RegularBrowserTransport(BrowserTransport):
         )
         # A completed goto is not evidence of a successful HTTP or catalog read.
         _navigation_counts["goto_successes"] += 1
+        self._reuse_ready = verify
         self.page.wait_for_timeout(2000)
         trace = self._trace()
         if trace is not None:
@@ -325,6 +392,8 @@ class RegularBrowserTransport(BrowserTransport):
 
     def park(self):
         """Release the TikTok renderer between scheduler ticks, retaining login."""
+        self._reuse_scope = self._reader_page = None
+        self._reuse_ready = False
         if (
             getattr(self, "anonymous", False)
             and self._ephemeral_anonymous()

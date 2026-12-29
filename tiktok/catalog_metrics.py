@@ -46,6 +46,7 @@ _LIFECYCLE_FIELDS = {
     "launches": None, "launchFailures": None, "closeFailures": None,
     "closes": dict.fromkeys(("idle", "age", "memory", "transport", "challenge",
                              "fresh", "shutdown", "identity", "park", "other")),
+    "reclaim": dict.fromkeys(("triggers", "parks", "failures")),
     "navigation": dict.fromkeys(("chrome_spawns", "goto_attempts", "goto_successes")),
     "queries": {
         kind: dict.fromkeys(("count", "errors", "elapsedMs", "pythonCpuMs", "pageReuses"))

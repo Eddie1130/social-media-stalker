@@ -201,6 +201,16 @@ class SessionProvider:
         self.max_rss_mb = int(os.getenv("TIKTOK_CATALOG_BROWSER_MAX_RSS_MB", "768"))
         if self.max_rss_mb != 0 and not 256 <= self.max_rss_mb <= 4096:
             raise ValueError("TIKTOK_INVALID_BROWSER_MAX_RSS_MB")
+        staged = os.getenv("TIKTOK_CATALOG_STAGED_RECLAIM", "0")
+        if staged not in ("0", "1"):
+            raise ValueError("TIKTOK_INVALID_STAGED_RECLAIM")
+        self.staged_reclaim = staged == "1"
+        verify = os.getenv("TIKTOK_CATALOG_VERIFY_REUSE", "0")
+        if verify not in ("0", "1"):
+            raise ValueError("TIKTOK_INVALID_VERIFY_REUSE")
+        self.verify_reuse = verify == "1"
+        self._reclaim = {"triggers": 0, "parks": 0, "failures": 0}
+        self._reclaim_pending = False
 
     def lifecycle_snapshot(self):
         """Bounded worker-lifetime counters. CPU excludes Chromium and the driver."""
@@ -211,6 +221,7 @@ class SessionProvider:
             "launchFailures": self._launch_failures,
             "closeFailures": self._close_failures,
             "closes": self._closes.copy(),
+            "reclaim": self._reclaim.copy(),
             "navigation": {
                 key: value - self._nav_start[key] for key, value in nav_snapshot().items()
             },
@@ -226,19 +237,26 @@ class SessionProvider:
             },
         }
 
-    def _exceeds_rss_limit(self):
+    def _confirmed_pss_mb(self):
         if not self.browser or not self.max_rss_mb:
-            return False
+            return None
         probe = getattr(self.browser, "memory_rss_mb", None)
         if not callable(probe):
-            return False
+            return None
         rss_mb = probe()
         if not isinstance(rss_mb, (int, float)) or rss_mb < self.max_rss_mb:
-            return False
+            return None
         # RSS counts shared pages once per process. Confirm before recycling.
         confirm = getattr(self.browser, "memory_pss_mb", None)
         pss_mb = confirm() if callable(confirm) else None
-        return isinstance(pss_mb, (int, float)) and pss_mb >= self.max_rss_mb
+        return pss_mb if isinstance(pss_mb, (int, float)) else None
+
+    def _pss_cooling_down(self, now):
+        cooling_down = getattr(self.browser, "pss_cooling_down", None)
+        return callable(cooling_down) and cooling_down(now) is True
+
+    def _soft_pressure(self, pss_mb):
+        return pss_mb is not None and pss_mb >= 0.9 * self.max_rss_mb
 
     def __call__(self, name, kind, cursor="0", item_id=None):
         if kind not in KINDS and kind not in ("followers", "following"):
@@ -333,6 +351,8 @@ class SessionProvider:
         record("browser_restart", 1, {"platform": "tt", "reason": "transport" if failure else "park"})
 
     def _query(self, name, kind, cursor="0", item_id=None, *, attempt=None):
+        reclaim = self._reclaim_pending
+        self._reclaim_pending = False
         if os.getenv("TIKTOK_CATALOG_BROWSER", "1") != "1":
             return provider(name, kind, cursor, item_id)
         if self.manual_required:
@@ -355,9 +375,14 @@ class SessionProvider:
                 now_mono = time.monotonic()
                 if self.max_age and self.opened_at is not None and now_mono - self.opened_at >= self.max_age:
                     self.close("age")
-                elif self._exceeds_rss_limit():
-                    self.close("memory")
-                    record("browser_restart", 1, {"platform": "tt", "reason": "memory"})
+                else:
+                    cooling = reclaim and self._pss_cooling_down(now_mono)
+                    pss_mb = self._confirmed_pss_mb()
+                    if pss_mb is not None and pss_mb >= self.max_rss_mb:
+                        self.close("memory")
+                        record("browser_restart", 1, {"platform": "tt", "reason": "memory"})
+                    elif reclaim and (not cooling or pss_mb is not None):
+                        reclaim = self._soft_pressure(pss_mb)
             if self.browser is None:
                 extra = {"allow_relationship_assets": True} if relationship else {}
                 if trace_enabled:
@@ -421,11 +446,27 @@ class SessionProvider:
                     self.browser.park()
                     self.name = None
                 if self.name != name or kind == "profile" or relationship:
+                    # Never turn a reusable query into another platform request.
+                    # An anonymous park can switch identity, so only replace
+                    # authenticated pages already due for navigation.
+                    if (reclaim and self.name is not None and not relationship
+                            and not anonymous and self.browser.anonymous is False):
+                        try:
+                            self.browser.park()
+                        except Exception:
+                            self._reclaim["failures"] += 1
+                            with suppress(Exception):
+                                self.close("park")
+                            raise RuntimeError("TIKTOK_BROWSER_TRANSPORT_FAILED") from None
+                        self._reclaim["parks"] += 1
                     self.name = None
                     self.browser.navigate(name)
                     self.name = name
-                elif kind in self._queries:
-                    self._queries[kind]["pageReuses"] += 1
+                else:
+                    if self.verify_reuse:
+                        self.browser.verify_reuse(name, anonymous, item_id=item_id)
+                    if kind in self._queries:
+                        self._queries[kind]["pageReuses"] += 1
             request = {
                 "username": name,
                 "kind": kind,
@@ -498,20 +539,29 @@ class SessionProvider:
             self.close("age")
             return
         # An idle RSS scan cannot trigger recycling until PSS is available.
-        cooling_down = getattr(self.browser, "pss_cooling_down", None)
-        skip_rss = callable(cooling_down) and cooling_down(now) is True
-        if not skip_rss and self._exceeds_rss_limit():
+        skip_rss = self._pss_cooling_down(now)
+        pss_mb = None if skip_rss else self._confirmed_pss_mb()
+        if pss_mb is not None and pss_mb >= self.max_rss_mb:
             self.close("memory")
             record("browser_restart", 1, {"platform": "tt", "reason": "memory"})
             return
-        if self.name is not None and (
-            self.last_activity_at is None or now - self.last_activity_at >= self.page_idle_seconds
-        ):
-            self.name = None
-            try:
-                self.browser.park()
-            except Exception:
-                self.recover()
+        if self.name is None:
+            return
+        # Reuse the hard guard's sample. A separate soft probe would consume
+        # the PSS cooldown and could delay a hard recycle on the next query.
+        if self.last_activity_at is not None and now - self.last_activity_at < self.page_idle_seconds:
+            if self.staged_reclaim and not skip_rss:
+                pending = self.browser.anonymous is False and self._soft_pressure(pss_mb)
+                if pending and not self._reclaim_pending:
+                    self._reclaim["triggers"] += 1
+                self._reclaim_pending = pending
+            return
+        self._reclaim_pending = False
+        self.name = None
+        try:
+            self.browser.park()
+        except Exception:
+            self.recover()
 
     def close(self, reason="shutdown"):
         try:
@@ -528,6 +578,7 @@ class SessionProvider:
             self.browser = None
             self.name = self.opened_at = self.last_activity_at = None
             self.auth_restore_pending = False
+            self._reclaim_pending = False
 
 
 def safe_file(root, relative):
