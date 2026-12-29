@@ -436,6 +436,8 @@ class SessionProvider:
                 request["itemId"] = item_id
             if kind == "profile" and attempt is not None:
                 result = fetch_page(request, self.browser, profile_trial=True)
+            elif kind in ("post", "story", "repost") and attempt is not None and not item_id:
+                result = fetch_page(request, self.browser, list_trial=True)
             else:
                 result = fetch_page(request, self.browser)
             if relationship and result["diagnostics"]["reason"] == "captcha_required":

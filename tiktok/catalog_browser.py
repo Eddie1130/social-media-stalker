@@ -401,8 +401,11 @@ class BrowserTransport:
           const timer = setTimeout(() => controller.abort(), 25000);
           const meta = {};
           try {
-            const r = await fetch(url, {credentials:'include', signal:controller.signal, headers:headers || undefined});
+            const r = await fetch(url, {credentials:'include', redirect:'manual', signal:controller.signal, headers:headers || undefined});
             meta.status = r.status;
+            if (r.type === 'opaqueredirect' || (r.status >= 300 && r.status < 400)) {
+              return {meta, redirect:true};
+            }
             const length = r.headers.get('Content-Length');
             meta.declaredBytes = length !== null && /^\\d{1,15}$/.test(length) ? Number(length) : null;
             const mime = (r.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
@@ -417,6 +420,8 @@ class BrowserTransport:
           } finally { clearTimeout(timer); }
         }""", {"url": url, "headers": headers})
         trace.update(value["meta"])
+        if value.get("redirect"):
+            raise RuntimeError("TIKTOK_REDIRECT_REJECTED")
         if "error" in value:
             trace.update(stage="read" if "status" in trace else "fetch", readError=value["error"])
             error = (TimeoutError("TIKTOK_POST_TIMEOUT") if value["error"] in ("TimeoutError", "AbortError")

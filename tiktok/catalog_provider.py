@@ -176,11 +176,13 @@ def checked_cursor(value):
     return str(int(value))
 
 
-def checked_page(data, kind, cursor):
+def checked_page(data, kind, cursor, *, trial=False):
     if not isinstance(data, dict) or (
         "statusCode" not in data and "status_code" not in data
     ):
         raise ProviderError("TIKTOK_RESPONSE_INVALID")
+    if trial and any(str(data[key]) != "0" for key in ("statusCode", "status_code") if key in data):
+        raise ProviderError("TIKTOK_RESPONSE_REJECTED")
     status_value = data.get("statusCode")
     if status_value is None:
         status_value = data.get("status_code")
@@ -208,6 +210,11 @@ def checked_page(data, kind, cursor):
         rows = []
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise ProviderError("TIKTOK_ITEMS_INVALID")
+    if trial and kind == "story" and cursor == "0" and not rows:
+        before = data.get("HasMoreBefore", False)
+        if (str(data.get("TotalCount", 0)) != "0"
+                or type(before) not in (bool, int) or before != 0):
+            raise ProviderError("TIKTOK_RESPONSE_REJECTED")
     more = bool(data[key])
     next_cursor = data.get("MaxCursor" if kind == "story" else "cursor")
     if kind == "repost":
@@ -275,7 +282,7 @@ def _check_http_response(response, url):
         raise ProviderError("TIKTOK_RESPONSE_INVALID")
 
 
-def _trial_profile_detail(extractor, url):
+def _trial_user_detail(extractor, url, *, profile):
     # The pinned helper accepts missing/falsy status and some nonzero responses.
     # Validate before normalizing so absent text never becomes a profile edit.
     scope = extractor._extract_rehydration_data(
@@ -283,18 +290,36 @@ def _trial_profile_detail(extractor, url):
     )
     detail = scope.get("webapp.user-detail") if isinstance(scope, dict) else None
     status = detail.get("statusCode") if isinstance(detail, dict) else None
-    if type(status) is not int or status != 0:
+    if type(status) is not int or status != 0 or str(detail.get("status_code", 0)) != "0":
         raise ProviderError("TIKTOK_PROVIDER_PROFILE_INVALID")
     info = detail.get("userInfo")
     user = info.get("user") if isinstance(info, dict) else None
-    if not isinstance(user, dict) or any(
-        not isinstance(user.get(key), str) for key in ("uniqueId", "nickname", "signature")
-    ):
+    required = ("uniqueId", "nickname", "signature") if profile else ("uniqueId",)
+    if not isinstance(user, dict) or any(not isinstance(user.get(key), str) for key in required):
         raise ProviderError("TIKTOK_PROVIDER_PROFILE_INVALID")
     return detail
 
 
-def fetch_page(request, transport=None, *, attempt=None, profile_trial=False):
+def _validate_trial_rows(rows, kind, uid, name):
+    # Normalization tolerates unresolved media for the legacy recovery queue.
+    # Trial pages must be complete before the scheduler advances a cursor.
+    for row in rows:
+        if "imagePost" in row:
+            album = row["imagePost"]
+            if not isinstance(album, dict) or not isinstance(album.get("images"), list) or not album["images"]:
+                raise ProviderError("TIKTOK_PROVIDER_PAGE_INVALID")
+        created = row.get("createTime")
+        author = row.get("author")
+        if (type(created) not in (int, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", str(created))
+                or not isinstance(author, dict) or not isinstance(author.get("uniqueId"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.]{0,23}", author["uniqueId"])
+                or author["uniqueId"].endswith(".")):
+            raise ProviderError("TIKTOK_PROVIDER_PAGE_INVALID")
+        if kind != "repost" and (str(author.get("id")) != uid or author["uniqueId"].lower() != name):
+            raise ProviderError("TIKTOK_PROVIDER_PAGE_INVALID")
+
+
+def fetch_page(request, transport=None, *, attempt=None, profile_trial=False, list_trial=False):
     from gallery_dl import config, extractor, output
     from gallery_dl.extractor import tiktok
 
@@ -306,6 +331,10 @@ def fetch_page(request, transport=None, *, attempt=None, profile_trial=False):
     ):
         raise ProviderError("TIKTOK_REQUEST_INVALID")
     raw_cursor = checked_cursor(request.get("cursor", "0"))
+    if list_trial and (transport is None or kind not in ("post", "story", "repost")
+                       or request.get("itemId") is not None):
+        raise ProviderError("TIKTOK_REQUEST_INVALID")
+    trial = attempt is not None or list_trial or profile_trial
     if attempt is not None:
         if transport is not None or not isinstance(request["cookies"], dict):
             raise ProviderError("TIKTOK_FETCH_IDENTITY_INVALID")
@@ -313,6 +342,7 @@ def fetch_page(request, transport=None, *, attempt=None, profile_trial=False):
         attempt.check_identity(anonymous)
         if not anonymous and not any(request["cookies"].get(k) for k in ("sessionid", "sessionid_ss")):
             raise ProviderError("TIKTOK_AUTH_REQUIRED")
+    if trial:
         if request.get("itemId") is not None:
             allowed_paths = [f"/@{name}/video/{identifier(request['itemId'])}"]
         else:
@@ -321,7 +351,7 @@ def fetch_page(request, transport=None, *, attempt=None, profile_trial=False):
     config.set(("extractor", "tiktok"), "cookies", request["cookies"])
     config.set(("extractor",), "cookies-update", False)
     config.set(("extractor",), "timeout", 20)
-    config.set(("extractor",), "retries", 0 if attempt is not None else 1)
+    config.set(("extractor",), "retries", 0 if trial else 1)
     ex = extractor.find(f"https://www.tiktok.com/@{name}/posts")
     # gallery-dl normally installs this adapter through its CLI Job. Its raw
     # diagnostics can contain private request data, so keep this logger silent.
@@ -330,7 +360,7 @@ def fetch_page(request, transport=None, *, attempt=None, profile_trial=False):
         SimpleNamespace(_logger_extra={}),
     )
     ex.initialize()
-    if attempt is not None:
+    if trial:
         # gallery-dl may attempt a challenge even with zero retries.
         def reject_challenge(_html):
             raise ProviderError("TIKTOK_WAF_CHALLENGE")
@@ -376,11 +406,12 @@ def fetch_page(request, transport=None, *, attempt=None, profile_trial=False):
                 raise ProviderError("TIKTOK_RESPONSE_INVALID")
             post_list_requested = True
         kwargs["allow_redirects"] = False
-        if attempt is not None:
+        if trial:
             if (args or parsed.netloc != "www.tiktok.com" or parsed.params or parsed.fragment
                     or not allowed_paths or parsed.path != allowed_paths[0]):
                 raise ProviderError("TIKTOK_READ_GUARD_REJECTED")
             allowed_paths.pop(0)
+        if attempt is not None:
             # Return 429 to our scheduler instead of gallery-dl's internal handler.
             kwargs.update(retries=0, fatal=...)
             attempt.before_request(anonymous)
@@ -392,7 +423,7 @@ def fetch_page(request, transport=None, *, attempt=None, profile_trial=False):
             try:error.retry_after=max(1,min(604800,int(float(getattr(response,"headers",{}).get("Retry-After") or 60))))
             except (ValueError,TypeError):error.retry_after=60
             raise error
-        if attempt is not None or profile_trial:
+        if trial:
             _check_http_response(response, url)
         if response.status_code != 200:
             raise ProviderError("TIKTOK_HTTP_REJECTED")
@@ -417,13 +448,13 @@ def fetch_page(request, transport=None, *, attempt=None, profile_trial=False):
             raise ProviderError("TIKTOK_ITEM_IDENTITY_INVALID")
         return {"version": 1, "items": [item]}
     profile_url = f"https://www.tiktok.com/@{name}"
-    if kind == "profile" and (attempt is not None or profile_trial):
-        detail = _trial_profile_detail(ex, profile_url)
+    if trial:
+        detail = _trial_user_detail(ex, profile_url, profile=kind == "profile")
     else:
         detail = ex._extract_rehydration_data_user(profile_url)
     user_info = detail["userInfo"]
     profile = user_info["user"]
-    if (attempt is not None or profile_trial) and str(profile.get("uniqueId", "")).lower() != name:
+    if trial and str(profile.get("uniqueId", "")).lower() != name:
         raise ProviderError("TIKTOK_PROVIDER_IDENTITY_INVALID")
     uid = identifier(profile.get("id"))
     sec_uid = profile.get("secUid")
@@ -485,8 +516,13 @@ def fetch_page(request, transport=None, *, attempt=None, profile_trial=False):
     cursor = cursor_type()
     cursor.cursor = int(raw_cursor)
     data, _ = req._request_data(ex, cursor, query)
-    rows, next_cursor, more = checked_page(data, kind, raw_cursor)
-    result.update(items=normalize_page(rows, ex), cursor=next_cursor, hasMore=more)
+    rows, next_cursor, more = checked_page(data, kind, raw_cursor, trial=trial)
+    if trial:
+        _validate_trial_rows(rows, kind, uid, name)
+    items = normalize_page(rows, ex)
+    if trial and any(item.get("unresolvedReason") for item in items):
+        raise ProviderError("TIKTOK_PROVIDER_PAGE_INVALID")
+    result.update(items=items, cursor=next_cursor, hasMore=more)
     if kind == "like":
         if type(profile.get("openFavorite")) is bool:
             result["publicLikes"] = profile["openFavorite"]
