@@ -86,7 +86,7 @@ class BrowserTransport:
         self.context = None
         try:
             self.open(name, cookies)
-        except Exception:
+        except BaseException:
             self.close()
             raise
 

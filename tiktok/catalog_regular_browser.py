@@ -19,14 +19,176 @@ POST_LIST_HEADER = "x-local-catalog-post"
 RELATIONSHIP_HYDRATION_MS = 7000
 RELATIONSHIP_SCROLL_PAUSE_MS = 1200
 PSS_INTERVAL_SECONDS = 30
+CHROME_PGID_GRACE_SECONDS = 2.0
+CHROME_PGID_KILL_SETTLE_SECONDS = 0.5
+CHROME_PGID_POLL_INTERVAL = 0.05
 
 # One sequential browser worker owns these counters. Keep them across browser
 # replacements, including launches that fail before a transport is returned.
 _navigation_counts = {"chrome_spawns": 0, "goto_attempts": 0, "goto_successes": 0}
+_chrome_pgid_callback = None
 
 
 def nav_snapshot():
     return _navigation_counts.copy()
+
+
+def set_chrome_pgid_callback(callback):
+    global _chrome_pgid_callback
+    previous = _chrome_pgid_callback
+    _chrome_pgid_callback = callback
+    return previous
+
+
+def _valid_pgid(pgid):
+    return (
+        isinstance(pgid, int)
+        and not isinstance(pgid, bool)
+        and pgid > 1
+        and pgid != os.getpid()
+        and pgid != os.getpgrp()
+    )
+
+
+def _report_chrome_pgid(pgid, *, closed_pgid=None):
+    callback = _chrome_pgid_callback
+    if not callable(callback):
+        return
+    with suppress(Exception):
+        if closed_pgid is not None:
+            callback(None, closed_pgid)
+        else:
+            callback(pgid, None)
+
+
+def _proc_has_live_pgid_member(pgid, proc_root=Path("/proc")):
+    """Return True if /proc shows any non-zombie process in pgid, False if
+    scanned cleanly with none, or None when /proc is unavailable."""
+    if not proc_root.is_dir():
+        return None
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.name.isdecimal():
+            continue
+        try:
+            _, sep, tail = (entry / "stat").read_bytes().rpartition(b") ")
+            fields = tail.split()
+            if sep and len(fields) >= 3 and int(fields[2]) == pgid:
+                if fields[0] != b"Z":
+                    return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _pgid_alive(pgid, *, proc_root=Path("/proc")):
+    if not _valid_pgid(pgid):
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    proc_live = _proc_has_live_pgid_member(pgid, proc_root=proc_root)
+    if proc_live is not None:
+        return proc_live
+    return True
+
+
+def _wait_pgid_exit(pgid, timeout, poll_interval=None, *, proc_root=Path("/proc")):
+    if poll_interval is None:
+        poll_interval = CHROME_PGID_POLL_INTERVAL
+    deadline = time.monotonic() + max(0.0, timeout)
+    while _pgid_alive(pgid, proc_root=proc_root):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(poll_interval, remaining))
+    return True
+
+
+def _terminate_pgid(pgid, *, grace_timeout=None, poll_interval=None, proc_root=Path("/proc")):
+    if grace_timeout is None:
+        grace_timeout = CHROME_PGID_GRACE_SECONDS
+    if poll_interval is None:
+        poll_interval = CHROME_PGID_POLL_INTERVAL
+    if not _valid_pgid(pgid):
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    if not _wait_pgid_exit(pgid, grace_timeout, poll_interval=poll_interval, proc_root=proc_root):
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGKILL)
+
+
+def _terminate_chrome_process_group(
+    chrome,
+    *,
+    term_timeout=10,
+    grace_timeout=None,
+    kill_timeout=5,
+    kill_settle_timeout=None,
+    poll_interval=None,
+    proc_root=Path("/proc"),
+):
+    if grace_timeout is None:
+        grace_timeout = CHROME_PGID_GRACE_SECONDS
+    if kill_settle_timeout is None:
+        kill_settle_timeout = CHROME_PGID_KILL_SETTLE_SECONDS
+    if poll_interval is None:
+        poll_interval = CHROME_PGID_POLL_INTERVAL
+    pgid = getattr(chrome, "pid", None)
+    valid_pgid = _valid_pgid(pgid)
+    sent_sigkill = False
+    permission_denied = False
+    if chrome.poll() is None:
+        if valid_pgid:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                permission_denied = True
+        try:
+            chrome.wait(timeout=term_timeout)
+        except subprocess.TimeoutExpired:
+            if valid_pgid and not permission_denied:
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(pgid, signal.SIGKILL)
+                sent_sigkill = True
+            with suppress(subprocess.TimeoutExpired):
+                chrome.wait(timeout=kill_timeout)
+        except BaseException:
+            if valid_pgid and not permission_denied:
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(pgid, signal.SIGKILL)
+            raise
+    elif valid_pgid and _pgid_alive(pgid, proc_root=proc_root):
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            permission_denied = True
+
+    if valid_pgid and not permission_denied and _pgid_alive(pgid, proc_root=proc_root):
+        if not sent_sigkill:
+            if not _wait_pgid_exit(pgid, grace_timeout, poll_interval=poll_interval, proc_root=proc_root):
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(pgid, signal.SIGKILL)
+                _wait_pgid_exit(pgid, kill_settle_timeout, poll_interval=poll_interval, proc_root=proc_root)
+        else:
+            if not _wait_pgid_exit(pgid, kill_settle_timeout, poll_interval=poll_interval, proc_root=proc_root):
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(pgid, signal.SIGKILL)
+                _wait_pgid_exit(pgid, kill_settle_timeout, poll_interval=poll_interval, proc_root=proc_root)
+    return valid_pgid and not permission_denied and not _pgid_alive(pgid, proc_root=proc_root)
 
 
 class RegularBrowserTransport(BrowserTransport):
@@ -140,6 +302,8 @@ class RegularBrowserTransport(BrowserTransport):
             start_new_session=True,
         )
         _navigation_counts["chrome_spawns"] += 1
+        if _valid_pgid(getattr(self.chrome, "pid", None)):
+            _report_chrome_pgid(self.chrome.pid)
         self.wait_for_cdp()
         links = self.lease.chromium_links(self.chrome, socket.gethostname())
         if links:
@@ -489,9 +653,6 @@ class RegularBrowserTransport(BrowserTransport):
 
     def close(self):
         lifecycle = getattr(self, "lifecycle", None)
-        if lifecycle is not None:
-            with suppress(Exception):
-                lifecycle.detach()
         contexts = []
         for ctx in (
             getattr(self, "context", None),
@@ -500,55 +661,62 @@ class RegularBrowserTransport(BrowserTransport):
         ):
             if ctx is not None and ctx not in contexts:
                 contexts.append(ctx)
-        for ctx in contexts:
-            with suppress(Exception):
-                ctx.close()
         remote = getattr(self, "remote", None)
-        if remote:
-            with suppress(Exception):
-                remote.close()
         engine = getattr(self, "engine", None)
-        if engine:
-            with suppress(Exception):
-                engine.stop()
         chrome = getattr(self, "chrome", None)
-        if chrome and chrome.poll() is None:
-            with suppress(ProcessLookupError):
-                os.killpg(chrome.pid, signal.SIGTERM)
-            try:
-                chrome.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                with suppress(ProcessLookupError):
-                    os.killpg(chrome.pid, signal.SIGKILL)
-                with suppress(subprocess.TimeoutExpired):
-                    chrome.wait(timeout=5)
         display = getattr(self, "display", None)
-        if display and display.poll() is None:
-            with suppress(ProcessLookupError):
-                display.terminate()
-            try:
-                display.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                with suppress(ProcessLookupError):
-                    display.kill()
-                with suppress(subprocess.TimeoutExpired):
-                    display.wait(timeout=5)
+        cache = getattr(self, "cache", None)
+        owned = getattr(self, "owned_singletons", None) or {}
+        lease = getattr(self, "lease", None)
+
+        self.lifecycle = self.page = None
+        self.context = self.authenticated_context = self.anonymous_context = None
+        self.remote = self.engine = None
+        self.chrome = self.display = self.cache = None
+        self.owned_singletons = {}
+        self.lease = None
+
         try:
-            if getattr(self, "cache", None):
-                self.cache.cleanup()
+            try:
+                if lifecycle is not None:
+                    with suppress(Exception):
+                        lifecycle.detach()
+                for ctx in contexts:
+                    with suppress(Exception):
+                        ctx.close()
+                if remote is not None:
+                    with suppress(Exception):
+                        remote.close()
+            finally:
+                if engine is not None:
+                    with suppress(Exception):
+                        engine.stop()
         finally:
-            self.cache = None
-            self.context = self.authenticated_context = self.anonymous_context = None
-            self.remote = self.engine = self.lifecycle = self.page = None
-            self.display = None
-            owned = getattr(self, "owned_singletons", None)
-            self.owned_singletons = {}
-            self.chrome = None
-            lease = getattr(self, "lease", None)
-            if lease:
+            try:
+                if chrome is not None:
+                    pgid = getattr(chrome, "pid", None)
+                    if _terminate_chrome_process_group(chrome):
+                        _report_chrome_pgid(None, closed_pgid=pgid)
+            finally:
                 try:
-                    if chrome and owned:
-                        lease.clear_chromium_links(chrome, owned)
+                    if display is not None and display.poll() is None:
+                        with suppress(ProcessLookupError):
+                            display.terminate()
+                        try:
+                            display.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            with suppress(ProcessLookupError):
+                                display.kill()
+                            with suppress(subprocess.TimeoutExpired):
+                                display.wait(timeout=5)
                 finally:
-                    lease.close()
-                    self.lease = None
+                    try:
+                        if cache is not None:
+                            cache.cleanup()
+                    finally:
+                        if lease is not None:
+                            try:
+                                if chrome is not None and owned:
+                                    lease.clear_chromium_links(chrome, owned)
+                            finally:
+                                lease.close()

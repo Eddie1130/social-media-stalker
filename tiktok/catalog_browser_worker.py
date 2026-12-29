@@ -2,6 +2,7 @@
 import json,os,re,select,signal,sys
 from catalog_errors import classify_failure, safe_diagnostic
 from catalog_metrics import validated_browser_lifecycle
+from catalog_regular_browser import set_chrome_pgid_callback
 
 
 def _snapshot(session):
@@ -12,13 +13,30 @@ def _snapshot(session):
         return None
 
 
+def _write_ipc(writer, payload):
+    writer.write(json.dumps(payload) + "\n")
+    writer.flush()
+
+
 def _close_update(writer, session, epoch):
     if epoch is not None and hasattr(session, "lifecycle_snapshot"):
-        print(json.dumps({"epoch": epoch, "lifecycleOnly": True,
-                          "browserLifecycle": _snapshot(session)}), file=writer, flush=True)
+        _write_ipc(writer, {"epoch": epoch, "lifecycleOnly": True,
+                            "browserLifecycle": _snapshot(session)})
+
+
+def _chrome_pgid_update(writer, pgid, closed_pgid, epoch):
+    if epoch is None:
+        return
+    payload = {"epoch": epoch, "chromePgidOnly": True, "chromePgid": pgid}
+    if closed_pgid is not None:
+        payload["closedPgid"] = closed_pgid
+    _write_ipc(writer, payload)
 
 def serve(reader,writer,session,idle_seconds=1):
     epoch = None
+    previous_callback = set_chrome_pgid_callback(
+        lambda pgid, closed_pgid=None: _chrome_pgid_update(writer, pgid, closed_pgid, epoch)
+    )
     try:
         while True:
             ready,_,_=select.select([reader],[],[],idle_seconds)
@@ -47,12 +65,13 @@ def serve(reader,writer,session,idle_seconds=1):
                 row['fetchCounters'] = session.policy.snapshot()
             if hasattr(session, "lifecycle_snapshot"):
                 row["browserLifecycle"] = _snapshot(session)
-            print(json.dumps(row),file=writer,flush=True)
+            _write_ipc(writer, row)
     finally:
         had_browser = getattr(session, "browser", None) is not None
         try:
             session.close()
         finally:
+            set_chrome_pgid_callback(previous_callback)
             if had_browser:
                 _close_update(writer, session, epoch)
 

@@ -3,14 +3,20 @@ import json,os,queue,signal,subprocess,sys,tempfile,threading,time,uuid
 from collections import deque
 from catalog_fetch_policy import validated_snapshot
 from catalog_metrics import BrowserLifecycle
+from catalog_regular_browser import _terminate_pgid, _valid_pgid
 from pathlib import Path
 MAX_MESSAGE=24*1024*1024
+
+
 class BrowserWorker:
     def __init__(self,command=None,pump=None,timeout=None,stop=None):
         self._lifecycle = BrowserLifecycle()
         self._updates = deque(maxlen=1)
         self._last_sequence = 0
         self._reader = None
+        self._chrome_pgid_lock = threading.Lock()
+        self._active_chrome_epoch = None
+        self._chrome_pgids = set()
         self.fetch_counters = {}
         self.anonymous_manual_required = False
         if timeout is None:
@@ -37,6 +43,9 @@ class BrowserWorker:
             self.scratch.cleanup();self.scratch=None
             raise
         self._lifecycle.new_epoch()
+        with self._chrome_pgid_lock:
+            self._active_chrome_epoch = self.epoch
+            self._chrome_pgids.clear()
         # Idle close reports are absolute. Coalesce them separately so they
         # never fill the result queue or interfere with request matching.
         updates = self._updates = deque(maxlen=1)
@@ -53,6 +62,14 @@ class BrowserWorker:
                     value=json.loads(line)
                     if not isinstance(value, dict):
                         break
+                    if value.get("chromePgidOnly") is True:
+                        if value.get("epoch") == epoch:
+                            self._observe_chrome_pgid(
+                                value.get("chromePgid"),
+                                value.get("closedPgid"),
+                                expected_epoch=epoch,
+                            )
+                        continue
                     sequence += 1
                     if value.get("lifecycleOnly") is True:
                         if value.get("epoch") == epoch:
@@ -120,9 +137,32 @@ class BrowserWorker:
             if sequence > self._last_sequence:
                 self._lifecycle.observe(snapshot)
                 self._last_sequence = sequence
+    def _observe_chrome_pgid(self, pgid, closed_pgid=None, *, expected_epoch=None):
+        with self._chrome_pgid_lock:
+            if expected_epoch is not None and expected_epoch != self._active_chrome_epoch:
+                return
+            if _valid_pgid(closed_pgid):
+                self._chrome_pgids.discard(closed_pgid)
+            if pgid is None:
+                if closed_pgid is None:
+                    self._chrome_pgids.clear()
+            elif _valid_pgid(pgid):
+                self._chrome_pgids.add(pgid)
+
+    def _drain_chrome_pgids(self, exclude_pgid=None, *, clear_epoch=False):
+        with self._chrome_pgid_lock:
+            pgids = [p for p in self._chrome_pgids if p != exclude_pgid]
+            self._chrome_pgids.clear()
+            if clear_epoch:
+                self._active_chrome_epoch = None
+        for pgid in pgids:
+            _terminate_pgid(pgid)
+
     def close(self):
         proc=self.proc;self.proc=None;self.pending=None
-        if not proc:return
+        if not proc:
+            self._drain_chrome_pgids(clear_epoch=True)
+            return
         try:
             # Let the owner close Chromium before signalling its descendants.
             try:proc.terminate()
@@ -138,6 +178,9 @@ class BrowserWorker:
             try:proc.wait(timeout=5)
             except subprocess.TimeoutExpired:pass
             finally:
+                if self._reader is not None:
+                    self._reader.join(timeout=.1)
+                self._drain_chrome_pgids(exclude_pgid=proc.pid)
                 for f in (proc.stdin,proc.stdout):
                     if f:
                         try:f.close()
@@ -145,6 +188,7 @@ class BrowserWorker:
                 if self._reader is not None:
                     self._reader.join(timeout=.2)
                     self._reader = None
+                self._drain_chrome_pgids(exclude_pgid=proc.pid, clear_epoch=True)
                 self.idle()
                 if self.scratch:
                     self.scratch.cleanup();self.scratch=None
